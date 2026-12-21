@@ -431,9 +431,13 @@ fn moead_better(
     }
 }
 
-pub(crate) fn moead_init_ideal(objs: &[Vec<f64>], n_obj: usize) -> Vec<f64> {
+pub(crate) fn moead_init_ideal(objs: &[Vec<f64>], cvs: &[f64], n_obj: usize) -> Vec<f64> {
     let mut ideal = vec![f64::NEG_INFINITY; n_obj];
-    for row in objs {
+    let has_feas = !cvs.is_empty() && cvs.iter().any(|&c| c <= 0.0);
+    for (i, row) in objs.iter().enumerate() {
+        if has_feas && cvs[i] > 0.0 {
+            continue;
+        }
         for (k, &v) in row.iter().enumerate() {
             if v > ideal[k] {
                 ideal[k] = v;
@@ -443,8 +447,12 @@ pub(crate) fn moead_init_ideal(objs: &[Vec<f64>], n_obj: usize) -> Vec<f64> {
     ideal
 }
 
-pub(crate) fn moead_update_ideal(ideal: &mut [f64], objs: &[Vec<f64>]) {
-    for row in objs {
+pub(crate) fn moead_update_ideal(ideal: &mut [f64], objs: &[Vec<f64>], cvs: &[f64]) {
+    let has_feas = cvs.is_empty() || cvs.iter().any(|&c| c <= 0.0);
+    for (i, row) in objs.iter().enumerate() {
+        if has_feas && !cvs.is_empty() && cvs[i] > 0.0 {
+            continue;
+        }
         for (k, &v) in row.iter().enumerate() {
             if v > ideal[k] {
                 ideal[k] = v;
@@ -480,7 +488,7 @@ pub(crate) fn moead_replace_neighbors<T: Copy>(
     ideal: &mut [f64],
     has_c: bool,
 ) {
-    moead_update_ideal(ideal, off_objs);
+    moead_update_ideal(ideal, off_objs, off_cvs);
     let n_children = off_objs.len();
     for i in 0..n_children {
         let nb = &neighbors[i % neighbors.len()];
@@ -686,7 +694,7 @@ pub fn run_discrete_nsga2(
         (vec![], vec![])
     };
     let mut ideal = if is_moead {
-        moead_init_ideal(&objs, n_obj)
+        moead_init_ideal(&objs, &cvs, n_obj)
     } else {
         vec![]
     };
@@ -970,7 +978,7 @@ pub fn run_continuous_nsga2(
         (vec![], vec![])
     };
     let mut ideal = if is_moead {
-        moead_init_ideal(&objs, n_obj)
+        moead_init_ideal(&objs, &cvs, n_obj)
     } else {
         vec![]
     };

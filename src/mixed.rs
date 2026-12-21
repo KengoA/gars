@@ -1106,7 +1106,7 @@ pub fn run_mixed_nsga2(
         (vec![], vec![])
     };
     let mut ideal = if is_moead {
-        moead_init_ideal(&objs, n_obj)
+        moead_init_ideal(&objs, &cvs, n_obj)
     } else {
         vec![]
     };
