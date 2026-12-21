@@ -8,10 +8,18 @@ import numpy as np
 from gars import (
     GA,
     GAConfig,
+    genes,
+    pair,
+    uniform_slots,
+    when,
+)
+from gars_bench_capsules import (
+    make_fantasy_scorer_capsule,
     make_knapsack_scorer_capsule,
+    make_mkp_scorer_capsule,
     make_nqueens_scorer_capsule,
     make_sum_scorer_capsule,
-    uniform_slots,
+    make_tsp_scorer_capsule,
 )
 
 # Problem 1: Integer Sum
@@ -28,6 +36,55 @@ KP_CAP = float(int(KP_WEIGHTS.sum() * 0.4))
 
 # Problem 3: N-Queens (N=16)
 NQ_N = 16
+
+# Problem 4: Multi-dimensional Knapsack (50 items, 3 constraints)
+_MKP_RNG = random.Random(123)
+MKP_ITEMS = 50
+MKP_WEIGHTS = np.array(
+    [[_MKP_RNG.randint(5, 50) for _ in range(MKP_ITEMS)] for _ in range(3)],
+    dtype=float,
+)
+MKP_VALUES = np.array(
+    [_MKP_RNG.randint(10, 100) for _ in range(MKP_ITEMS)], dtype=float
+)
+MKP_CAPS = [float(int(row.sum() * 0.4)) for row in MKP_WEIGHTS]
+
+# Problem 5: Traveling Salesman (N=20 cities)
+_TSP_RNG = random.Random(99)
+TSP_N = 20
+_TSP_COORDS = [
+    (_TSP_RNG.uniform(0, 100), _TSP_RNG.uniform(0, 100)) for _ in range(TSP_N)
+]
+TSP_DIST = np.array(
+    [
+        [((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5 for x2, y2 in _TSP_COORDS]
+        for x1, y1 in _TSP_COORDS
+    ],
+    dtype=float,
+)
+
+# Problem 6: Fantasy NBA Lineup (60 players, 8 heterogeneous slots, $50,000 cap)
+_FAN_RNG = random.Random(77)
+_FAN_ROLES = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
+_BASE_POS = ["PG", "SG", "SF", "PF", "C"]
+_FAN_PLAYERS = []
+for _i in range(60):
+    _p = _BASE_POS[_i % 5]
+    _elig = {_p, "UTIL"}
+    if _p in ("PG", "SG"):
+        _elig.add("G")
+    if _p in ("SF", "PF"):
+        _elig.add("F")
+    _sal = _FAN_RNG.randint(35, 118) * 100
+    _fpts = round(_sal / 200.0 + _FAN_RNG.uniform(-5.0, 12.0), 1)
+    _FAN_PLAYERS.append((_elig, float(_sal), _fpts))
+FAN_SLOTS = [
+    [idx for idx, (elig, _, _) in enumerate(_FAN_PLAYERS) if role in elig]
+    for role in _FAN_ROLES
+]
+FAN_SALARIES = np.array([p[1] for p in _FAN_PLAYERS], dtype=float)
+FAN_FPTS = np.array([p[2] for p in _FAN_PLAYERS], dtype=float)
+FAN_CAP = 50000.0
 
 
 def _bench_loop(warmup_fn, run_fn, runs: int) -> tuple[list[float], list[float]]:
@@ -54,6 +111,14 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
             lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
+    def _gars_expr():
+        expr = genes.sum()
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_expr=expr),
+            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
             runs,
         )
 
@@ -191,6 +256,7 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
         f"Integer Sum ({SUM_GENES} ints in [{SUM_LOW}, {SUM_HIGH}) | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (capsule)", _gars_cap),
+            ("gars (expr)", _gars_expr),
             ("gars (python)", _gars_py),
             ("gars (batch)", _gars_batch),
             ("radiate", _radiate),
@@ -228,6 +294,16 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
             lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
+    def _gars_expr():
+        wt = genes.dot_nz(w_list)
+        val = genes.dot_nz(v_list)
+        expr = when(wt <= KP_CAP).then(val).otherwise(KP_CAP - wt)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_expr=expr),
+            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
             runs,
         )
 
@@ -353,6 +429,7 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
         f"0/1 Knapsack ({KP_ITEMS} items, cap={int(KP_CAP)} | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (capsule)", _gars_cap),
+            ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
             ("gars (python)", _gars_py),
             ("radiate", _radiate),
@@ -402,6 +479,14 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
             lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
+    def _gars_expr():
+        expr = -((pair.gi - pair.gj).abs() == (pair.j - pair.i)).pairwise_sum()
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_expr=expr),
+            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
             runs,
         )
 
@@ -501,10 +586,502 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
         f"N-Queens (N={NQ_N}, unique=True, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (capsule)", _gars_cap),
+            ("gars (expr)", _gars_expr),
             ("gars (python)", _gars_py),
             ("gars (batch)", _gars_batch),
             ("radiate", _radiate),
             ("deap", _deap),
+            ("pymoo", _pymoo),
+        ],
+    )
+
+
+def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
+    slots = uniform_slots(MKP_ITEMS, 0, 2)
+    mc = GAConfig(
+        n_pop=n_pop, n_gen=n_gen, n_breed=n_pop // 2, n_mutate=n_pop // 2, n_compound=1
+    )
+    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    w_lists = MKP_WEIGHTS.tolist()
+    v_list = MKP_VALUES.tolist()
+    caps = MKP_CAPS
+
+    def _mkp_single(ind):
+        excess = 0.0
+        for row, cap in zip(w_lists, caps):
+            wt = sum(w for g, w in zip(ind, row) if g)
+            if wt > cap:
+                excess += wt - cap
+        if excess > 0.0:
+            return -excess
+        return sum(v for g, v in zip(ind, v_list) if g)
+
+    def _mkp_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        wts = arr @ MKP_WEIGHTS.T
+        vals = arr @ MKP_VALUES
+        excess = np.maximum(wts - np.asarray(caps), 0.0).sum(axis=1)
+        return np.where(excess == 0.0, vals, -excess).tolist()
+
+    def _gars_cap():
+        cap = make_mkp_scorer_capsule(w_lists, v_list, caps)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
+            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
+    def _gars_expr():
+        w0 = genes.dot_nz(w_lists[0])
+        w1 = genes.dot_nz(w_lists[1])
+        w2 = genes.dot_nz(w_lists[2])
+        val = genes.dot_nz(v_list)
+        excess = (
+            (w0 - caps[0]).max(0.0) + (w1 - caps[1]).max(0.0) + (w2 - caps[2]).max(0.0)
+        )
+        expr = (
+            when((w0 <= caps[0]) & (w1 <= caps[1]) & (w2 <= caps[2]))
+            .then(val)
+            .otherwise(-excess)
+        )
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_expr=expr),
+            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            runs,
+        )
+
+    def _gars_batch():
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_batch=_mkp_batch),
+            lambda: GA(slots, mc).fit(fitness_batch=_mkp_batch).best_score,
+            runs,
+        )
+
+    def _gars_py():
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness=_mkp_single),
+            lambda: GA(slots, mc).fit(fitness=_mkp_single).best_score,
+            runs,
+        )
+
+    def _deap():
+        from deap import base, creator, tools
+
+        if not hasattr(creator, "MkpFit"):
+            creator.create("MkpFit", base.Fitness, weights=(1.0,))
+            creator.create("MkpInd", list, fitness=creator.MkpFit)
+        tb = base.Toolbox()
+        tb.register("attr", random.randint, 0, 1)
+        tb.register("ind", tools.initRepeat, creator.MkpInd, tb.attr, MKP_ITEMS)
+        tb.register("pop", tools.initRepeat, list, tb.ind)
+        tb.register("eval", lambda ind: (_mkp_single(ind),))
+        tb.register("mate", tools.cxUniform, indpb=0.5)
+        tb.register("mut", tools.mutFlipBit, indpb=1 / MKP_ITEMS)
+        tb.register("sel", tools.selTournament, tournsize=3)
+
+        def _once(pn, gn):
+            pop = tb.pop(n=pn)
+            for i in pop:
+                i.fitness.values = tb.eval(i)
+            for _ in range(gn):
+                off = [tb.clone(i) for i in tb.sel(pop, len(pop))]
+                for c1, c2 in zip(off[::2], off[1::2]):
+                    if random.random() < 0.7:
+                        tb.mate(c1, c2)
+                        del c1.fitness.values, c2.fitness.values
+                for m in off:
+                    if random.random() < 0.3:
+                        tb.mut(m)
+                        del m.fitness.values
+                for i in off:
+                    if not i.fitness.valid:
+                        i.fitness.values = tb.eval(i)
+                pop = off
+            return max(i.fitness.values[0] for i in pop)
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pygad():
+        import pygad
+
+        def _once(pn, gn):
+            inst = pygad.GA(
+                num_generations=gn,
+                num_parents_mating=pn // 2,
+                fitness_func=lambda g, sol, idx: _mkp_single(sol),
+                sol_per_pop=pn,
+                num_genes=MKP_ITEMS,
+                gene_type=int,
+                gene_space=[0, 1],
+                suppress_warnings=True,
+            )
+            inst.run()
+            return float(inst.best_solution()[1])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pymoo():
+        from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
+        from pymoo.core.problem import Problem
+        from pymoo.operators.crossover.ux import UniformCrossover
+        from pymoo.operators.mutation.bitflip import BitflipMutation
+        from pymoo.operators.sampling.rnd import BinaryRandomSampling
+        from pymoo.optimize import minimize
+
+        class MkpProb(Problem):
+            def __init__(self):
+                super().__init__(n_var=MKP_ITEMS, n_obj=1, xl=0, xu=1, vtype=bool)
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = -np.asarray(_mkp_batch(x), dtype=float)
+
+        def _once(pn, gn):
+            algo = PymooGA(
+                pop_size=pn,
+                sampling=BinaryRandomSampling(),
+                crossover=UniformCrossover(),
+                mutation=BitflipMutation(),
+                eliminate_duplicates=False,
+            )
+            return float(-minimize(MkpProb(), algo, ("n_gen", gn), verbose=False).F[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _radiate():
+        import radiate as rd
+
+        def _once(pn, gn):
+            eng = (
+                rd.Engine.int(MKP_ITEMS, init_range=(0, 2), bounds=(0, 2))
+                .fitness(_mkp_single)
+                .size(pn)
+                .limit(rd.Limit.generations(gn))
+            )
+            return float(eng.run().score[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    _print_table(
+        f"Multi-dim Knapsack ({MKP_ITEMS} items, 3 constraints | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        [
+            ("gars (capsule)", _gars_cap),
+            ("gars (expr)", _gars_expr),
+            ("gars (batch)", _gars_batch),
+            ("gars (python)", _gars_py),
+            ("radiate", _radiate),
+            ("deap", _deap),
+            ("pygad", _pygad),
+            ("pymoo", _pymoo),
+        ],
+    )
+
+
+def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
+    slots = uniform_slots(TSP_N, 0, TSP_N)
+    mc = GAConfig(
+        n_pop=n_pop,
+        n_gen=n_gen,
+        n_breed=n_pop // 2,
+        n_mutate=n_pop // 2,
+        n_compound=1,
+        unique=True,
+    )
+    w_mc = GAConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True
+    )
+    dist_list = TSP_DIST.tolist()
+
+    def _tsp_single(ind):
+        total = 0.0
+        for i in range(TSP_N):
+            total += dist_list[ind[i]][ind[(i + 1) % TSP_N]]
+        return -total
+
+    def _tsp_batch(pop):
+        arr = np.asarray(pop, dtype=int)
+        nxt = np.roll(arr, -1, axis=1)
+        return (-TSP_DIST[arr, nxt].sum(axis=1)).tolist()
+
+    def _gars_cap():
+        cap = make_tsp_scorer_capsule(dist_list)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
+            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
+    def _gars_batch():
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_batch=_tsp_batch),
+            lambda: GA(slots, mc).fit(fitness_batch=_tsp_batch).best_score,
+            runs,
+        )
+
+    def _gars_py():
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness=_tsp_single),
+            lambda: GA(slots, mc).fit(fitness=_tsp_single).best_score,
+            runs,
+        )
+
+    def _deap():
+        from deap import base, creator, tools
+
+        if not hasattr(creator, "TspFit"):
+            creator.create("TspFit", base.Fitness, weights=(1.0,))
+            creator.create("TspInd", list, fitness=creator.TspFit)
+        tb = base.Toolbox()
+        tb.register("indices", random.sample, range(TSP_N), TSP_N)
+        tb.register("ind", tools.initIterate, creator.TspInd, tb.indices)
+        tb.register("pop", tools.initRepeat, list, tb.ind)
+        tb.register("eval", lambda ind: (_tsp_single(ind),))
+        tb.register("mate", tools.cxPartialyMatched)
+        tb.register("mut", tools.mutShuffleIndexes, indpb=1 / TSP_N)
+        tb.register("sel", tools.selTournament, tournsize=3)
+
+        def _once(pn, gn):
+            pop = tb.pop(n=pn)
+            for i in pop:
+                i.fitness.values = tb.eval(i)
+            for _ in range(gn):
+                off = [tb.clone(i) for i in tb.sel(pop, len(pop))]
+                for c1, c2 in zip(off[::2], off[1::2]):
+                    if random.random() < 0.7:
+                        tb.mate(c1, c2)
+                        del c1.fitness.values, c2.fitness.values
+                for m in off:
+                    if random.random() < 0.3:
+                        tb.mut(m)
+                        del m.fitness.values
+                for i in off:
+                    if not i.fitness.valid:
+                        i.fitness.values = tb.eval(i)
+                pop = off
+            return max(i.fitness.values[0] for i in pop)
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pymoo():
+        from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
+        from pymoo.core.problem import Problem
+        from pymoo.operators.crossover.ox import OrderCrossover
+        from pymoo.operators.mutation.inversion import InversionMutation
+        from pymoo.operators.sampling.rnd import PermutationRandomSampling
+        from pymoo.optimize import minimize
+
+        class TspProb(Problem):
+            def __init__(self):
+                super().__init__(n_var=TSP_N, n_obj=1, xl=0, xu=TSP_N - 1, vtype=int)
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = -np.asarray(_tsp_batch(x), dtype=float)
+
+        def _once(pn, gn):
+            algo = PymooGA(
+                pop_size=pn,
+                sampling=PermutationRandomSampling(),
+                crossover=OrderCrossover(),
+                mutation=InversionMutation(),
+                eliminate_duplicates=False,
+            )
+            return float(-minimize(TspProb(), algo, ("n_gen", gn), verbose=False).F[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _radiate():
+        import radiate as rd
+
+        def _once(pn, gn):
+            eng = (
+                rd.Engine.permutation(list(range(TSP_N)))
+                .fitness(_tsp_single)
+                .size(pn)
+                .limit(rd.Limit.generations(gn))
+            )
+            return float(eng.run().score[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    _print_table(
+        f"TSP (N={TSP_N} cities, unique=True | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        [
+            ("gars (capsule)", _gars_cap),
+            ("gars (batch)", _gars_batch),
+            ("gars (python)", _gars_py),
+            ("radiate", _radiate),
+            ("deap", _deap),
+            ("pymoo", _pymoo),
+        ],
+    )
+
+
+def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
+    slots = FAN_SLOTS
+    n_slots = len(slots)
+    mc = GAConfig(
+        n_pop=n_pop,
+        n_gen=n_gen,
+        n_breed=n_pop // 2,
+        n_mutate=n_pop // 2,
+        n_compound=1,
+        unique=True,
+    )
+    w_mc = GAConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True
+    )
+    sal_list = FAN_SALARIES.tolist()
+    fpts_list = FAN_FPTS.tolist()
+
+    def _fan_single(ind):
+        if len(set(ind)) < n_slots:
+            return -1e6
+        sal = sum(sal_list[p] for p in ind)
+        if sal > FAN_CAP:
+            return FAN_CAP - sal
+        return sum(fpts_list[p] for p in ind)
+
+    def _fan_batch(pop):
+        arr = np.asarray(pop, dtype=int)
+        sal = FAN_SALARIES[arr].sum(axis=1)
+        pts = FAN_FPTS[arr].sum(axis=1)
+        scores = np.where(sal <= FAN_CAP, pts, FAN_CAP - sal)
+        for r in range(arr.shape[0]):
+            if len(set(arr[r].tolist())) < n_slots:
+                scores[r] = -1e6
+        return scores.tolist()
+
+    def _gars_cap():
+        cap = make_fantasy_scorer_capsule(sal_list, fpts_list, FAN_CAP)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
+            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
+    def _gars_batch():
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_batch=_fan_batch),
+            lambda: GA(slots, mc).fit(fitness_batch=_fan_batch).best_score,
+            runs,
+        )
+
+    def _gars_py():
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness=_fan_single),
+            lambda: GA(slots, mc).fit(fitness=_fan_single).best_score,
+            runs,
+        )
+
+    def _deap():
+        from deap import base, creator, tools
+
+        if not hasattr(creator, "FanFit"):
+            creator.create("FanFit", base.Fitness, weights=(1.0,))
+            creator.create("FanInd", list, fitness=creator.FanFit)
+        tb = base.Toolbox()
+
+        def _init_ind():
+            while True:
+                cand = [random.choice(s) for s in slots]
+                if len(set(cand)) == n_slots:
+                    return creator.FanInd(cand)
+
+        def _mut_ind(ind):
+            for j in range(n_slots):
+                if random.random() < 1 / n_slots:
+                    ind[j] = random.choice(slots[j])
+            return (ind,)
+
+        tb.register("ind", _init_ind)
+        tb.register("pop", tools.initRepeat, list, tb.ind)
+        tb.register("eval", lambda ind: (_fan_single(ind),))
+        tb.register("mate", tools.cxUniform, indpb=0.5)
+        tb.register("mut", _mut_ind)
+        tb.register("sel", tools.selTournament, tournsize=3)
+
+        def _once(pn, gn):
+            pop = tb.pop(n=pn)
+            for i in pop:
+                i.fitness.values = tb.eval(i)
+            for _ in range(gn):
+                off = [tb.clone(i) for i in tb.sel(pop, len(pop))]
+                for c1, c2 in zip(off[::2], off[1::2]):
+                    if random.random() < 0.7:
+                        tb.mate(c1, c2)
+                        del c1.fitness.values, c2.fitness.values
+                for m in off:
+                    if random.random() < 0.3:
+                        tb.mut(m)
+                        del m.fitness.values
+                for i in off:
+                    if not i.fitness.valid:
+                        i.fitness.values = tb.eval(i)
+                pop = off
+            return max(i.fitness.values[0] for i in pop)
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pygad():
+        import pygad
+
+        def _once(pn, gn):
+            g = pygad.GA(
+                num_generations=gn,
+                num_parents_mating=max(2, pn // 4),
+                fitness_func=lambda _g, sol, _idx: _fan_single([int(x) for x in sol]),
+                sol_per_pop=pn,
+                num_genes=n_slots,
+                gene_type=int,
+                gene_space=slots,
+                suppress_warnings=True,
+            )
+            g.run()
+            return float(g.best_solution()[1])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pymoo():
+        from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
+        from pymoo.core.problem import Problem
+        from pymoo.operators.crossover.ux import UniformCrossover
+        from pymoo.operators.mutation.pm import PolynomialMutation
+        from pymoo.operators.repair.rounding import RoundingRepair
+        from pymoo.operators.sampling.rnd import IntegerRandomSampling
+        from pymoo.optimize import minimize
+
+        xu = np.array([len(s) - 1 for s in slots], dtype=int)
+
+        class FanProb(Problem):
+            def __init__(self):
+                super().__init__(n_var=n_slots, n_obj=1, xl=0, xu=xu, vtype=int)
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                mapped = [
+                    [slots[j][int(x[r, j])] for j in range(n_slots)]
+                    for r in range(len(x))
+                ]
+                out["F"] = -np.asarray(_fan_batch(mapped), dtype=float)
+
+        def _once(pn, gn):
+            algo = PymooGA(
+                pop_size=pn,
+                sampling=IntegerRandomSampling(),
+                crossover=UniformCrossover(),
+                mutation=PolynomialMutation(repair=RoundingRepair()),
+                eliminate_duplicates=False,
+            )
+            return float(-minimize(FanProb(), algo, ("n_gen", gn), verbose=False).F[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    _print_table(
+        f"Fantasy NBA Lineup (60 players, 8 slots, unique=True | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        [
+            ("gars (capsule)", _gars_cap),
+            ("gars (batch)", _gars_batch),
+            ("gars (python)", _gars_py),
+            ("deap", _deap),
+            ("pygad", _pygad),
             ("pymoo", _pymoo),
         ],
     )
@@ -533,7 +1110,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark gars vs Python GA solvers")
     parser.add_argument(
         "--problem",
-        choices=["sum", "knapsack", "nqueens", "all"],
+        choices=["sum", "knapsack", "nqueens", "mkp", "tsp", "fantasy", "all"],
         default="all",
     )
     parser.add_argument("--n-pop", type=int, default=1000)
@@ -547,6 +1124,12 @@ def main() -> None:
         run_knapsack_suite(args.n_pop, args.n_gen, args.runs)
     if args.problem in ("nqueens", "all"):
         run_nqueens_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("mkp", "all"):
+        run_mkp_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("tsp", "all"):
+        run_tsp_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("fantasy", "all"):
+        run_fantasy_suite(args.n_pop, args.n_gen, args.runs)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,201 @@
+"""Generic expression IR DSL compiled and evaluated natively in Rust."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+
+def _coerce(value: Expr | int | float) -> tuple[Any, ...]:
+    if isinstance(value, Expr):
+        return value.node
+    return ("const", float(value))
+
+
+class Expr:
+    """Expression node compiled into the Rust GA evaluator."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, node: tuple[Any, ...]) -> None:
+        self.node = node
+
+    def __neg__(self) -> Expr:
+        return Expr(("neg", self.node))
+
+    def __abs__(self) -> Expr:
+        return Expr(("abs", self.node))
+
+    def __add__(self, other: Expr | int | float) -> Expr:
+        return Expr(("add", self.node, _coerce(other)))
+
+    def __radd__(self, other: int | float) -> Expr:
+        return Expr(("add", _coerce(other), self.node))
+
+    def __sub__(self, other: Expr | int | float) -> Expr:
+        return Expr(("sub", self.node, _coerce(other)))
+
+    def __rsub__(self, other: int | float) -> Expr:
+        return Expr(("sub", _coerce(other), self.node))
+
+    def __mul__(self, other: Expr | int | float) -> Expr:
+        return Expr(("mul", self.node, _coerce(other)))
+
+    def __rmul__(self, other: int | float) -> Expr:
+        return Expr(("mul", _coerce(other), self.node))
+
+    def __truediv__(self, other: Expr | int | float) -> Expr:
+        return Expr(("div", self.node, _coerce(other)))
+
+    def __rtruediv__(self, other: int | float) -> Expr:
+        return Expr(("div", _coerce(other), self.node))
+
+    def __lt__(self, other: Expr | int | float) -> Expr:
+        return Expr(("lt", self.node, _coerce(other)))
+
+    def __le__(self, other: Expr | int | float) -> Expr:
+        return Expr(("le", self.node, _coerce(other)))
+
+    def __gt__(self, other: Expr | int | float) -> Expr:
+        return Expr(("gt", self.node, _coerce(other)))
+
+    def __ge__(self, other: Expr | int | float) -> Expr:
+        return Expr(("ge", self.node, _coerce(other)))
+
+    def __eq__(self, other: object) -> Expr:  # type: ignore[override]
+        if not isinstance(other, Expr | int | float):
+            return NotImplemented  # type: ignore[return-value]
+        return Expr(("eq", self.node, _coerce(other)))
+
+    def __ne__(self, other: object) -> Expr:  # type: ignore[override]
+        if not isinstance(other, Expr | int | float):
+            return NotImplemented  # type: ignore[return-value]
+        return Expr(("ne", self.node, _coerce(other)))
+
+    def __and__(self, other: Expr | int | float) -> Expr:
+        return Where(self, Where(other, 1.0, 0.0), 0.0)
+
+    def __or__(self, other: Expr | int | float) -> Expr:
+        return Where(self, 1.0, Where(other, 1.0, 0.0))
+
+    def __invert__(self) -> Expr:
+        return Where(self, 0.0, 1.0)
+
+    def abs(self) -> Expr:
+        return Expr(("abs", self.node))
+
+    def min(self, other: Expr | int | float) -> Expr:
+        return Expr(("min", self.node, _coerce(other)))
+
+    def max(self, other: Expr | int | float) -> Expr:
+        return Expr(("max", self.node, _coerce(other)))
+
+    def clip(self, low: Expr | int | float, high: Expr | int | float) -> Expr:
+        return self.max(low).min(high)
+
+    def pairwise_sum(self) -> Expr:
+        return Expr(("pairwise_sum", self.node))
+
+
+class _WhenThen:
+    def __init__(self, cond: Expr | int | float, then_expr: Expr | int | float) -> None:
+        self._cond = cond
+        self._then = then_expr
+
+    def otherwise(self, else_expr: Expr | int | float) -> Expr:
+        return Where(self._cond, self._then, else_expr)
+
+
+class _When:
+    def __init__(self, cond: Expr | int | float) -> None:
+        self._cond = cond
+
+    def then(self, then_expr: Expr | int | float) -> _WhenThen:
+        return _WhenThen(self._cond, then_expr)
+
+
+def when(cond: Expr | int | float) -> _When:
+    """Start a Polars-style `when(cond).then(a).otherwise(b)` expression."""
+    return _When(cond)
+
+
+class _GenesNamespace:
+    """Polars-style namespace for individual-level gene expressions."""
+
+    def __getitem__(self, index: int) -> Expr:
+        return Gene(index)
+
+    def sum(self) -> Expr:
+        return Sum()
+
+    def dot(self, weights: Sequence[float]) -> Expr:
+        return Dot(weights)
+
+    def dot_nz(self, weights: Sequence[float]) -> Expr:
+        return DotNz(weights)
+
+
+class _PairNamespace:
+    """Polars-style namespace for pairwise `(i, j)` gene expressions."""
+
+    i = Expr(("idx_i",))
+    j = Expr(("idx_j",))
+    gi = Expr(("gene_i",))
+    gj = Expr(("gene_j",))
+
+
+genes = _GenesNamespace()
+pair = _PairNamespace()
+
+
+def Const(value: float) -> Expr:
+    return Expr(("const", float(value)))
+
+
+lit = Const
+
+
+def Gene(index: int) -> Expr:
+    return Expr(("gene", int(index)))
+
+
+def Sum() -> Expr:
+    return Expr(("sum",))
+
+
+def Dot(weights: Sequence[float]) -> Expr:
+    return Expr(("dot", [float(w) for w in weights]))
+
+
+def DotNz(weights: Sequence[float]) -> Expr:
+    return Expr(("dot_nz", [float(w) for w in weights]))
+
+
+def Abs(value: Expr | int | float) -> Expr:
+    return Expr(("abs", _coerce(value)))
+
+
+def Min(a: Expr | int | float, b: Expr | int | float) -> Expr:
+    return Expr(("min", _coerce(a), _coerce(b)))
+
+
+def Max(a: Expr | int | float, b: Expr | int | float) -> Expr:
+    return Expr(("max", _coerce(a), _coerce(b)))
+
+
+def Where(
+    cond: Expr | int | float,
+    then_expr: Expr | int | float,
+    else_expr: Expr | int | float,
+) -> Expr:
+    return Expr(("where", _coerce(cond), _coerce(then_expr), _coerce(else_expr)))
+
+
+def PairwiseSum(pair_expr: Expr) -> Expr:
+    return Expr(("pairwise_sum", pair_expr.node))
+
+
+IdxI = pair.i
+IdxJ = pair.j
+GeneI = pair.gi
+GeneJ = pair.gj

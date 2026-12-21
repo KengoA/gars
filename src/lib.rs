@@ -1,3 +1,5 @@
+mod expr;
+
 use std::ffi::c_void;
 
 use pyo3::exceptions::PyValueError;
@@ -21,138 +23,6 @@ pub struct CapsuleScorer {
 
 unsafe impl Send for CapsuleScorer {}
 
-unsafe extern "C" fn default_sum_scorer(
-    rows: *const i64,
-    n_pop: usize,
-    n_genes: usize,
-    out_scores: *mut f64,
-    _user_data: *const c_void,
-) {
-    let flat = std::slice::from_raw_parts(rows, n_pop * n_genes);
-    let out = std::slice::from_raw_parts_mut(out_scores, n_pop);
-    out.par_iter_mut()
-        .zip(flat.par_chunks_exact(n_genes))
-        .for_each(|(score, ind)| {
-            *score = ind.iter().map(|&v| v as f64).sum();
-        });
-}
-
-struct KnapsackData {
-    weights: Vec<f64>,
-    values: Vec<f64>,
-    capacity: f64,
-}
-
-#[repr(C)]
-struct OwnedKnapsackCapsule {
-    scorer: CapsuleScorer,
-    _data: Box<KnapsackData>,
-}
-
-unsafe impl Send for OwnedKnapsackCapsule {}
-
-unsafe extern "C" fn knapsack_scorer(
-    rows: *const i64,
-    n_pop: usize,
-    n_genes: usize,
-    out_scores: *mut f64,
-    user_data: *const c_void,
-) {
-    let data = &*(user_data as *const KnapsackData);
-    let flat = std::slice::from_raw_parts(rows, n_pop * n_genes);
-    let out = std::slice::from_raw_parts_mut(out_scores, n_pop);
-    out.par_iter_mut()
-        .zip(flat.par_chunks_exact(n_genes))
-        .for_each(|(score, ind)| {
-            let mut wt = 0.0;
-            let mut val = 0.0;
-            for (j, &g) in ind.iter().enumerate() {
-                if g != 0 {
-                    wt += data.weights[j];
-                    val += data.values[j];
-                }
-            }
-            *score = if wt <= data.capacity {
-                val
-            } else {
-                data.capacity - wt
-            };
-        });
-}
-
-unsafe extern "C" fn nqueens_scorer(
-    rows: *const i64,
-    n_pop: usize,
-    n_genes: usize,
-    out_scores: *mut f64,
-    _user_data: *const c_void,
-) {
-    let flat = std::slice::from_raw_parts(rows, n_pop * n_genes);
-    let out = std::slice::from_raw_parts_mut(out_scores, n_pop);
-    out.par_iter_mut()
-        .zip(flat.par_chunks_exact(n_genes))
-        .for_each(|(score, ind)| {
-            let mut conflicts = 0usize;
-            for i in 0..n_genes {
-                for j in (i + 1)..n_genes {
-                    if (ind[i] - ind[j]).abs() == (j - i) as i64 {
-                        conflicts += 1;
-                    }
-                }
-            }
-            *score = -(conflicts as f64);
-        });
-}
-
-#[pyfunction]
-fn make_sum_scorer_capsule(py: Python<'_>) -> PyResult<Py<PyCapsule>> {
-    let scorer = CapsuleScorer {
-        func: default_sum_scorer,
-        user_data: 0,
-    };
-    let cap = PyCapsule::new_with_value(py, scorer, c"gars.batch_scorer")?;
-    Ok(cap.unbind())
-}
-
-#[pyfunction]
-fn make_knapsack_scorer_capsule(
-    py: Python<'_>,
-    weights: Vec<f64>,
-    values: Vec<f64>,
-    capacity: f64,
-) -> PyResult<Py<PyCapsule>> {
-    if weights.len() != values.len() {
-        return Err(PyValueError::new_err(
-            "weights and values must have same length",
-        ));
-    }
-    let data = Box::new(KnapsackData {
-        weights,
-        values,
-        capacity,
-    });
-    let user_data = (&*data as *const KnapsackData) as usize;
-    let owned = OwnedKnapsackCapsule {
-        scorer: CapsuleScorer {
-            func: knapsack_scorer,
-            user_data,
-        },
-        _data: data,
-    };
-    let cap = PyCapsule::new_with_value(py, owned, c"gars.batch_scorer")?;
-    Ok(cap.unbind())
-}
-
-#[pyfunction]
-fn make_nqueens_scorer_capsule(py: Python<'_>) -> PyResult<Py<PyCapsule>> {
-    let scorer = CapsuleScorer {
-        func: nqueens_scorer,
-        user_data: 0,
-    };
-    let cap = PyCapsule::new_with_value(py, scorer, c"gars.batch_scorer")?;
-    Ok(cap.unbind())
-}
-
 enum Scorer<'py> {
     Capsule {
         func: unsafe extern "C" fn(
@@ -163,6 +33,10 @@ enum Scorer<'py> {
             user_data: *const c_void,
         ),
         user_data: usize,
+    },
+    Expr {
+        expr: expr::Expr,
+        par_threshold: usize,
     },
     Batch(Bound<'py, PyAny>),
     Single(Bound<'py, PyAny>),
@@ -191,6 +65,24 @@ impl<'py> Scorer<'py> {
                     f(ptr, n_pop, n_genes, out_ptr, ud);
                 }
                 out
+            }
+            Scorer::Expr {
+                expr,
+                par_threshold,
+            } => {
+                if n_pop >= *par_threshold {
+                    let mut out = vec![0.0f64; n_pop];
+                    out.par_iter_mut()
+                        .zip(pop.par_chunks_exact(n_genes))
+                        .for_each(|(score, ind)| {
+                            *score = expr.eval(ind);
+                        });
+                    out
+                } else {
+                    pop.chunks_exact(n_genes)
+                        .map(|ind| expr.eval(ind))
+                        .collect()
+                }
             }
             Scorer::Batch(cb) => {
                 let py_pop: Vec<Vec<i64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
@@ -247,16 +139,16 @@ fn fill_random_individual(
     slots: &[Vec<i64>],
     unique: bool,
     slot: &mut [i64],
-) {
+) -> bool {
     if !unique {
         for (j, cands) in slots.iter().enumerate() {
             slot[j] = cands[rng.usize(..cands.len())];
         }
-        return;
+        return true;
     }
 
     let mut avail = Vec::new();
-    loop {
+    for _ in 0..256 {
         let mut ok = true;
         for (j, cands) in slots.iter().enumerate() {
             let mut picked = cands[rng.usize(..cands.len())];
@@ -276,9 +168,10 @@ fn fill_random_individual(
             slot[j] = picked;
         }
         if ok {
-            break;
+            return true;
         }
     }
+    false
 }
 
 fn create_random_pop(
@@ -287,21 +180,25 @@ fn create_random_pop(
     n_pop: usize,
     unique: bool,
     par_threshold: usize,
-) -> Vec<i64> {
+) -> PyResult<Vec<i64>> {
     let n_genes = slots.len();
     let mut pop = vec![0i64; n_pop * n_genes];
-    if n_pop >= par_threshold {
+    let ok = if n_pop >= par_threshold {
         pop.par_chunks_exact_mut(n_genes)
-            .for_each_init(fastrand::Rng::new, |trng, slot| {
-                fill_random_individual(trng, slots, unique, slot);
-            });
-        return pop;
+            .map_init(fastrand::Rng::new, |trng, slot| {
+                fill_random_individual(trng, slots, unique, slot)
+            })
+            .all(|x| x)
+    } else {
+        pop.chunks_exact_mut(n_genes)
+            .all(|slot| fill_random_individual(rng, slots, unique, slot))
+    };
+    if !ok {
+        return Err(PyValueError::new_err(
+            "Cannot satisfy unique=True constraint for the given slots",
+        ));
     }
-
-    for slot in pop.chunks_exact_mut(n_genes) {
-        fill_random_individual(rng, slots, unique, slot);
-    }
-    pop
+    Ok(pop)
 }
 
 fn select_parent(
@@ -326,16 +223,64 @@ fn select_parent(
     }
 }
 
+fn order_crossover(
+    rng: &mut fastrand::Rng,
+    p1: &[i64],
+    p2: &[i64],
+    slots: &[Vec<i64>],
+    child: &mut [i64],
+) {
+    let n = p1.len();
+    if n <= 1 {
+        child.copy_from_slice(p1);
+        return;
+    }
+    let mut a = rng.usize(..n);
+    let mut b = rng.usize(..n);
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    child[a..=b].copy_from_slice(&p1[a..=b]);
+
+    let mut p2_idx = (b + 1) % n;
+    for offset in 1..=(n - (b - a + 1)) {
+        let pos = (b + offset) % n;
+        let mut chosen = None;
+        for _ in 0..n {
+            let cand = p2[p2_idx];
+            p2_idx = (p2_idx + 1) % n;
+            let in_slice = child[a..=b].contains(&cand)
+                || (1..offset).any(|prev| child[(b + prev) % n] == cand);
+            if !in_slice && slots[pos].contains(&cand) {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        child[pos] = chosen.unwrap_or_else(|| {
+            slots[pos]
+                .iter()
+                .copied()
+                .find(|v| {
+                    !child[a..=b].contains(v)
+                        && !(1..offset).any(|prev| child[(b + prev) % n] == *v)
+                })
+                .unwrap_or(p1[pos])
+        });
+    }
+}
+
 fn breed_pop(
     rng: &mut fastrand::Rng,
     pop: &[i64],
     scores: &[f64],
-    n_genes: usize,
+    slots: &[Vec<i64>],
     n_breed: usize,
+    unique: bool,
     crossover: &str,
     selection: &str,
     tournament_k: usize,
 ) -> Vec<i64> {
+    let n_genes = slots.len();
     let n = scores.len();
     if n == 0 {
         return vec![];
@@ -354,13 +299,17 @@ fn breed_pop(
         out.extend_from_slice(&pop[idx * n_genes..(idx + 1) * n_genes]);
     }
 
+    let mut child = vec![0i64; n_genes];
     for _ in 0..n_breed {
         let i1 = select_parent(rng, scores, elite_indices, selection, tournament_k);
         let i2 = select_parent(rng, scores, elite_indices, selection, tournament_k);
         let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
         let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
 
-        if crossover == "one_point" && n_genes > 1 {
+        if unique {
+            order_crossover(rng, p1, p2, slots, &mut child);
+            out.extend_from_slice(&child);
+        } else if crossover == "one_point" && n_genes > 1 {
             let split = rng.usize(1..n_genes);
             out.extend_from_slice(&p1[..split]);
             out.extend_from_slice(&p2[split..]);
@@ -379,6 +328,7 @@ fn mutate_pop(
     slots: &[Vec<i64>],
     n_mutate: usize,
     max_swaps: usize,
+    unique: bool,
 ) {
     let n_genes = slots.len();
     let n_pop = pop.len() / n_genes;
@@ -398,8 +348,24 @@ fn mutate_pop(
         };
         for _ in 0..n_swaps {
             let pos = rng.usize(..n_genes);
-            let cands = &slots[pos];
-            buf[pos] = cands[rng.usize(..cands.len())];
+            if unique && n_genes >= 2 {
+                let other = (pos + 1 + rng.usize(..(n_genes - 1))) % n_genes;
+                if slots[pos].contains(&buf[other]) && slots[other].contains(&buf[pos]) {
+                    buf.swap(pos, other);
+                    continue;
+                }
+                let cands = &slots[pos];
+                let mut picked = cands[rng.usize(..cands.len())];
+                if buf.contains(&picked) {
+                    if let Some(&alt) = cands.iter().find(|v| !buf.contains(v)) {
+                        picked = alt;
+                    }
+                }
+                buf[pos] = picked;
+            } else {
+                let cands = &slots[pos];
+                buf[pos] = cands[rng.usize(..cands.len())];
+            }
         }
         pop.extend_from_slice(&buf);
     }
@@ -423,6 +389,7 @@ fn run_ga(
     seed: Option<u64>,
     parallel_threshold: usize,
     fitness_capsule: Option<Bound<'_, PyAny>>,
+    fitness_expr: Option<Bound<'_, PyAny>>,
     fitness_batch: Option<Bound<'_, PyAny>>,
     fitness_fn: Option<Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<Vec<i64>>, Vec<f64>)> {
@@ -447,19 +414,24 @@ fn run_ga(
             func: cs.func,
             user_data: cs.user_data,
         }
+    } else if let Some(expr_obj) = fitness_expr {
+        Scorer::Expr {
+            expr: expr::Expr::from_py(&expr_obj, slots.len())?,
+            par_threshold: parallel_threshold,
+        }
     } else if let Some(batch_cb) = fitness_batch {
         Scorer::Batch(batch_cb)
     } else if let Some(single_cb) = fitness_fn {
         Scorer::Single(single_cb)
     } else {
         return Err(PyValueError::new_err(
-            "Provide one of fitness_capsule, fitness_batch, or fitness",
+            "Provide one of fitness_capsule, fitness_expr, fitness_batch, or fitness",
         ));
     };
 
     let n_genes = slots.len();
     let mut rng = make_rng(seed);
-    let mut pop = create_random_pop(&mut rng, &slots, n_pop, unique, parallel_threshold);
+    let mut pop = create_random_pop(&mut rng, &slots, n_pop, unique, parallel_threshold)?;
 
     for _ in 0..n_compound {
         let mut scores = scorer.evaluate(py, &pop, n_genes, unique)?;
@@ -468,16 +440,17 @@ fn run_ga(
                 &mut rng,
                 &pop,
                 &scores,
-                n_genes,
+                &slots,
                 n_breed,
+                unique,
                 &crossover,
                 &selection,
                 tournament_k,
             );
-            mutate_pop(&mut rng, &mut pop, &slots, n_mutate, max_swaps);
+            mutate_pop(&mut rng, &mut pop, &slots, n_mutate, max_swaps, unique);
             scores = scorer.evaluate(py, &pop, n_genes, unique)?;
         }
-        let extra = create_random_pop(&mut rng, &slots, n_pop, unique, parallel_threshold);
+        let extra = create_random_pop(&mut rng, &slots, n_pop, unique, parallel_threshold)?;
         pop.extend_from_slice(&extra);
     }
 
@@ -489,8 +462,5 @@ fn run_ga(
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_ga, m)?)?;
-    m.add_function(wrap_pyfunction!(make_sum_scorer_capsule, m)?)?;
-    m.add_function(wrap_pyfunction!(make_knapsack_scorer_capsule, m)?)?;
-    m.add_function(wrap_pyfunction!(make_nqueens_scorer_capsule, m)?)?;
     Ok(())
 }

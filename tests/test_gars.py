@@ -1,12 +1,29 @@
+import ctypes
+
 import numpy as np
 import pytest
 from gars import (
     GA,
+    Abs,
+    Const,
+    Dot,
+    DotNz,
     GAConfig,
-    make_knapsack_scorer_capsule,
-    make_nqueens_scorer_capsule,
-    make_sum_scorer_capsule,
+    Gene,
+    GeneI,
+    GeneJ,
+    IdxI,
+    IdxJ,
+    Max,
+    Min,
+    PairwiseSum,
+    Sum,
+    Where,
+    genes,
+    lit,
+    pair,
     uniform_slots,
+    when,
 )
 
 
@@ -63,7 +80,34 @@ def test_batched_numpy_fitness_and_tournament():
     assert res.best_individual == [9, 9, 9, 9, 9]
 
 
-def test_rust_pycapsule_zero_ffi_and_parallel():
+def test_pycapsule_zero_ffi_and_parallel():
+    callback_type = ctypes.CFUNCTYPE(
+        None,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_void_p,
+    )
+
+    class CapsuleScorer(ctypes.Structure):
+        _fields_ = [
+            ("func", callback_type),
+            ("user_data", ctypes.c_size_t),
+        ]
+
+    @callback_type
+    def sum_scorer(rows, n_pop, n_genes, out_scores, _user_data):
+        for i in range(n_pop):
+            base = i * n_genes
+            out_scores[i] = float(sum(rows[base + j] for j in range(n_genes)))
+
+    scorer = CapsuleScorer(func=sum_scorer, user_data=0)
+    pycapsule_new = ctypes.pythonapi.PyCapsule_New
+    pycapsule_new.restype = ctypes.py_object
+    pycapsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    cap = pycapsule_new(ctypes.byref(scorer), b"gars.batch_scorer", None)
+
     slots = uniform_slots(6, 0, 10)
     ga = GA(
         slots,
@@ -77,21 +121,9 @@ def test_rust_pycapsule_zero_ffi_and_parallel():
             seed=123,
         ),
     )
-    res = ga.fit(fitness_capsule=make_sum_scorer_capsule())
+    res = ga.fit(fitness_capsule=cap)
     assert res.best_score == 54.0
     assert res.best_individual == [9, 9, 9, 9, 9, 9]
-
-    kp_cap = make_knapsack_scorer_capsule([2.0, 3.0], [10.0, 20.0], 3.0)
-    kp_res = GA(uniform_slots(2, 0, 2), GAConfig(n_pop=20, n_gen=5, seed=1)).fit(
-        fitness_capsule=kp_cap
-    )
-    assert kp_res.best_score == 20.0
-
-    nq_cap = make_nqueens_scorer_capsule()
-    nq_res = GA(
-        uniform_slots(4, 0, 4), GAConfig(n_pop=30, n_gen=10, unique=True, seed=1)
-    ).fit(fitness_capsule=nq_cap)
-    assert nq_res.best_score == 0.0
 
 
 def test_validation_errors():
@@ -121,3 +153,135 @@ def test_validation_errors():
         GA(uniform_slots(2, 0, 3), GAConfig(n_pop=5, n_gen=1, n_compound=1)).fit(
             fitness_batch=lambda p: [1.0]
         )
+    with pytest.raises(ValueError, match="Gene index 5 out of bounds"):
+        GA(uniform_slots(2, 0, 3), GAConfig(n_pop=4, n_gen=1, n_compound=1)).fit(
+            fitness_expr=Gene(5)
+        )
+    with pytest.raises(ValueError, match="dot weights length 1 != n_genes 2"):
+        GA(uniform_slots(2, 0, 3), GAConfig(n_pop=4, n_gen=1, n_compound=1)).fit(
+            fitness_expr=Dot([1.0])
+        )
+    with pytest.raises(ValueError, match="Cannot satisfy unique=True"):
+        GA([[1], [1]], GAConfig(n_pop=4, n_gen=1, unique=True)).fit(fitness=sum)
+
+
+def test_fitness_expr_dsl_and_parallel():
+    # Sum + arithmetic + parallel threshold
+    res_sum = GA(
+        uniform_slots(4, 0, 10),
+        GAConfig(
+            n_pop=64, n_gen=15, n_breed=20, n_mutate=20, parallel_threshold=32, seed=42
+        ),
+    ).fit(fitness_expr=Sum())
+    assert res_sum.best_score == 36.0
+
+    # Knapsack via DotNz + Where
+    wt = DotNz([2.0, 3.0])
+    val = DotNz([10.0, 20.0])
+    kp_expr = Where(wt <= 3.0, val, 3.0 - wt)
+    res_kp = GA(
+        uniform_slots(2, 0, 2),
+        GAConfig(n_pop=20, n_gen=5, n_breed=10, n_mutate=10, seed=1),
+    ).fit(fitness_expr=kp_expr)
+    assert res_kp.best_score == 20.0
+
+    # N-Queens via PairwiseSum
+    nq_expr = -PairwiseSum(Abs(GeneI - GeneJ) == (IdxJ - IdxI))
+    res_nq = GA(
+        uniform_slots(4, 0, 4),
+        GAConfig(n_pop=30, n_gen=10, n_breed=15, n_mutate=15, unique=True, seed=1),
+    ).fit(fitness_expr=nq_expr)
+    assert res_nq.best_score == 0.0
+
+    # Exercise all Expr operators & reflected operators
+    g0 = Gene(0)
+    g1 = Gene(1)
+    rich_expr = (
+        Const(1.0)
+        + (1.0 + g0)
+        + (2.0 - g1)
+        + (g0 * 2.0)
+        + (2.0 * g0)
+        + (g0 / 2.0)
+        + (4.0 / (g1 + 1.0))
+        + abs(g0 - g1)
+        + Min(g0, g1)
+        + Max(g0, g1)
+        + Dot([1.0, 2.0])
+        + (g0 < g1)
+        + (g0 > g1)
+        + (g0 >= g1)
+        + (g0 != g1)
+        + (g0 == g1)
+        + PairwiseSum(
+            Where(
+                (GeneI != GeneJ) & (IdxI < IdxJ) if False else (GeneI != GeneJ),
+                Min(IdxI, IdxJ)
+                + Max(GeneI, GeneJ)
+                + abs(GeneI - GeneJ)
+                + (-GeneI) / 2.0,
+                0.0,
+            )
+            + (1.0 + IdxI)
+            - (2.0 - IdxJ)
+            + (IdxI * 2.0)
+            + (2.0 / (IdxJ + 1.0))
+            + (GeneI <= GeneJ)
+            + (GeneI > GeneJ)
+            + (GeneI >= GeneJ)
+        )
+    )
+    assert (g0 == "not_an_expr") is False
+    assert (g0 != "not_an_expr") is True
+    res_rich = GA(
+        [[1, 2], [2, 3]],
+        GAConfig(n_pop=10, n_gen=1, n_breed=2, n_mutate=2, n_compound=1, seed=1),
+    ).fit(fitness_expr=rich_expr)
+    assert len(res_rich.scores) == 16
+
+
+def test_polars_style_expr_syntax():
+    # Sum via genes.sum()
+    res_sum = GA(
+        uniform_slots(4, 0, 10),
+        GAConfig(n_pop=50, n_gen=12, n_breed=20, n_mutate=20, seed=42),
+    ).fit(fitness_expr=genes.sum())
+    assert res_sum.best_score == 36.0
+
+    # Knapsack via genes.dot_nz() + when().then().otherwise()
+    wt = genes.dot_nz([2.0, 3.0])
+    val = genes.dot_nz([10.0, 20.0])
+    kp_expr = when(wt <= 3.0).then(val).otherwise(3.0 - wt)
+    res_kp = GA(
+        uniform_slots(2, 0, 2),
+        GAConfig(n_pop=20, n_gen=5, n_breed=10, n_mutate=10, seed=1),
+    ).fit(fitness_expr=kp_expr)
+    assert res_kp.best_score == 20.0
+
+    # N-Queens via pair + .abs() + .pairwise_sum()
+    nq_expr = -((pair.gi - pair.gj).abs() == (pair.j - pair.i)).pairwise_sum()
+    res_nq = GA(
+        uniform_slots(4, 0, 4),
+        GAConfig(n_pop=30, n_gen=10, n_breed=15, n_mutate=15, unique=True, seed=1),
+    ).fit(fitness_expr=nq_expr)
+    assert res_nq.best_score == 0.0
+
+    # Indexing, dot, clip, &, |, ~, lit
+    chain_expr = (
+        genes.dot([1.0, 2.0]).clip(0.0, 10.0)
+        + genes[0].abs()
+        + lit(1.0)
+        + ((genes[0] < genes[1]) & ~(genes[0] == 0) | (genes[1] > 10))
+    )
+    res_chain = GA(
+        [[1, 2], [2, 3]],
+        GAConfig(n_pop=8, n_gen=1, n_breed=2, n_mutate=2, n_compound=1, seed=1),
+    ).fit(fitness_expr=chain_expr)
+    assert len(res_chain.scores) == 14
+
+    # Division by zero returns 0.0 instead of NaN/Inf
+    div0 = (genes[0] / 0.0) + PairwiseSum(pair.gi / 0.0)
+    res_div0 = GA([[1, 2], [3, 4]], GAConfig(n_pop=4, n_gen=1, n_compound=1)).fit(
+        fitness_expr=div0
+    )
+    assert all(s == 0.0 for s in res_div0.scores)

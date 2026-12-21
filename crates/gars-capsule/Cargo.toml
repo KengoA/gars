@@ -1,0 +1,10 @@
+[package]
+name = "gars-capsule"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Rust helper for building zero-FFI PyCapsule fitness scorers for gars"
+license = "MIT"
+
+[dependencies]
+pyo3 = "0.29"
+rayon = "1"

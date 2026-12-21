@@ -1,0 +1,12 @@
+[package]
+name = "gars-bench-capsules"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gars_bench_capsules"
+crate-type = ["cdylib"]
+
+[dependencies]
+gars-capsule = { path = "../../crates/gars-capsule" }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
