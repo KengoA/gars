@@ -241,7 +241,7 @@ def _validate_objectives_args(
 
 
 def _validate_multi_args(algorithm: str, n_partitions: int) -> None:
-    if algorithm not in ("nsga2", "nsga3"):
+    if algorithm not in ("nsga2", "nsga3", "moead"):
         raise ValueError(f"Unsupported multi-objective algorithm: {algorithm!r}")
     if n_partitions < 1:
         raise ValueError("n_partitions must be >= 1")
@@ -872,6 +872,7 @@ class ContinuousConfig(_BaseConfig):
     mutation: str = "gaussian"
     mutation_sigma: float = 0.1
     algorithm: str = "ga"
+    pso_topology: str = "gbest"
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -881,8 +882,10 @@ class ContinuousConfig(_BaseConfig):
             raise ValueError(f"Unsupported mutation: {self.mutation!r}")
         if self.mutation_sigma <= 0.0:
             raise ValueError("mutation_sigma must be > 0")
-        if self.algorithm not in ("ga", "pso", "cmaes"):
+        if self.algorithm not in ("ga", "pso", "cmaes", "sep-cmaes"):
             raise ValueError(f"Unsupported continuous algorithm: {self.algorithm!r}")
+        if self.pso_topology not in ("gbest", "lbest"):
+            raise ValueError(f"Unsupported pso_topology: {self.pso_topology!r}")
 
 
 @dataclass
@@ -1103,6 +1106,7 @@ class ContinuousGA:
             self.config.max_time,
             self.config.max_evals,
             self.config.eliminate_duplicates,
+            self.config.pso_topology,
         )
         return ContinuousResult(
             population=pop,
@@ -1214,10 +1218,17 @@ class ContinuousGA:
 class MixedConfig(ContinuousConfig):
     """Configuration for mixed-variable GA runs (:class:`MixedGA`).
 
-    Continuous genes use ``crossover`` (``"sbx"``, ``"blend"``, ``"uniform"``),
+    Continuous genes use ``crossover`` (``"sbx"``, ``"blend"``, ``"uniform"``, ``"de"``),
     ``mutation`` (``"gaussian"``, ``"polynomial"``), and ``mutation_sigma``.
     Discrete genes automatically use uniform crossover and random-choice mutation.
     """
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.algorithm != "ga":
+            raise ValueError(
+                f"MixedGA only supports algorithm='ga', got {self.algorithm!r}"
+            )
 
 
 @dataclass

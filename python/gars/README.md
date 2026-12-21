@@ -14,7 +14,7 @@ Detailed reference for solvers, configuration, constraints, expression IR, state
 
 All three solvers expose the same three methods:
 - `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult` (with `history`)
-- `.fit_multi(..., algorithm="nsga2" | "nsga3", n_partitions=12)` -> `ParetoResult` (NSGA-II or many-objective NSGA-III)
+- `.fit_multi(..., algorithm="nsga2" | "nsga3" | "moead", n_partitions=12)` -> `ParetoResult` (NSGA-II, NSGA-III, or MOEA/D)
 - `.session(...)` -> `GASession`, `ContinuousSession`, or `MixedSession`
 
 ## 2. Configuration
@@ -45,10 +45,11 @@ Solver-specific fields:
   - `crossover` (`"uniform"`): `"uniform"`, `"one_point"`, or `"two_point"`
   - `max_swaps` (`2`): `1` or `2` gene swaps per mutation
 - **`ContinuousConfig`**:
-  - `algorithm` (`"ga"`): `"ga"`, `"pso"` (Particle Swarm Optimization), or `"cmaes"` (CMA-ES)
+  - `algorithm` (`"ga"`): `"ga"`, `"pso"`, `"cmaes"`, or `"sep-cmaes"` (diagonal covariance for high dimensions)
+  - `pso_topology` (`"gbest"`): `"gbest"` or `"lbest"` (ring neighborhood for multimodal PSO)
   - `crossover` (`"sbx"`): `"sbx"`, `"blend"`, `"uniform"`, or `"de"` (Differential Evolution)
   - `mutation` (`"gaussian"`): `"gaussian"` or `"polynomial"`
-  - `mutation_sigma` (`0.1`): Gaussian std dev as a fraction of `(high - low)` (also used as initial step-size fraction for `"cmaes"`)
+  - `mutation_sigma` (`0.1`): Gaussian std dev as a fraction of `(high - low)` (also used as initial step-size fraction for `"cmaes"` / `"sep-cmaes"`)
 - **`MixedConfig`** (inherits `ContinuousConfig`):
   - `crossover`, `mutation`, and `mutation_sigma` apply to continuous `(low, high)` genes; discrete genes automatically use uniform crossover and random-choice mutation.
 

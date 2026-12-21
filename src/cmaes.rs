@@ -92,6 +92,7 @@ pub(crate) fn run_cmaes(
     target_score: Option<f64>,
     max_time: Option<f64>,
     max_evals: Option<usize>,
+    diagonal: bool,
     initial_population: Option<Vec<Vec<f64>>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let n = bounds.len();
@@ -163,30 +164,39 @@ pub(crate) fn run_cmaes(
         let mut sigma = init_sigma;
         let mut p_sigma = vec![0.0f64; n];
         let mut p_c = vec![0.0f64; n];
-        let mut c_mat = vec![vec![0.0f64; n]; n];
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..n {
-            c_mat[i][i] = 1.0;
-        }
-        let mut b_mat = c_mat.clone();
+        let mut c_diag = vec![1.0f64; n];
+        let mut c_mat = if diagonal {
+            vec![]
+        } else {
+            let mut m = vec![vec![0.0f64; n]; n];
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..n {
+                m[i][i] = 1.0;
+            }
+            m
+        };
+        let mut b_mat = if diagonal { vec![] } else { c_mat.clone() };
         let mut d_vec = vec![1.0f64; n];
-        let mut inv_sqrt_c = c_mat.clone();
+        let mut inv_sqrt_c = if diagonal { vec![] } else { c_mat.clone() };
 
         for g in 0..n_gen {
             // Sample lambda candidates.
             let mut pop = Vec::with_capacity(lambda * n);
-            let mut z_samples = Vec::with_capacity(lambda);
             for _ in 0..lambda {
                 let z: Vec<f64> = (0..n).map(|_| normal_sample(&mut rng)).collect();
                 for i in 0..n {
-                    let mut step = 0.0;
-                    for j in 0..n {
-                        step += b_mat[i][j] * d_vec[j] * z[j];
-                    }
+                    let step = if diagonal {
+                        d_vec[i] * z[i]
+                    } else {
+                        let mut s = 0.0;
+                        for j in 0..n {
+                            s += b_mat[i][j] * d_vec[j] * z[j];
+                        }
+                        s
+                    };
                     let (lo, hi) = bounds[i];
                     pop.push((mean[i] + sigma * step).clamp(lo, hi));
                 }
-                z_samples.push(z);
             }
             repair_real_pop(py, repair.as_ref(), &mut pop, &bounds)?;
 
@@ -264,10 +274,15 @@ pub(crate) fn run_cmaes(
             let ps_decay = (1.0 - c_sigma).max(0.0);
             let ps_scale = (c_sigma * (2.0 - c_sigma) * mu_eff).sqrt();
             for i in 0..n {
-                let mut inv_y = 0.0;
-                for j in 0..n {
-                    inv_y += inv_sqrt_c[i][j] * y_mean[j];
-                }
+                let inv_y = if diagonal {
+                    y_mean[i] / d_vec[i]
+                } else {
+                    let mut s = 0.0;
+                    for j in 0..n {
+                        s += inv_sqrt_c[i][j] * y_mean[j];
+                    }
+                    s
+                };
                 p_sigma[i] = ps_decay * p_sigma[i] + ps_scale * inv_y;
             }
             let ps_norm = p_sigma.iter().map(|&v| v * v).sum::<f64>().sqrt();
@@ -284,20 +299,33 @@ pub(crate) fn run_cmaes(
                 p_c[i] = (1.0 - c_c) * p_c[i] + pc_scale * y_mean[i];
             }
 
-            // Update covariance matrix C.
+            // Update covariance matrix C (diagonal for sep-CMA-ES, full otherwise).
             let c1_corr = (1.0 - h_sig) * c_c * (2.0 - c_c);
             let c_base = 1.0 - c_1 - c_mu + c_1 * c1_corr;
-            for i in 0..n {
-                for j in 0..=i {
+            if diagonal {
+                for i in 0..n {
                     let mut rank_mu = 0.0;
                     for (rank_i, &idx) in order.iter().take(mu).enumerate() {
                         let yi = (last_pop[idx * n + i] - old_mean[i]) / sigma;
-                        let yj = (last_pop[idx * n + j] - old_mean[j]) / sigma;
-                        rank_mu += weights[rank_i] * yi * yj;
+                        rank_mu += weights[rank_i] * yi * yi;
                     }
-                    let val = c_base * c_mat[i][j] + c_1 * p_c[i] * p_c[j] + c_mu * rank_mu;
-                    c_mat[i][j] = val;
-                    c_mat[j][i] = val;
+                    c_diag[i] =
+                        (c_base * c_diag[i] + c_1 * p_c[i] * p_c[i] + c_mu * rank_mu).max(1e-24);
+                    d_vec[i] = c_diag[i].sqrt();
+                }
+            } else {
+                for i in 0..n {
+                    for j in 0..=i {
+                        let mut rank_mu = 0.0;
+                        for (rank_i, &idx) in order.iter().take(mu).enumerate() {
+                            let yi = (last_pop[idx * n + i] - old_mean[i]) / sigma;
+                            let yj = (last_pop[idx * n + j] - old_mean[j]) / sigma;
+                            rank_mu += weights[rank_i] * yi * yj;
+                        }
+                        let val = c_base * c_mat[i][j] + c_1 * p_c[i] * p_c[j] + c_mu * rank_mu;
+                        c_mat[i][j] = val;
+                        c_mat[j][i] = val;
+                    }
                 }
             }
 
@@ -308,20 +336,22 @@ pub(crate) fn run_cmaes(
                 break;
             }
 
-            // Eigendecompose C periodically (every max(1, n/10) gens).
-            let eigen_freq = (n / 10).max(1);
-            if g % eigen_freq == 0 {
-                let (evals, evecs) = jacobi_eigen(c_mat.clone());
-                b_mat = evecs;
-                d_vec = evals.iter().map(|&e| e.sqrt()).collect();
-                for i in 0..n {
-                    for j in 0..=i {
-                        let mut s = 0.0;
-                        for k in 0..n {
-                            s += b_mat[i][k] * b_mat[j][k] / d_vec[k];
+            // Eigendecompose C periodically (every max(1, n/10) gens) for full CMA-ES.
+            if !diagonal {
+                let eigen_freq = (n / 10).max(1);
+                if g % eigen_freq == 0 {
+                    let (evals, evecs) = jacobi_eigen(c_mat.clone());
+                    b_mat = evecs;
+                    d_vec = evals.iter().map(|&e| e.sqrt()).collect();
+                    for i in 0..n {
+                        for j in 0..=i {
+                            let mut s = 0.0;
+                            for k in 0..n {
+                                s += b_mat[i][k] * b_mat[j][k] / d_vec[k];
+                            }
+                            inv_sqrt_c[i][j] = s;
+                            inv_sqrt_c[j][i] = s;
                         }
-                        inv_sqrt_c[i][j] = s;
-                        inv_sqrt_c[j][i] = s;
                     }
                 }
             }

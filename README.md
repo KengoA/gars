@@ -2,8 +2,8 @@
 
 Genetic algorithm solver for Python with a Rust (PyO3 + Rayon) backend.
 
-- Solvers: `DiscreteGA`, `ContinuousGA` (`ga`, `pso`, `cmaes`, `de`), and `MixedGA`
-- Single- and multi-objective: `.fit()` and `.fit_multi()` (`nsga2`, `nsga3`)
+- Solvers: `DiscreteGA`, `ContinuousGA` (`ga`, `pso`, `cmaes`, `sep-cmaes`, `de`), and `MixedGA`
+- Single- and multi-objective: `.fit()` and `.fit_multi()` (`nsga2`, `nsga3`, `moead`)
 - Constraints: `g(x) <= 0` and `h(x) = 0` via Deb's feasibility rules
 - Evaluation: `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` (Rust IR), `fitness_capsule` (`PyCapsule`)
 - Controls: `minimize`, `initial_population`, `patience` / `target_score` / `max_time` / `max_evals`, `eliminate_duplicates`, `.session()`

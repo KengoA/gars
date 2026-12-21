@@ -1636,3 +1636,106 @@ def test_pareto_indicators_and_mcdm():
         pr.pseudo_weights([1.0])
     with pytest.raises(ValueError, match="non-negative with positive sum"):
         pr.pseudo_weights([0.0, 0.0])
+
+
+def test_lbest_pso_sep_cmaes_moead_and_session_population():
+    # MixedConfig rejects non-GA algorithm
+    with pytest.raises(ValueError, match="MixedGA only supports algorithm='ga'"):
+        MixedConfig(algorithm="cmaes")
+    with pytest.raises(ValueError, match="Unsupported pso_topology"):
+        ContinuousConfig(pso_topology="ring")
+
+    # lbest PSO on 3D sphere
+    res_lbest = ContinuousGA(
+        uniform_bounds(3, -3.0, 3.0),
+        ContinuousConfig(
+            n_pop=24,
+            n_gen=40,
+            n_compound=1,
+            algorithm="pso",
+            pso_topology="lbest",
+            minimize=True,
+            seed=42,
+        ),
+    ).fit(fitness_expr=genes[0] ** 2 + genes[1] ** 2 + genes[2] ** 2)
+    assert res_lbest.best_score < 0.1
+
+    # sep-CMA-ES on 30D sphere
+    res_sep = ContinuousGA(
+        uniform_bounds(30, -3.0, 3.0),
+        ContinuousConfig(
+            n_pop=20,
+            n_gen=120,
+            n_compound=1,
+            mutation_sigma=0.3,
+            algorithm="sep-cmaes",
+            minimize=True,
+            seed=7,
+        ),
+    ).fit(fitness_expr=sum(genes[i] ** 2 for i in range(30)))
+    assert res_sep.best_score < 0.5
+
+    # MOEA/D on DiscreteGA, ContinuousGA (with constraints + minimize + on_generation), MixedGA
+    res_mo_d = DiscreteGA(
+        uniform_slots(3, 0, 5),
+        DiscreteConfig(n_pop=20, n_gen=10, seed=1),
+    ).fit_multi(
+        objectives_expr=[genes[0] + genes[1], genes[2]],
+        algorithm="moead",
+    )
+    assert len(res_mo_d.pareto_front[0]) >= 1
+
+    gens_m = []
+    res_mo_c = ContinuousGA(
+        uniform_bounds(3, 0.0, 1.0),
+        ContinuousConfig(n_pop=20, n_gen=15, minimize=True, seed=2),
+    ).fit_multi(
+        objectives_expr=[genes[0], (genes[1] - 0.5) ** 2 + genes[2] ** 2],
+        constraints_expr=[genes[0] + genes[1] - 1.5],
+        on_generation=lambda g, fs: gens_m.append((g, fs)) or True,
+        algorithm="moead",
+    )
+    assert len(gens_m) == 15
+    assert res_mo_c.hypervolume([1.5, 2.0]) > 0.0
+
+    res_mo_mix = MixedGA(
+        [(0.0, 1.0), [0, 1, 2]],
+        MixedConfig(n_pop=16, n_gen=10, minimize=True, seed=3),
+    ).fit_multi(
+        objectives_expr=[genes[0], genes[1] + (1.0 - genes[0])],
+        algorithm="moead",
+    )
+    assert len(res_mo_mix.pareto_front[0]) >= 1
+
+    # Two-layer Das-Dennis (6 objectives, n_partitions=6) on NSGA-III
+    res_6obj = ContinuousGA(
+        uniform_bounds(6, 0.0, 1.0),
+        ContinuousConfig(n_pop=40, n_gen=4, n_breed=20, n_mutate=20, seed=5),
+    ).fit_multi(
+        objectives_expr=[genes[i] for i in range(6)],
+        algorithm="nsga3",
+        n_partitions=6,
+    )
+    assert len(res_6obj.pareto_front[0]) >= 1
+
+    # Writable session.population across all three sessions
+    sd = DiscreteGA([[0, 1], [0, 1]], DiscreteConfig(n_pop=4, seed=1)).session(
+        fitness_expr=genes.sum()
+    )
+    sd.population = [[1, 1], [0, 1], [1, 0]]
+    sd.evaluate()
+    assert sd.best_score == 2.0
+
+    sc = ContinuousGA(
+        [(0.0, 1.0), (0.0, 1.0)], ContinuousConfig(n_pop=4, seed=1)
+    ).session(fitness_expr=genes.sum())
+    sc.population = [[0.9, 0.9], [0.2, 0.3]]
+    sc.evaluate()
+    assert sc.best_score == pytest.approx(1.8)
+
+    sm = MixedGA([(0.0, 1.0), [0, 1]], MixedConfig(n_pop=4, seed=1)).session(
+        fitness_expr=genes.sum()
+    )
+    sm.population = [[0.8, 1], [0.1, 0]]
+    sm.evaluate()
+    assert sm.best_score == pytest.approx(1.8)

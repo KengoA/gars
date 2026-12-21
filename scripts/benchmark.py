@@ -1364,6 +1364,23 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
             runs,
         )
 
+    def _gars_moead():
+        f1 = genes[0]
+        g = 1.0 + 9.0 * (genes.sum() - genes[0]) / float(n_dim - 1)
+        f2 = g * (1.0 - (f1 / g).sqrt())
+        zdt1_expr = [-f1, -f2]
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_rc).fit_multi(
+                objectives_expr=zdt1_expr, algorithm="moead"
+            ),
+            lambda: (
+                ContinuousGA(bounds, rc)
+                .fit_multi(objectives_expr=zdt1_expr, algorithm="moead")
+                .hypervolume([-1.1, -1.1])
+            ),
+            runs,
+        )
+
     def _deap():
         from deap import base, creator, tools
 
@@ -1471,6 +1488,7 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
         [
             ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
+            ("gars (moead)", _gars_moead),
             ("radiate", _radiate),
             ("deap", _deap),
             ("pymoo", _pymoo),
@@ -2002,6 +2020,31 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
         g4 = (cap_d + d) / 1.5 - 1.0
         return np.column_stack([g1, g2, g3, g4]).tolist()
 
+    def _spring_eval_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        d, cap_d, n_c = arr[:, 0], arr[:, 1], arr[:, 2]
+        scores = (-((n_c + 2.0) * cap_d * (d**2))).tolist()
+        g1 = 1.0 - ((cap_d**3) * n_c) / (71785.0 * (d**4))
+        g2 = (
+            (4.0 * (cap_d**2) - d * cap_d) / (12566.0 * (cap_d * (d**3) - (d**4)))
+            + 1.0 / (5108.0 * (d**2))
+            - 1.0
+        )
+        g3 = 1.0 - (140.45 * d) / ((cap_d**2) * n_c)
+        g4 = (cap_d + d) / 1.5 - 1.0
+        return scores, np.column_stack([g1, g2, g3, g4]).tolist()
+
+    def _gars_eval_batch():
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_rc).fit(evaluate_batch=_spring_eval_batch),
+            lambda: (
+                ContinuousGA(bounds, rc)
+                .fit(evaluate_batch=_spring_eval_batch)
+                .best_score
+            ),
+            runs,
+        )
+
     def _gars_expr():
         d, cap_d, n_c = genes[0], genes[1], genes[2]
         fit_e = -((n_c + 2.0) * cap_d * (d**2))
@@ -2121,6 +2164,7 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
         [
             ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
+            ("gars (eval_batch)", _gars_eval_batch),
             ("radiate", _radiate),
             ("pygad", _pygad),
             ("pymoo", _pymoo),
@@ -2445,6 +2489,25 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 runs,
             )
 
+        def _gars_lbest_pso(b=bounds, e=obj_expr):
+            cfg = ContinuousConfig(
+                n_pop=40,
+                n_gen=max(1, max_evals // 40),
+                n_compound=1,
+                algorithm="pso",
+                pso_topology="lbest",
+                minimize=True,
+                max_evals=max_evals,
+            )
+            w = ContinuousConfig(
+                n_pop=20, n_gen=2, algorithm="pso", pso_topology="lbest", minimize=True
+            )
+            return _bench_loop(
+                lambda: ContinuousGA(b, w).fit(fitness_expr=e),
+                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                runs,
+            )
+
         def _gars_ipop_cmaes(b=bounds, e=obj_expr):
             cfg = ContinuousConfig(
                 n_pop=20,
@@ -2513,6 +2576,7 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
             [
                 ("gars (ga)", _gars_ga),
                 ("gars (pso)", _gars_pso),
+                ("gars (lbest-pso)", _gars_lbest_pso),
                 ("gars (ipop-cmaes)", _gars_ipop_cmaes),
                 ("pymoo (ga)", _pymoo_ga),
                 ("pymoo (cmaes)", _pymoo_cmaes),

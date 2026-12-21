@@ -6,7 +6,8 @@ use rayon::prelude::*;
 use crate::constraints::{self, ConstraintScorer};
 use crate::expr::CompiledExpr;
 use crate::nsga2::{
-    build_ref_points, compute_ranks_and_crowd, nsga2_tournament, select_nsga_survivors,
+    build_ref_points, compute_ranks_and_crowd, moead_init_ideal, moead_pick_parents,
+    moead_replace_neighbors, moead_weights_and_neighbors, nsga2_tournament, select_nsga_survivors,
 };
 use crate::real::{blend_gene, normal_sample, poly_mutate_gene, sbx_gene};
 
@@ -770,6 +771,32 @@ impl MixedSession {
         pop_to_py(py, &self.vars, &self.pop)
     }
 
+    #[setter]
+    fn set_population(&mut self, pop: Vec<Vec<f64>>) -> PyResult<()> {
+        let mut flat = Vec::with_capacity(pop.len() * self.n_genes);
+        for (i, row) in pop.iter().enumerate() {
+            if row.len() != self.n_genes {
+                return Err(PyValueError::new_err(format!(
+                    "population[{i}] has length {}, expected {}",
+                    row.len(),
+                    self.n_genes
+                )));
+            }
+            for (j, &val) in row.iter().enumerate() {
+                match &self.vars[j] {
+                    VarKind::Continuous(lo, hi) => flat.push(val.clamp(*lo, *hi)),
+                    VarKind::Discrete(_) => flat.push(val.round()),
+                }
+            }
+        }
+        self.pop = flat;
+        self.scores.resize(pop.len(), 0.0);
+        if self.constraint_scorer.is_some() {
+            self.cvs.resize(pop.len(), 0.0);
+        }
+        Ok(())
+    }
+
     #[getter]
     fn scores(&self) -> Vec<f64> {
         if self.minimize {
@@ -1072,6 +1099,17 @@ pub fn run_mixed_nsga2(
     };
     let start_time = std::time::Instant::now();
     let mut eval_count = pop.len() / n_genes;
+    let is_moead = algorithm == "moead";
+    let (weights, neighbors) = if is_moead {
+        moead_weights_and_neighbors(&mut rng, n_pop, n_obj)
+    } else {
+        (vec![], vec![])
+    };
+    let mut ideal = if is_moead {
+        moead_init_ideal(&objs, n_obj)
+    } else {
+        vec![]
+    };
     let (mut ranks, mut crowd) =
         compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
 
@@ -1085,6 +1123,71 @@ pub fn run_mixed_nsga2(
             if start_time.elapsed().as_secs_f64() >= limit {
                 break;
             }
+        }
+        if is_moead {
+            let cur_n = pop.len() / n_genes;
+            let mut off = Vec::with_capacity(cur_n * n_genes);
+            for i in 0..cur_n {
+                let (i1, i2) = moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                let before = off.len();
+                crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut off);
+                for (j, vk) in vars.iter().enumerate() {
+                    if rng.f64() < 1.0 / (n_genes as f64).max(1.0) {
+                        match vk {
+                            VarKind::Discrete(choices) => {
+                                off[before + j] = choices[rng.usize(..choices.len())] as f64;
+                            }
+                            VarKind::Continuous(lo, hi) => {
+                                off[before + j] =
+                                    poly_mutate_gene(&mut rng, off[before + j], *lo, *hi);
+                            }
+                        }
+                    }
+                }
+            }
+            repair_mixed_pop(py, repair_py.as_ref(), &mut off, &vars)?;
+            eval_count += off.len() / n_genes;
+            let mut off_objs = scorer.eval(py, &off, &vars)?;
+            if minimize {
+                for row in &mut off_objs {
+                    for v in row.iter_mut() {
+                        *v = -*v;
+                    }
+                }
+            }
+            let off_cvs = match &constraint_scorer {
+                Some(cs) => cs.eval_mixed(py, &off, &vars)?,
+                None => vec![],
+            };
+            moead_replace_neighbors(
+                &mut rng,
+                &mut pop,
+                &mut objs,
+                &mut cvs,
+                &off,
+                &off_objs,
+                &off_cvs,
+                n_genes,
+                &weights,
+                &neighbors,
+                &mut ideal,
+                constraint_scorer.is_some(),
+            );
+            if on_generation.is_some() || g + 1 == n_gen {
+                (ranks, crowd) = compute_ranks_and_crowd(
+                    &objs,
+                    constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+                );
+            }
+            if let Some(ref cb) = on_generation {
+                let front_size = ranks.iter().filter(|&&r| r == 0).count();
+                if cb.call1((g, front_size))?.is_truthy().ok() == Some(false) {
+                    break;
+                }
+            }
+            continue;
         }
         let cur_n = pop.len() / n_genes;
         let mut combined = Vec::with_capacity((cur_n + n_breed + n_mutate) * n_genes);

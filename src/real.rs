@@ -664,6 +664,29 @@ impl ContinuousSession {
             .collect()
     }
 
+    #[setter]
+    fn set_population(&mut self, pop: Vec<Vec<f64>>) -> PyResult<()> {
+        let mut flat = Vec::with_capacity(pop.len() * self.n_genes);
+        for (i, row) in pop.iter().enumerate() {
+            if row.len() != self.n_genes {
+                return Err(PyValueError::new_err(format!(
+                    "population[{i}] has length {}, expected {}",
+                    row.len(),
+                    self.n_genes
+                )));
+            }
+            for (&val, &(lo, hi)) in row.iter().zip(self.bounds.iter()) {
+                flat.push(val.clamp(lo, hi));
+            }
+        }
+        self.pop = flat;
+        self.scores.resize(pop.len(), 0.0);
+        if self.constraint_scorer.is_some() {
+            self.cvs.resize(pop.len(), 0.0);
+        }
+        Ok(())
+    }
+
     #[getter]
     fn scores(&self) -> Vec<f64> {
         if self.minimize {
@@ -743,6 +766,7 @@ impl ContinuousSession {
     max_time=None,
     max_evals=None,
     eliminate_duplicates=false,
+    pso_topology="gbest".to_string(),
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
@@ -781,8 +805,9 @@ pub fn run_real_ga(
     max_time: Option<f64>,
     max_evals: Option<usize>,
     eliminate_duplicates: bool,
+    pso_topology: String,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
-    if algorithm == "cmaes" {
+    if algorithm == "cmaes" || algorithm == "sep-cmaes" {
         if n_pop == 0 {
             return Err(PyValueError::new_err("n_pop must be >= 1"));
         }
@@ -834,6 +859,7 @@ pub fn run_real_ga(
             target_score,
             max_time,
             max_evals,
+            algorithm == "sep-cmaes",
             initial_population,
         );
     }
@@ -875,6 +901,7 @@ pub fn run_real_ga(
             target_score,
             max_time,
             max_evals,
+            pso_topology,
             initial_population,
         );
     }
@@ -977,6 +1004,7 @@ fn run_pso(
     target_score: Option<f64>,
     max_time: Option<f64>,
     max_evals: Option<usize>,
+    pso_topology: String,
     initial_population: Option<Vec<Vec<f64>>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     if initial_population.is_some() {
@@ -1030,17 +1058,41 @@ fn run_pso(
     let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
 
+    let use_lbest = pso_topology == "lbest" && n_particles >= 3;
     let total_gens = n_compound * n_gen;
     for g in 0..total_gens {
         for p in 0..n_particles {
             let base = p * n_genes;
+            let best_neighbor = if use_lbest {
+                let left = (p + n_particles - 1) % n_particles;
+                let right = (p + 1) % n_particles;
+                let mut bn = left;
+                let bn_cv = if has_c { pbest_cvs[bn] } else { 0.0 };
+                let p_cv = if has_c { pbest_cvs[p] } else { 0.0 };
+                if crate::constraints::deb_better(pbest_scores[p], p_cv, pbest_scores[bn], bn_cv) {
+                    bn = p;
+                }
+                let bn_cv2 = if has_c { pbest_cvs[bn] } else { 0.0 };
+                let r_cv = if has_c { pbest_cvs[right] } else { 0.0 };
+                if crate::constraints::deb_better(
+                    pbest_scores[right],
+                    r_cv,
+                    pbest_scores[bn],
+                    bn_cv2,
+                ) {
+                    bn = right;
+                }
+                &pbest_pos[bn * n_genes..(bn + 1) * n_genes]
+            } else {
+                gbest_pos.as_slice()
+            };
             for j in 0..n_genes {
                 let (lo, hi) = session.bounds[j];
                 let r1 = session.rng.f64();
                 let r2 = session.rng.f64();
                 let v_new = w * vel[base + j]
                     + c1 * r1 * (pbest_pos[base + j] - session.pop[base + j])
-                    + c2 * r2 * (gbest_pos[j] - session.pop[base + j]);
+                    + c2 * r2 * (best_neighbor[j] - session.pop[base + j]);
                 let v_max = 0.5 * (hi - lo);
                 let v_clamped = v_new.clamp(-v_max, v_max);
                 vel[base + j] = v_clamped;

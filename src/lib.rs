@@ -942,6 +942,27 @@ impl GASession {
             .collect()
     }
 
+    #[setter]
+    fn set_population(&mut self, pop: Vec<Vec<i64>>) -> PyResult<()> {
+        let mut flat = Vec::with_capacity(pop.len() * self.n_genes);
+        for (i, row) in pop.iter().enumerate() {
+            if row.len() != self.n_genes {
+                return Err(PyValueError::new_err(format!(
+                    "population[{i}] has length {}, expected {}",
+                    row.len(),
+                    self.n_genes
+                )));
+            }
+            flat.extend_from_slice(row);
+        }
+        self.pop = flat;
+        self.scores.resize(pop.len(), 0.0);
+        if self.constraint_scorer.is_some() {
+            self.cvs.resize(pop.len(), 0.0);
+        }
+        Ok(())
+    }
+
     #[getter]
     fn scores(&self) -> Vec<f64> {
         if self.minimize {

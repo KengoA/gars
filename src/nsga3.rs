@@ -1,7 +1,8 @@
 use crate::nsga2::non_dominated_sort;
 
-/// Generate Das-Dennis uniform reference points on the `(n_obj - 1)`-simplex
-/// with `n_partitions` divisions per axis.
+/// Generate Das-Dennis uniform reference points on the `(n_obj - 1)`-simplex.
+/// Uses a two-layer Deb-Jain construction automatically when `n_obj > 5` and
+/// `n_partitions >= 6` to avoid combinatorial explosion.
 pub(crate) fn das_dennis(n_obj: usize, n_partitions: usize) -> Vec<Vec<f64>> {
     if n_obj == 0 {
         return vec![];
@@ -9,6 +10,20 @@ pub(crate) fn das_dennis(n_obj: usize, n_partitions: usize) -> Vec<Vec<f64>> {
     if n_obj == 1 {
         return vec![vec![1.0]];
     }
+    if n_obj > 5 && n_partitions >= 6 {
+        let outer = das_dennis_single(n_obj, 3);
+        let inner = das_dennis_single(n_obj, 2);
+        let mut combined = outer;
+        let center = 0.5 / n_obj as f64;
+        for pt in inner {
+            combined.push(pt.into_iter().map(|v| 0.5 * v + center).collect());
+        }
+        return combined;
+    }
+    das_dennis_single(n_obj, n_partitions)
+}
+
+fn das_dennis_single(n_obj: usize, n_partitions: usize) -> Vec<Vec<f64>> {
     let mut out = Vec::new();
     let mut cur = vec![0usize; n_obj];
     fn rec(
