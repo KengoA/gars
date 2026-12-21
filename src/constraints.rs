@@ -6,12 +6,22 @@ use rayon::prelude::*;
 
 use crate::expr::CompiledExpr;
 
-/// Total constraint violation for one individual under `g(x) <= 0`.
 #[inline]
-pub fn sum_violation(vals: &[f64]) -> f64 {
-    vals.iter()
-        .map(|&v| if v.is_finite() { v.max(0.0) } else { 1e30 })
-        .sum()
+fn val_violation(v: f64, is_eq: bool, eq_tol: f64) -> f64 {
+    if !v.is_finite() {
+        return 1e30;
+    }
+    if is_eq {
+        (v.abs() - eq_tol).max(0.0)
+    } else {
+        v.max(0.0)
+    }
+}
+
+/// Total constraint violation for one individual.
+#[inline]
+pub fn sum_violation(vals: &[f64], is_eq: bool, eq_tol: f64) -> f64 {
+    vals.iter().map(|&v| val_violation(v, is_eq, eq_tol)).sum()
 }
 
 /// Returns `true` if individual `a` is strictly better than `b` under Deb's feasibility rules
@@ -73,7 +83,7 @@ pub fn best_index(scores: &[f64], cvs: Option<&[f64]>) -> Option<usize> {
     Some(best)
 }
 
-pub enum ConstraintScorer {
+enum ConstraintMode {
     Expr {
         exprs: Vec<CompiledExpr>,
         par_threshold: usize,
@@ -82,67 +92,77 @@ pub enum ConstraintScorer {
     Single(Py<PyAny>),
 }
 
-impl ConstraintScorer {
-    pub fn from_py_discrete(
+impl ConstraintMode {
+    fn from_py_discrete(
         slots: &[Vec<i64>],
         parallel_threshold: usize,
-        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
-        constraints_batch: Option<Bound<'_, PyAny>>,
-        constraints_fn: Option<Bound<'_, PyAny>>,
+        expr_objs: Option<Vec<Bound<'_, PyAny>>>,
+        batch_cb: Option<Bound<'_, PyAny>>,
+        single_cb: Option<Bound<'_, PyAny>>,
+        label: &str,
     ) -> PyResult<Option<Self>> {
-        if let Some(expr_objs) = constraints_expr {
-            if expr_objs.is_empty() {
-                return Err(PyValueError::new_err("constraints_expr cannot be empty"));
+        if let Some(objs) = expr_objs {
+            if objs.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "{label}_expr cannot be empty"
+                )));
             }
-            let mut exprs = Vec::with_capacity(expr_objs.len());
-            for obj in expr_objs {
+            let mut exprs = Vec::with_capacity(objs.len());
+            for obj in objs {
                 exprs.push(CompiledExpr::from_py(&obj, slots)?);
             }
             Ok(Some(Self::Expr {
                 exprs,
                 par_threshold: parallel_threshold,
             }))
-        } else if let Some(cb) = constraints_batch {
+        } else if let Some(cb) = batch_cb {
             Ok(Some(Self::Batch(cb.unbind())))
-        } else if let Some(cb) = constraints_fn {
+        } else if let Some(cb) = single_cb {
             Ok(Some(Self::Single(cb.unbind())))
         } else {
             Ok(None)
         }
     }
 
-    pub fn from_py_real(
+    fn from_py_real(
         n_genes: usize,
         parallel_threshold: usize,
-        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
-        constraints_batch: Option<Bound<'_, PyAny>>,
-        constraints_fn: Option<Bound<'_, PyAny>>,
+        expr_objs: Option<Vec<Bound<'_, PyAny>>>,
+        batch_cb: Option<Bound<'_, PyAny>>,
+        single_cb: Option<Bound<'_, PyAny>>,
+        label: &str,
     ) -> PyResult<Option<Self>> {
-        if let Some(expr_objs) = constraints_expr {
-            if expr_objs.is_empty() {
-                return Err(PyValueError::new_err("constraints_expr cannot be empty"));
+        if let Some(objs) = expr_objs {
+            if objs.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "{label}_expr cannot be empty"
+                )));
             }
-            let mut exprs = Vec::with_capacity(expr_objs.len());
-            for obj in expr_objs {
+            let mut exprs = Vec::with_capacity(objs.len());
+            for obj in objs {
                 exprs.push(CompiledExpr::from_py_real(&obj, n_genes)?);
             }
             Ok(Some(Self::Expr {
                 exprs,
                 par_threshold: parallel_threshold,
             }))
-        } else if let Some(cb) = constraints_batch {
+        } else if let Some(cb) = batch_cb {
             Ok(Some(Self::Batch(cb.unbind())))
-        } else if let Some(cb) = constraints_fn {
+        } else if let Some(cb) = single_cb {
             Ok(Some(Self::Single(cb.unbind())))
         } else {
             Ok(None)
         }
     }
 
-    pub fn eval_discrete(&self, py: Python<'_>, pop: &[i64], n_genes: usize) -> PyResult<Vec<f64>> {
-        if pop.is_empty() || n_genes == 0 {
-            return Ok(vec![]);
-        }
+    fn eval_discrete(
+        &self,
+        py: Python<'_>,
+        pop: &[i64],
+        n_genes: usize,
+        is_eq: bool,
+        eq_tol: f64,
+    ) -> PyResult<Vec<f64>> {
         let n_pop = pop.len() / n_genes;
         match self {
             Self::Expr {
@@ -152,14 +172,7 @@ impl ConstraintScorer {
                 let eval_one = |ind: &[i64]| -> f64 {
                     exprs
                         .iter()
-                        .map(|e| {
-                            let v = e.eval(ind);
-                            if v.is_finite() {
-                                v.max(0.0)
-                            } else {
-                                1e30
-                            }
-                        })
+                        .map(|e| val_violation(e.eval(ind), is_eq, eq_tol))
                         .sum()
                 };
                 if n_pop >= *par_threshold {
@@ -179,24 +192,31 @@ impl ConstraintScorer {
                         rows.len()
                     )));
                 }
-                Ok(rows.iter().map(|r| sum_violation(r)).collect())
+                Ok(rows
+                    .iter()
+                    .map(|r| sum_violation(r, is_eq, eq_tol))
+                    .collect())
             }
             Self::Single(cb) => {
                 let bound = cb.bind(py);
                 let mut out = Vec::with_capacity(n_pop);
                 for chunk in pop.chunks_exact(n_genes) {
                     let row = bound.call1((chunk.to_vec(),))?.extract::<Vec<f64>>()?;
-                    out.push(sum_violation(&row));
+                    out.push(sum_violation(&row, is_eq, eq_tol));
                 }
                 Ok(out)
             }
         }
     }
 
-    pub fn eval_real(&self, py: Python<'_>, pop: &[f64], n_genes: usize) -> PyResult<Vec<f64>> {
-        if pop.is_empty() || n_genes == 0 {
-            return Ok(vec![]);
-        }
+    fn eval_real(
+        &self,
+        py: Python<'_>,
+        pop: &[f64],
+        n_genes: usize,
+        is_eq: bool,
+        eq_tol: f64,
+    ) -> PyResult<Vec<f64>> {
         let n_pop = pop.len() / n_genes;
         match self {
             Self::Expr {
@@ -206,14 +226,7 @@ impl ConstraintScorer {
                 let eval_one = |ind: &[f64]| -> f64 {
                     exprs
                         .iter()
-                        .map(|e| {
-                            let v = e.eval_f64(ind);
-                            if v.is_finite() {
-                                v.max(0.0)
-                            } else {
-                                1e30
-                            }
-                        })
+                        .map(|e| val_violation(e.eval_f64(ind), is_eq, eq_tol))
                         .sum()
                 };
                 if n_pop >= *par_threshold {
@@ -233,18 +246,189 @@ impl ConstraintScorer {
                         rows.len()
                     )));
                 }
-                Ok(rows.iter().map(|r| sum_violation(r)).collect())
+                Ok(rows
+                    .iter()
+                    .map(|r| sum_violation(r, is_eq, eq_tol))
+                    .collect())
             }
             Self::Single(cb) => {
                 let bound = cb.bind(py);
                 let mut out = Vec::with_capacity(n_pop);
                 for chunk in pop.chunks_exact(n_genes) {
                     let row = bound.call1((chunk.to_vec(),))?.extract::<Vec<f64>>()?;
-                    out.push(sum_violation(&row));
+                    out.push(sum_violation(&row, is_eq, eq_tol));
                 }
                 Ok(out)
             }
         }
+    }
+
+    fn eval_mixed(
+        &self,
+        py: Python<'_>,
+        pop: &[f64],
+        vars: &[crate::mixed::VarKind],
+        is_eq: bool,
+        eq_tol: f64,
+    ) -> PyResult<Vec<f64>> {
+        let n_genes = vars.len();
+        let n_pop = pop.len() / n_genes;
+        match self {
+            Self::Expr { .. } => self.eval_real(py, pop, n_genes, is_eq, eq_tol),
+            Self::Batch(cb) => {
+                let py_pop = crate::mixed::pop_to_py(py, vars, pop)?;
+                let res = cb.bind(py).call1((py_pop,))?;
+                let rows = res.extract::<Vec<Vec<f64>>>()?;
+                if rows.len() != n_pop {
+                    return Err(PyValueError::new_err(format!(
+                        "constraints_batch returned {} rows, expected {n_pop}",
+                        rows.len()
+                    )));
+                }
+                Ok(rows
+                    .iter()
+                    .map(|r| sum_violation(r, is_eq, eq_tol))
+                    .collect())
+            }
+            Self::Single(cb) => {
+                let bound = cb.bind(py);
+                let mut out = Vec::with_capacity(n_pop);
+                for chunk in pop.chunks_exact(n_genes) {
+                    let py_ind = crate::mixed::ind_to_py(py, vars, chunk)?;
+                    let row = bound.call1((py_ind,))?.extract::<Vec<f64>>()?;
+                    out.push(sum_violation(&row, is_eq, eq_tol));
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+pub struct ConstraintScorer {
+    ineq: Option<ConstraintMode>,
+    eq: Option<ConstraintMode>,
+    eq_tol: f64,
+}
+
+fn combine_cvs(a: Option<Vec<f64>>, b: Option<Vec<f64>>, n: usize) -> Vec<f64> {
+    match (a, b) {
+        (Some(mut va), Some(vb)) => {
+            for (dst, &src) in va.iter_mut().zip(vb.iter()) {
+                *dst += src;
+            }
+            va
+        }
+        (Some(va), None) => va,
+        (None, Some(vb)) => vb,
+        (None, None) => vec![0.0; n],
+    }
+}
+
+impl ConstraintScorer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_py_discrete(
+        slots: &[Vec<i64>],
+        parallel_threshold: usize,
+        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        constraints_batch: Option<Bound<'_, PyAny>>,
+        constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+    ) -> PyResult<Option<Self>> {
+        let ineq = ConstraintMode::from_py_discrete(
+            slots,
+            parallel_threshold,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+            "constraints",
+        )?;
+        let eq = ConstraintMode::from_py_discrete(
+            slots,
+            parallel_threshold,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            "eq_constraints",
+        )?;
+        if ineq.is_none() && eq.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(Self { ineq, eq, eq_tol }))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_py_real(
+        n_genes: usize,
+        parallel_threshold: usize,
+        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        constraints_batch: Option<Bound<'_, PyAny>>,
+        constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+    ) -> PyResult<Option<Self>> {
+        let ineq = ConstraintMode::from_py_real(
+            n_genes,
+            parallel_threshold,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+            "constraints",
+        )?;
+        let eq = ConstraintMode::from_py_real(
+            n_genes,
+            parallel_threshold,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            "eq_constraints",
+        )?;
+        if ineq.is_none() && eq.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(Self { ineq, eq, eq_tol }))
+        }
+    }
+
+    pub fn eval_discrete(&self, py: Python<'_>, pop: &[i64], n_genes: usize) -> PyResult<Vec<f64>> {
+        if pop.is_empty() || n_genes == 0 {
+            return Ok(vec![]);
+        }
+        let n_pop = pop.len() / n_genes;
+        let a = self
+            .ineq
+            .as_ref()
+            .map(|m| m.eval_discrete(py, pop, n_genes, false, self.eq_tol))
+            .transpose()?;
+        let b = self
+            .eq
+            .as_ref()
+            .map(|m| m.eval_discrete(py, pop, n_genes, true, self.eq_tol))
+            .transpose()?;
+        Ok(combine_cvs(a, b, n_pop))
+    }
+
+    pub fn eval_real(&self, py: Python<'_>, pop: &[f64], n_genes: usize) -> PyResult<Vec<f64>> {
+        if pop.is_empty() || n_genes == 0 {
+            return Ok(vec![]);
+        }
+        let n_pop = pop.len() / n_genes;
+        let a = self
+            .ineq
+            .as_ref()
+            .map(|m| m.eval_real(py, pop, n_genes, false, self.eq_tol))
+            .transpose()?;
+        let b = self
+            .eq
+            .as_ref()
+            .map(|m| m.eval_real(py, pop, n_genes, true, self.eq_tol))
+            .transpose()?;
+        Ok(combine_cvs(a, b, n_pop))
     }
 
     pub(crate) fn eval_mixed(
@@ -258,30 +442,16 @@ impl ConstraintScorer {
             return Ok(vec![]);
         }
         let n_pop = pop.len() / n_genes;
-        match self {
-            Self::Expr { .. } => self.eval_real(py, pop, n_genes),
-            Self::Batch(cb) => {
-                let py_pop = crate::mixed::pop_to_py(py, vars, pop)?;
-                let res = cb.bind(py).call1((py_pop,))?;
-                let rows = res.extract::<Vec<Vec<f64>>>()?;
-                if rows.len() != n_pop {
-                    return Err(PyValueError::new_err(format!(
-                        "constraints_batch returned {} rows, expected {n_pop}",
-                        rows.len()
-                    )));
-                }
-                Ok(rows.iter().map(|r| sum_violation(r)).collect())
-            }
-            Self::Single(cb) => {
-                let bound = cb.bind(py);
-                let mut out = Vec::with_capacity(n_pop);
-                for chunk in pop.chunks_exact(n_genes) {
-                    let py_ind = crate::mixed::ind_to_py(py, vars, chunk)?;
-                    let row = bound.call1((py_ind,))?.extract::<Vec<f64>>()?;
-                    out.push(sum_violation(&row));
-                }
-                Ok(out)
-            }
-        }
+        let a = self
+            .ineq
+            .as_ref()
+            .map(|m| m.eval_mixed(py, pop, vars, false, self.eq_tol))
+            .transpose()?;
+        let b = self
+            .eq
+            .as_ref()
+            .map(|m| m.eval_mixed(py, pop, vars, true, self.eq_tol))
+            .transpose()?;
+        Ok(combine_cvs(a, b, n_pop))
     }
 }

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Unified benchmark across **13 problems** comparing `gars` against `radiate`, `deap`, `pygad`, and `pymoo` (`n_pop=500, n_gen=32, runs=3`).
+Unified benchmark across **14 problems** comparing `gars` against `radiate`, `deap`, `pygad`, and `pymoo` (`n_pop=500, n_gen=32, runs=3` unless noted).
 
 Reproduce any suite locally:
 
@@ -28,5 +28,6 @@ uv run --no-sync --with deap --with pymoo --with radiate --with pygad python scr
 | **10D Unit-Ball Constrained** (opt `3.16`) | `18.35 ms` (`3.1`) | `38.97 ms` (`3.2`) | `26.33 ms` (`2.8`) | `197.66 ms` (`3.1`) | `457.08 ms` (`2.9`) | `436.60 ms` (`3.1`) |
 | **Tension/Compression Spring** (4 constr) | `17.50 ms` (`-0.0`) | `24.77 ms` (`-0.0`) | `267.82 ms` (`-0.0`) | — | `851.38 ms` (`-0.0`) | `434.25 ms` (`-0.0`) |
 | **10D ZDT1 NSGA-II** (front size) | `154.17 ms` (`500.0`) | `176.19 ms` (`465.7`) | `74.56 ms` (`11.3`) | `6510.21 ms` (`200.7`) | — | `386.14 ms` (`210.0`) |
+| **4-Obj DTLZ2 NSGA-III** (`n_pop=200`, front size) | `81.05 ms` (`200.0`) | `68.65 ms` (`200.0`) | — | — | — | `272.44 ms` (`84.0`) |
 | **Mixed-Variable Constrained** | `4.64 ms` (`27.5`) | `15.07 ms` (`27.5`) | — | — | `371.26 ms` (`27.4`) | `6228.39 ms` (`27.5`) |
 | **Pressure Vessel** (Mixed 4D, 3 constr) | `13.53 ms` (`-6337.9`) | `27.56 ms` (`-6773.5`) | — | — | `517.18 ms` (`-6921.6`) | `5653.69 ms` (`-6580.0`) |

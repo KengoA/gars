@@ -1041,3 +1041,202 @@ def test_mixed_ga_single_multi_constraints_and_session():
         mga.fit()
     with pytest.raises(ValueError, match="Provide exactly one"):
         mga.fit_multi()
+
+
+def test_minimize_history_eq_constraints_de_and_repair():
+    # minimize=True + history + eq_constraints_expr + crossover="de"
+    res_de = ContinuousGA(
+        uniform_bounds(3, -3.0, 3.0),
+        ContinuousConfig(
+            n_pop=80,
+            n_gen=40,
+            n_breed=32,
+            n_mutate=32,
+            n_compound=1,
+            crossover="de",
+            minimize=True,
+            eq_tol=1e-2,
+            seed=42,
+        ),
+    ).fit(
+        fitness_expr=genes[0] ** 2 + genes[1] ** 2 + genes[2] ** 2,
+        eq_constraints_expr=[genes[0] + genes[1] - 1.0],
+    )
+    assert res_de.is_feasible
+    assert len(res_de.history) == 40
+    assert res_de.history[-1] <= res_de.history[0]
+    assert abs(res_de.best_individual[0] + res_de.best_individual[1] - 1.0) <= 1e-2
+    assert res_de.best_score < 0.6
+
+    # minimize=True + target_score + DiscreteGA + repair
+    res_d = DiscreteGA(
+        uniform_slots(4, 0, 10),
+        DiscreteConfig(
+            n_pop=20,
+            n_gen=15,
+            n_breed=8,
+            n_mutate=8,
+            n_compound=1,
+            minimize=True,
+            target_score=4.0,
+            seed=1,
+        ),
+    ).fit(
+        fitness_expr=genes.sum(),
+        eq_constraints_expr=[genes[0] - 2.0],
+        repair=lambda ind: [max(1, g) for g in ind],
+    )
+    assert len(res_d.history) >= 1
+    assert res_d.best_score >= 4.0
+    assert all(g >= 1 for g in res_d.best_individual)
+
+    # MixedGA with minimize=True + eq_constraints + repair + session
+    mga_min = MixedGA(
+        [[1, 2, 3], (0.0, 5.0)],
+        MixedConfig(
+            n_pop=24,
+            n_gen=10,
+            n_breed=10,
+            n_mutate=10,
+            n_compound=1,
+            minimize=True,
+            seed=5,
+        ),
+    )
+    res_m = mga_min.fit(
+        fitness_expr=genes[0] + genes[1],
+        eq_constraints=lambda ind: [ind[1] - 2.0],
+        repair=lambda ind: [ind[0], min(ind[1], 3.0)],
+    )
+    assert res_m.best_score <= 4.0
+    assert len(res_m.history) == 10
+
+    msess = mga_min.session(fitness_expr=genes[0] + genes[1])
+    msess.step()
+    assert msess.best_score is not None and len(msess.scores) > 0
+
+    csess = ContinuousGA(
+        uniform_bounds(2, 0.0, 2.0), ContinuousConfig(n_pop=10, minimize=True, seed=1)
+    ).session(fitness_expr=genes[0] + genes[1])
+    csess.step()
+    assert csess.best_score is not None and len(csess.scores) > 0
+
+    dsess = DiscreteGA(
+        [[1, 2], [1, 2]], DiscreteConfig(n_pop=10, minimize=True, seed=1)
+    ).session(fitness_expr=genes.sum())
+    dsess.step()
+    assert dsess.best_score is not None and len(dsess.scores) > 0
+
+    # fit_multi with minimize=True + eq_constraints_batch + repair
+    mo_d = DiscreteGA(
+        [[0, 1], [0, 1]],
+        DiscreteConfig(n_pop=10, n_gen=2, n_breed=4, n_mutate=4, minimize=True),
+    ).fit_multi(
+        objectives_expr=[genes[0], genes[1]],
+        eq_constraints_batch=lambda pop: [[float(r[0] + r[1] - 1)] for r in pop],
+        repair=lambda ind: [1, 0] if ind[0] + ind[1] == 0 else ind,
+    )
+    assert len(mo_d.pareto_front[0]) > 0
+
+    mo_c = ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(n_pop=12, n_gen=3, n_breed=6, n_mutate=6, minimize=True),
+    ).fit_multi(
+        objectives_expr=[genes[0], genes[1]],
+        repair=lambda ind: [min(x, 0.9) for x in ind],
+    )
+    assert all(x <= 0.9 + 1e-9 for ind in mo_c.population for x in ind)
+
+    mo_m = mga_min.fit_multi(
+        objectives_expr=[genes[0], genes[1]],
+        repair=lambda ind: [ind[0], min(ind[1], 4.0)],
+    )
+    assert len(mo_m.population) == 24
+
+    # Validation errors
+    with pytest.raises(ValueError, match="eq_tol must be >= 0"):
+        DiscreteConfig(eq_tol=-0.1)
+    with pytest.raises(ValueError, match="repair returned length"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=4, n_gen=1)).fit(
+            fitness_expr=genes.sum(), repair=lambda ind: [0, 1]
+        )
+    with pytest.raises(ValueError, match="repair returned length"):
+        ContinuousGA(
+            uniform_bounds(2, 0.0, 1.0), ContinuousConfig(n_pop=4, n_gen=1)
+        ).fit(fitness_expr=genes.sum(), repair=lambda ind: [0.0])
+    with pytest.raises(ValueError, match="non-finite"):
+        ContinuousGA(
+            uniform_bounds(2, 0.0, 1.0), ContinuousConfig(n_pop=4, n_gen=1)
+        ).fit(fitness_expr=genes.sum(), repair=lambda ind: [float("nan"), 0.0])
+    with pytest.raises(ValueError, match="repair returned length"):
+        MixedGA([[0, 1], (0.0, 1.0)], MixedConfig(n_pop=4, n_gen=1)).fit(
+            fitness_expr=genes.sum(), repair=lambda ind: [0]
+        )
+    with pytest.raises(ValueError, match="non-finite"):
+        MixedGA([[0, 1], (0.0, 1.0)], MixedConfig(n_pop=4, n_gen=1)).fit(
+            fitness_expr=genes.sum(), repair=lambda ind: [0, float("inf")]
+        )
+
+
+def test_nsga3_many_objective():
+    # 4-objective DTLZ2 (7D -> 4 objectives, sum of f_i^2 = 1 on true Pareto front)
+    n_var, n_obj = 7, 4
+    g_expr = sum((genes[i] - 0.5) ** 2 for i in range(n_obj - 1, n_var))
+    objs = []
+    for m in range(n_obj):
+        prod = 1.0 + g_expr
+        for k in range(n_obj - 1 - m):
+            prod = prod * Cos(0.5 * 3.141592653589793 * genes[k])
+        if m > 0:
+            prod = prod * Sin(0.5 * 3.141592653589793 * genes[n_obj - 1 - m])
+        objs.append(prod)
+
+    pareto = ContinuousGA(
+        uniform_bounds(n_var, 0.0, 1.0),
+        ContinuousConfig(
+            n_pop=84,
+            n_gen=20,
+            n_breed=42,
+            n_mutate=42,
+            crossover="sbx",
+            mutation="polynomial",
+            minimize=True,
+            seed=42,
+        ),
+    ).fit_multi(objectives_expr=objs, algorithm="nsga3", n_partitions=6)
+
+    front_inds, front_objs = pareto.pareto_front
+    assert len(front_inds) > 10
+    mean_norm_sq = sum(sum(v * v for v in row) for row in front_objs) / len(front_objs)
+    assert abs(mean_norm_sq - 1.0) < 0.25
+
+    # Discrete & Mixed NSGA-III
+    mo_d = DiscreteGA(
+        [[0, 1] for _ in range(4)],
+        DiscreteConfig(n_pop=16, n_gen=3, n_breed=8, n_mutate=8, seed=1),
+    ).fit_multi(
+        objectives_expr=[genes[0], genes[1], genes[2] + genes[3]],
+        algorithm="nsga3",
+        n_partitions=3,
+    )
+    assert len(mo_d.population) == 16
+
+    mo_m = MixedGA(
+        [[0, 1], (0.0, 1.0), (0.0, 1.0)],
+        MixedConfig(n_pop=16, n_gen=3, n_breed=8, n_mutate=8, minimize=True, seed=1),
+    ).fit_multi(
+        objectives_expr=[genes[0], genes[1], genes[2]],
+        algorithm="nsga3",
+        n_partitions=3,
+    )
+    assert len(mo_m.population) == 16
+
+    # Validation errors
+    with pytest.raises(ValueError, match="Unsupported multi-objective algorithm"):
+        ContinuousGA(uniform_bounds(2, 0.0, 1.0)).fit_multi(
+            objectives_expr=[genes[0], genes[1]], algorithm="bad"
+        )
+    with pytest.raises(ValueError, match="n_partitions must be >= 1"):
+        ContinuousGA(uniform_bounds(2, 0.0, 1.0)).fit_multi(
+            objectives_expr=[genes[0], genes[1]], algorithm="nsga3", n_partitions=0
+        )

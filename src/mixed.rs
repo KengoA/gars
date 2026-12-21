@@ -5,7 +5,9 @@ use rayon::prelude::*;
 
 use crate::constraints::{self, ConstraintScorer};
 use crate::expr::CompiledExpr;
-use crate::nsga2::{compute_ranks_and_crowd, nsga2_select_survivors, nsga2_tournament};
+use crate::nsga2::{
+    build_ref_points, compute_ranks_and_crowd, nsga2_tournament, select_nsga_survivors,
+};
 use crate::real::{blend_gene, normal_sample, poly_mutate_gene, sbx_gene};
 
 #[derive(Clone)]
@@ -437,6 +439,39 @@ impl MixedMultiScorer {
     }
 }
 
+fn repair_mixed_pop(
+    py: Python<'_>,
+    repair: Option<&Py<PyAny>>,
+    pop: &mut [f64],
+    vars: &[VarKind],
+) -> PyResult<()> {
+    let Some(cb) = repair else {
+        return Ok(());
+    };
+    let n_genes = vars.len();
+    let bound = cb.bind(py);
+    for chunk in pop.chunks_exact_mut(n_genes) {
+        let py_ind = ind_to_py(py, vars, chunk)?;
+        let repaired = bound.call1((py_ind,))?.extract::<Vec<f64>>()?;
+        if repaired.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "repair returned length {}, expected {n_genes}",
+                repaired.len()
+            )));
+        }
+        for (dst, (&val, v)) in chunk.iter_mut().zip(repaired.iter().zip(vars.iter())) {
+            if !val.is_finite() {
+                return Err(PyValueError::new_err("repair returned non-finite value"));
+            }
+            *dst = match v {
+                VarKind::Discrete(_) => val.round(),
+                VarKind::Continuous(lo, hi) => val.clamp(*lo, *hi),
+            };
+        }
+    }
+    Ok(())
+}
+
 #[pyclass]
 pub struct MixedSession {
     vars: Vec<VarKind>,
@@ -450,9 +485,11 @@ pub struct MixedSession {
     mutation: String,
     mutation_sigma: f64,
     parallel_threshold: usize,
+    minimize: bool,
     rng: fastrand::Rng,
     scorer: MixedScorer,
     constraint_scorer: Option<ConstraintScorer>,
+    repair: Option<Py<PyAny>>,
     pop: Vec<f64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
@@ -472,12 +509,18 @@ impl MixedSession {
         mutation_sigma: f64,
         seed: Option<u64>,
         parallel_threshold: usize,
+        minimize: bool,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
         constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
         constraints_batch: Option<Bound<'_, PyAny>>,
         constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+        repair: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if n_pop == 0 {
             return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -497,6 +540,10 @@ impl MixedSession {
             constraints_expr,
             constraints_batch,
             constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
         )?;
         Ok(Self {
             vars,
@@ -510,9 +557,11 @@ impl MixedSession {
             mutation,
             mutation_sigma,
             parallel_threshold,
+            minimize,
             rng: crate::make_rng(seed),
             scorer,
             constraint_scorer,
+            repair: repair.map(|r| r.unbind()),
             pop: vec![],
             scores: vec![],
             cvs: vec![],
@@ -554,6 +603,12 @@ impl MixedSession {
         constraints_fn=None,
         mutation="gaussian".to_string(),
         initial_population=None,
+        minimize=false,
+        eq_constraints_expr=None,
+        eq_constraints_batch=None,
+        eq_constraints_fn=None,
+        eq_tol=1e-6,
+        repair=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -577,6 +632,12 @@ impl MixedSession {
         constraints_fn: Option<Bound<'_, PyAny>>,
         mutation: String,
         initial_population: Option<Vec<Vec<f64>>>,
+        minimize: bool,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+        repair: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             variables,
@@ -590,12 +651,18 @@ impl MixedSession {
             mutation_sigma,
             seed,
             parallel_threshold,
+            minimize,
             fitness_expr,
             fitness_batch,
             fitness_fn,
             constraints_expr,
             constraints_batch,
             constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
+            repair,
         )?;
         if let Some(init) = initial_population {
             session.pop = seed_mixed_pop(
@@ -605,6 +672,7 @@ impl MixedSession {
                 session.parallel_threshold,
                 Some(init),
             )?;
+            repair_mixed_pop(py, session.repair.as_ref(), &mut session.pop, &session.vars)?;
             session.evaluate(py)?;
         } else if init_pop {
             session.create_random_pop(py)?;
@@ -619,11 +687,18 @@ impl MixedSession {
             self.n_pop,
             self.parallel_threshold,
         );
+        repair_mixed_pop(py, self.repair.as_ref(), &mut self.pop, &self.vars)?;
         self.evaluate(py)
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.scores = self.scorer.evaluate(py, &self.pop, &self.vars)?;
+        let mut scores = self.scorer.evaluate(py, &self.pop, &self.vars)?;
+        if self.minimize {
+            for s in &mut scores {
+                *s = -*s;
+            }
+        }
+        self.scores = scores;
         self.cvs = match &self.constraint_scorer {
             Some(cs) => cs.eval_mixed(py, &self.pop, &self.vars)?,
             None => vec![],
@@ -660,16 +735,18 @@ impl MixedSession {
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         self.breed();
         self.mutate();
+        repair_mixed_pop(py, self.repair.as_ref(), &mut self.pop, &self.vars)?;
         self.evaluate(py)
     }
 
     fn add_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
-        let extra = create_random_mixed_pop(
+        let mut extra = create_random_mixed_pop(
             &mut self.rng,
             &self.vars,
             self.n_pop,
             self.parallel_threshold,
         );
+        repair_mixed_pop(py, self.repair.as_ref(), &mut extra, &self.vars)?;
         self.pop.extend_from_slice(&extra);
         self.evaluate(py)
     }
@@ -681,7 +758,11 @@ impl MixedSession {
 
     #[getter]
     fn scores(&self) -> Vec<f64> {
-        self.scores.clone()
+        if self.minimize {
+            self.scores.iter().map(|&s| -s).collect()
+        } else {
+            self.scores.clone()
+        }
     }
 
     #[getter]
@@ -693,7 +774,8 @@ impl MixedSession {
     fn best_score(&self) -> Option<f64> {
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = constraints::best_index(&self.scores, cvs)?;
-        Some(self.scores[idx])
+        let val = self.scores[idx];
+        Some(if self.minimize { -val } else { val })
     }
 
     #[getter]
@@ -733,6 +815,12 @@ impl MixedSession {
     tol=1e-9,
     target_score=None,
     initial_population=None,
+    minimize=false,
+    eq_constraints_expr=None,
+    eq_constraints_batch=None,
+    eq_constraints_fn=None,
+    eq_tol=1e-6,
+    repair=None,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_mixed_ga(
@@ -761,7 +849,13 @@ pub fn run_mixed_ga(
     tol: f64,
     target_score: Option<f64>,
     initial_population: Option<Vec<Vec<f64>>>,
-) -> PyResult<(Vec<Py<PyList>>, Vec<f64>, Option<Vec<f64>>)> {
+    minimize: bool,
+    eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    eq_constraints_batch: Option<Bound<'_, PyAny>>,
+    eq_constraints_fn: Option<Bound<'_, PyAny>>,
+    eq_tol: f64,
+    repair: Option<Bound<'_, PyAny>>,
+) -> PyResult<(Vec<Py<PyList>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let mut session = MixedSession::build(
         variables,
         n_pop,
@@ -774,12 +868,18 @@ pub fn run_mixed_ga(
         mutation_sigma,
         seed,
         parallel_threshold,
+        minimize,
         fitness_expr,
         fitness_batch,
         fitness_fn,
         constraints_expr,
         constraints_batch,
         constraints_fn,
+        eq_constraints_expr,
+        eq_constraints_batch,
+        eq_constraints_fn,
+        eq_tol,
+        repair,
     )?;
     if initial_population.is_some() {
         session.pop = seed_mixed_pop(
@@ -789,18 +889,22 @@ pub fn run_mixed_ga(
             session.parallel_threshold,
             initial_population,
         )?;
+        repair_mixed_pop(py, session.repair.as_ref(), &mut session.pop, &session.vars)?;
         session.evaluate(py)?;
     } else {
         session.create_random_pop(py)?;
     }
 
-    let mut stopper = crate::EarlyStopper::new(patience, tol, target_score);
+    let internal_target = target_score.map(|t| if minimize { -t } else { t });
+    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target);
+    let mut history = Vec::with_capacity(n_compound * n_gen);
     for _ in 0..n_compound {
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
-            if let Some(ref cb) = on_generation {
-                if let Some(best) = session.best_score() {
+            if let Some(best) = session.best_score() {
+                history.push(best);
+                if let Some(ref cb) = on_generation {
                     if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
                         stopped = true;
                         break;
@@ -815,8 +919,9 @@ pub fn run_mixed_ga(
         if stopped {
             break;
         }
-        let extra =
+        let mut extra =
             create_random_mixed_pop(&mut session.rng, &session.vars, n_pop, parallel_threshold);
+        repair_mixed_pop(py, session.repair.as_ref(), &mut extra, &session.vars)?;
         session.pop.extend_from_slice(&extra);
         session.evaluate(py)?;
     }
@@ -825,6 +930,7 @@ pub fn run_mixed_ga(
         session.population(py)?,
         session.scores(),
         session.constraint_violations(),
+        history,
     ))
 }
 
@@ -848,6 +954,14 @@ pub fn run_mixed_ga(
     constraints_fn=None,
     mutation="gaussian".to_string(),
     initial_population=None,
+    minimize=false,
+    eq_constraints_expr=None,
+    eq_constraints_batch=None,
+    eq_constraints_fn=None,
+    eq_tol=1e-6,
+    repair=None,
+    algorithm="nsga2".to_string(),
+    n_partitions=12,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_mixed_nsga2(
@@ -870,6 +984,14 @@ pub fn run_mixed_nsga2(
     constraints_fn: Option<Bound<'_, PyAny>>,
     mutation: String,
     initial_population: Option<Vec<Vec<f64>>>,
+    minimize: bool,
+    eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    eq_constraints_batch: Option<Bound<'_, PyAny>>,
+    eq_constraints_fn: Option<Bound<'_, PyAny>>,
+    eq_tol: f64,
+    repair: Option<Bound<'_, PyAny>>,
+    algorithm: String,
+    n_partitions: usize,
 ) -> PyResult<(Vec<Py<PyList>>, Vec<Vec<f64>>, Vec<usize>, Option<Vec<f64>>)> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -889,7 +1011,12 @@ pub fn run_mixed_nsga2(
         constraints_expr,
         constraints_batch,
         constraints_fn,
+        eq_constraints_expr,
+        eq_constraints_batch,
+        eq_constraints_fn,
+        eq_tol,
     )?;
+    let repair_py = repair.map(|r| r.unbind());
     let mut rng = crate::make_rng(seed);
     let mut pop = seed_mixed_pop(
         &mut rng,
@@ -898,7 +1025,17 @@ pub fn run_mixed_nsga2(
         parallel_threshold,
         initial_population,
     )?;
+    repair_mixed_pop(py, repair_py.as_ref(), &mut pop, &vars)?;
     let mut objs = scorer.eval(py, &pop, &vars)?;
+    let n_obj = objs.first().map(|r| r.len()).unwrap_or(0);
+    let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
+    if minimize {
+        for row in &mut objs {
+            for v in row.iter_mut() {
+                *v = -*v;
+            }
+        }
+    }
     let mut cvs = match &constraint_scorer {
         Some(cs) => cs.eval_mixed(py, &pop, &vars)?,
         None => vec![],
@@ -926,16 +1063,26 @@ pub fn run_mixed_nsga2(
             mutation_sigma,
             &mutation,
         );
+        repair_mixed_pop(py, repair_py.as_ref(), &mut combined, &vars)?;
 
-        let all_objs = scorer.eval(py, &combined, &vars)?;
+        let mut all_objs = scorer.eval(py, &combined, &vars)?;
+        if minimize {
+            for row in &mut all_objs {
+                for v in row.iter_mut() {
+                    *v = -*v;
+                }
+            }
+        }
         let all_cvs = match &constraint_scorer {
             Some(cs) => cs.eval_mixed(py, &combined, &vars)?,
             None => vec![],
         };
-        let (kept, _) = nsga2_select_survivors(
+        let (kept, _) = select_nsga_survivors(
+            &mut rng,
             &all_objs,
             constraint_scorer.as_ref().map(|_| all_cvs.as_slice()),
             n_pop,
+            ref_points.as_deref(),
         );
         let mut next_pop = Vec::with_capacity(kept.len() * n_genes);
         let mut next_objs = Vec::with_capacity(kept.len());
@@ -964,6 +1111,13 @@ pub fn run_mixed_nsga2(
         }
     }
 
+    if minimize {
+        for row in &mut objs {
+            for v in row.iter_mut() {
+                *v = -*v;
+            }
+        }
+    }
     Ok((
         pop_to_py(py, &vars, &pop)?,
         objs,

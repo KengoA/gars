@@ -233,6 +233,33 @@ fn breed_real_pop(
         out.extend_from_slice(&pop[idx * n_genes..(idx + 1) * n_genes]);
     }
 
+    if crossover == "de" {
+        let f_weight = 0.5;
+        let cr = 0.9;
+        for _ in 0..n_breed {
+            let i0 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
+            let ib = elite_indices[rng.usize(..elite_indices.len())];
+            let r1 = rng.usize(..n);
+            let r2 = rng.usize(..n);
+            let p0 = &pop[i0 * n_genes..(i0 + 1) * n_genes];
+            let pb = &pop[ib * n_genes..(ib + 1) * n_genes];
+            let pr1 = &pop[r1 * n_genes..(r1 + 1) * n_genes];
+            let pr2 = &pop[r2 * n_genes..(r2 + 1) * n_genes];
+            let j_rand = rng.usize(..n_genes);
+            for j in 0..n_genes {
+                let (lo, hi) = bounds[j];
+                let val = if j == j_rand || rng.f64() < cr {
+                    (p0[j] + f_weight * (pb[j] - p0[j]) + f_weight * (pr1[j] - pr2[j]))
+                        .clamp(lo, hi)
+                } else {
+                    p0[j]
+                };
+                out.push(val);
+            }
+        }
+        return out;
+    }
+
     for _ in 0..n_breed {
         let i1 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
         let i2 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
@@ -341,9 +368,11 @@ pub struct ContinuousSession {
     mutation: String,
     mutation_sigma: f64,
     parallel_threshold: usize,
+    minimize: bool,
     rng: fastrand::Rng,
     scorer: RealScorer,
     constraint_scorer: Option<crate::constraints::ConstraintScorer>,
+    repair: Option<Py<PyAny>>,
     pop: Vec<f64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
@@ -363,12 +392,18 @@ impl ContinuousSession {
         mutation_sigma: f64,
         seed: Option<u64>,
         parallel_threshold: usize,
+        minimize: bool,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
         constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
         constraints_batch: Option<Bound<'_, PyAny>>,
         constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+        repair: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if n_pop == 0 {
             return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -397,6 +432,10 @@ impl ContinuousSession {
             constraints_expr,
             constraints_batch,
             constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
         )?;
         Ok(Self {
             bounds,
@@ -410,9 +449,11 @@ impl ContinuousSession {
             mutation,
             mutation_sigma,
             parallel_threshold,
+            minimize,
             rng: crate::make_rng(seed),
             scorer,
             constraint_scorer,
+            repair: repair.map(|r| r.unbind()),
             pop: vec![],
             scores: vec![],
             cvs: vec![],
@@ -443,6 +484,12 @@ impl ContinuousSession {
         constraints_fn=None,
         mutation="gaussian".to_string(),
         initial_population=None,
+        minimize=false,
+        eq_constraints_expr=None,
+        eq_constraints_batch=None,
+        eq_constraints_fn=None,
+        eq_tol=1e-6,
+        repair=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -466,6 +513,12 @@ impl ContinuousSession {
         constraints_fn: Option<Bound<'_, PyAny>>,
         mutation: String,
         initial_population: Option<Vec<Vec<f64>>>,
+        minimize: bool,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+        repair: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             bounds,
@@ -479,12 +532,18 @@ impl ContinuousSession {
             mutation_sigma,
             seed,
             parallel_threshold,
+            minimize,
             fitness_expr,
             fitness_batch,
             fitness_fn,
             constraints_expr,
             constraints_batch,
             constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
+            repair,
         )?;
         if let Some(init) = initial_population {
             session.pop = seed_real_pop(
@@ -493,6 +552,12 @@ impl ContinuousSession {
                 session.n_pop,
                 session.parallel_threshold,
                 Some(init),
+            )?;
+            crate::repair_real_pop(
+                py,
+                session.repair.as_ref(),
+                &mut session.pop,
+                &session.bounds,
             )?;
             session.evaluate(py)?;
         } else if init_pop {
@@ -508,11 +573,18 @@ impl ContinuousSession {
             self.n_pop,
             self.parallel_threshold,
         );
+        crate::repair_real_pop(py, self.repair.as_ref(), &mut self.pop, &self.bounds)?;
         self.evaluate(py)
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.scores = self.scorer.evaluate(py, &self.pop, self.n_genes)?;
+        let mut scores = self.scorer.evaluate(py, &self.pop, self.n_genes)?;
+        if self.minimize {
+            for s in &mut scores {
+                *s = -*s;
+            }
+        }
+        self.scores = scores;
         self.cvs = match &self.constraint_scorer {
             Some(cs) => cs.eval_real(py, &self.pop, self.n_genes)?,
             None => vec![],
@@ -549,16 +621,18 @@ impl ContinuousSession {
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         self.breed();
         self.mutate();
+        crate::repair_real_pop(py, self.repair.as_ref(), &mut self.pop, &self.bounds)?;
         self.evaluate(py)
     }
 
     fn add_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
-        let extra = create_random_real_pop(
+        let mut extra = create_random_real_pop(
             &mut self.rng,
             &self.bounds,
             self.n_pop,
             self.parallel_threshold,
         );
+        crate::repair_real_pop(py, self.repair.as_ref(), &mut extra, &self.bounds)?;
         self.pop.extend_from_slice(&extra);
         self.evaluate(py)
     }
@@ -573,7 +647,11 @@ impl ContinuousSession {
 
     #[getter]
     fn scores(&self) -> Vec<f64> {
-        self.scores.clone()
+        if self.minimize {
+            self.scores.iter().map(|&s| -s).collect()
+        } else {
+            self.scores.clone()
+        }
     }
 
     #[getter]
@@ -585,7 +663,8 @@ impl ContinuousSession {
     fn best_score(&self) -> Option<f64> {
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
-        Some(self.scores[idx])
+        let val = self.scores[idx];
+        Some(if self.minimize { -val } else { val })
     }
 
     #[getter]
@@ -635,6 +714,12 @@ impl ContinuousSession {
     tol=1e-9,
     target_score=None,
     initial_population=None,
+    minimize=false,
+    eq_constraints_expr=None,
+    eq_constraints_batch=None,
+    eq_constraints_fn=None,
+    eq_tol=1e-6,
+    repair=None,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
@@ -663,7 +748,13 @@ pub fn run_real_ga(
     tol: f64,
     target_score: Option<f64>,
     initial_population: Option<Vec<Vec<f64>>>,
-) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>)> {
+    minimize: bool,
+    eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    eq_constraints_batch: Option<Bound<'_, PyAny>>,
+    eq_constraints_fn: Option<Bound<'_, PyAny>>,
+    eq_tol: f64,
+    repair: Option<Bound<'_, PyAny>>,
+) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let mut session = ContinuousSession::build(
         bounds,
         n_pop,
@@ -676,12 +767,18 @@ pub fn run_real_ga(
         mutation_sigma,
         seed,
         parallel_threshold,
+        minimize,
         fitness_expr,
         fitness_batch,
         fitness_fn,
         constraints_expr,
         constraints_batch,
         constraints_fn,
+        eq_constraints_expr,
+        eq_constraints_batch,
+        eq_constraints_fn,
+        eq_tol,
+        repair,
     )?;
     if initial_population.is_some() {
         session.pop = seed_real_pop(
@@ -691,18 +788,27 @@ pub fn run_real_ga(
             session.parallel_threshold,
             initial_population,
         )?;
+        crate::repair_real_pop(
+            py,
+            session.repair.as_ref(),
+            &mut session.pop,
+            &session.bounds,
+        )?;
         session.evaluate(py)?;
     } else {
         session.create_random_pop(py)?;
     }
 
-    let mut stopper = crate::EarlyStopper::new(patience, tol, target_score);
+    let internal_target = target_score.map(|t| if minimize { -t } else { t });
+    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target);
+    let mut history = Vec::with_capacity(n_compound * n_gen);
     for _ in 0..n_compound {
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
-            if let Some(ref cb) = on_generation {
-                if let Some(best) = session.best_score() {
+            if let Some(best) = session.best_score() {
+                history.push(best);
+                if let Some(ref cb) = on_generation {
                     if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
                         stopped = true;
                         break;
@@ -717,8 +823,9 @@ pub fn run_real_ga(
         if stopped {
             break;
         }
-        let extra =
+        let mut extra =
             create_random_real_pop(&mut session.rng, &session.bounds, n_pop, parallel_threshold);
+        crate::repair_real_pop(py, session.repair.as_ref(), &mut extra, &session.bounds)?;
         session.pop.extend_from_slice(&extra);
         session.evaluate(py)?;
     }
@@ -727,5 +834,6 @@ pub fn run_real_ga(
         session.population(),
         session.scores(),
         session.constraint_violations(),
+        history,
     ))
 }

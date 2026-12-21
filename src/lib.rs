@@ -2,6 +2,7 @@ mod constraints;
 mod expr;
 mod mixed;
 mod nsga2;
+mod nsga3;
 mod real;
 
 use std::ffi::c_void;
@@ -530,6 +531,58 @@ pub(crate) fn mutate_pop(
     }
 }
 
+pub(crate) fn repair_discrete_pop(
+    py: Python<'_>,
+    repair: Option<&Py<PyAny>>,
+    pop: &mut [i64],
+    n_genes: usize,
+) -> PyResult<()> {
+    let Some(cb) = repair else {
+        return Ok(());
+    };
+    let bound = cb.bind(py);
+    for chunk in pop.chunks_exact_mut(n_genes) {
+        let repaired = bound.call1((chunk.to_vec(),))?.extract::<Vec<i64>>()?;
+        if repaired.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "repair returned length {}, expected {n_genes}",
+                repaired.len()
+            )));
+        }
+        chunk.copy_from_slice(&repaired);
+    }
+    Ok(())
+}
+
+pub(crate) fn repair_real_pop(
+    py: Python<'_>,
+    repair: Option<&Py<PyAny>>,
+    pop: &mut [f64],
+    bounds: &[(f64, f64)],
+) -> PyResult<()> {
+    let Some(cb) = repair else {
+        return Ok(());
+    };
+    let n_genes = bounds.len();
+    let bound = cb.bind(py);
+    for chunk in pop.chunks_exact_mut(n_genes) {
+        let repaired = bound.call1((chunk.to_vec(),))?.extract::<Vec<f64>>()?;
+        if repaired.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "repair returned length {}, expected {n_genes}",
+                repaired.len()
+            )));
+        }
+        for (dst, (&val, &(lo, hi))) in chunk.iter_mut().zip(repaired.iter().zip(bounds.iter())) {
+            if !val.is_finite() {
+                return Err(PyValueError::new_err("repair returned non-finite value"));
+            }
+            *dst = val.clamp(lo, hi);
+        }
+    }
+    Ok(())
+}
+
 #[pyclass]
 pub struct GASession {
     slots: Vec<Vec<i64>>,
@@ -543,9 +596,11 @@ pub struct GASession {
     tournament_k: usize,
     max_swaps: usize,
     parallel_threshold: usize,
+    minimize: bool,
     rng: fastrand::Rng,
     scorer: OwnedScorer,
     constraint_scorer: Option<constraints::ConstraintScorer>,
+    repair: Option<Py<PyAny>>,
     pop: Vec<i64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
@@ -565,6 +620,7 @@ impl GASession {
         max_swaps: usize,
         seed: Option<u64>,
         parallel_threshold: usize,
+        minimize: bool,
         fitness_capsule: Option<Bound<'_, PyAny>>,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
@@ -572,6 +628,11 @@ impl GASession {
         constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
         constraints_batch: Option<Bound<'_, PyAny>>,
         constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+        repair: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if n_pop == 0 {
             return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -598,6 +659,10 @@ impl GASession {
             constraints_expr,
             constraints_batch,
             constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
         )?;
         let n_genes = slots.len();
         Ok(Self {
@@ -612,9 +677,11 @@ impl GASession {
             tournament_k,
             max_swaps,
             parallel_threshold,
+            minimize,
             rng: make_rng(seed),
             scorer,
             constraint_scorer,
+            repair: repair.map(|r| r.unbind()),
             pop: vec![],
             scores: vec![],
             cvs: vec![],
@@ -646,6 +713,12 @@ impl GASession {
         constraints_batch=None,
         constraints_fn=None,
         initial_population=None,
+        minimize=false,
+        eq_constraints_expr=None,
+        eq_constraints_batch=None,
+        eq_constraints_fn=None,
+        eq_tol=1e-6,
+        repair=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -670,6 +743,12 @@ impl GASession {
         constraints_batch: Option<Bound<'_, PyAny>>,
         constraints_fn: Option<Bound<'_, PyAny>>,
         initial_population: Option<Vec<Vec<i64>>>,
+        minimize: bool,
+        eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        eq_constraints_batch: Option<Bound<'_, PyAny>>,
+        eq_constraints_fn: Option<Bound<'_, PyAny>>,
+        eq_tol: f64,
+        repair: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             slots,
@@ -683,6 +762,7 @@ impl GASession {
             max_swaps,
             seed,
             parallel_threshold,
+            minimize,
             fitness_capsule,
             fitness_expr,
             fitness_batch,
@@ -690,6 +770,11 @@ impl GASession {
             constraints_expr,
             constraints_batch,
             constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
+            repair,
         )?;
         if let Some(init) = initial_population {
             session.pop = seed_discrete_pop(
@@ -699,6 +784,12 @@ impl GASession {
                 session.unique,
                 session.parallel_threshold,
                 Some(init),
+            )?;
+            repair_discrete_pop(
+                py,
+                session.repair.as_ref(),
+                &mut session.pop,
+                session.n_genes,
             )?;
             session.evaluate(py)?;
         } else if init_pop {
@@ -715,13 +806,20 @@ impl GASession {
             self.unique,
             self.parallel_threshold,
         )?;
+        repair_discrete_pop(py, self.repair.as_ref(), &mut self.pop, self.n_genes)?;
         self.evaluate(py)
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.scores = self
+        let mut scores = self
             .scorer
             .evaluate(py, &self.pop, self.n_genes, self.unique)?;
+        if self.minimize {
+            for s in &mut scores {
+                *s = -*s;
+            }
+        }
+        self.scores = scores;
         self.cvs = match &self.constraint_scorer {
             Some(cs) => cs.eval_discrete(py, &self.pop, self.n_genes)?,
             None => vec![],
@@ -759,17 +857,19 @@ impl GASession {
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         self.breed();
         self.mutate();
+        repair_discrete_pop(py, self.repair.as_ref(), &mut self.pop, self.n_genes)?;
         self.evaluate(py)
     }
 
     fn add_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
-        let extra = create_random_pop(
+        let mut extra = create_random_pop(
             &mut self.rng,
             &self.slots,
             self.n_pop,
             self.unique,
             self.parallel_threshold,
         )?;
+        repair_discrete_pop(py, self.repair.as_ref(), &mut extra, self.n_genes)?;
         self.pop.extend_from_slice(&extra);
         self.evaluate(py)
     }
@@ -784,7 +884,11 @@ impl GASession {
 
     #[getter]
     fn scores(&self) -> Vec<f64> {
-        self.scores.clone()
+        if self.minimize {
+            self.scores.iter().map(|&s| -s).collect()
+        } else {
+            self.scores.clone()
+        }
     }
 
     #[getter]
@@ -796,7 +900,8 @@ impl GASession {
     fn best_score(&self) -> Option<f64> {
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = constraints::best_index(&self.scores, cvs)?;
-        Some(self.scores[idx])
+        let val = self.scores[idx];
+        Some(if self.minimize { -val } else { val })
     }
 
     #[getter]
@@ -847,6 +952,12 @@ impl GASession {
     tol=1e-9,
     target_score=None,
     initial_population=None,
+    minimize=false,
+    eq_constraints_expr=None,
+    eq_constraints_batch=None,
+    eq_constraints_fn=None,
+    eq_tol=1e-6,
+    repair=None,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_ga(
@@ -876,7 +987,13 @@ fn run_ga(
     tol: f64,
     target_score: Option<f64>,
     initial_population: Option<Vec<Vec<i64>>>,
-) -> PyResult<(Vec<Vec<i64>>, Vec<f64>, Option<Vec<f64>>)> {
+    minimize: bool,
+    eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    eq_constraints_batch: Option<Bound<'_, PyAny>>,
+    eq_constraints_fn: Option<Bound<'_, PyAny>>,
+    eq_tol: f64,
+    repair: Option<Bound<'_, PyAny>>,
+) -> PyResult<(Vec<Vec<i64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let mut session = GASession::build(
         slots,
         n_pop,
@@ -889,6 +1006,7 @@ fn run_ga(
         max_swaps,
         seed,
         parallel_threshold,
+        minimize,
         fitness_capsule,
         fitness_expr,
         fitness_batch,
@@ -896,6 +1014,11 @@ fn run_ga(
         constraints_expr,
         constraints_batch,
         constraints_fn,
+        eq_constraints_expr,
+        eq_constraints_batch,
+        eq_constraints_fn,
+        eq_tol,
+        repair,
     )?;
     if initial_population.is_some() {
         session.pop = seed_discrete_pop(
@@ -906,18 +1029,27 @@ fn run_ga(
             session.parallel_threshold,
             initial_population,
         )?;
+        repair_discrete_pop(
+            py,
+            session.repair.as_ref(),
+            &mut session.pop,
+            session.n_genes,
+        )?;
         session.evaluate(py)?;
     } else {
         session.create_random_pop(py)?;
     }
 
-    let mut stopper = EarlyStopper::new(patience, tol, target_score);
+    let internal_target = target_score.map(|t| if minimize { -t } else { t });
+    let mut stopper = EarlyStopper::new(patience, tol, internal_target);
+    let mut history = Vec::with_capacity(n_compound * n_gen);
     for _ in 0..n_compound {
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
-            if let Some(ref cb) = on_generation {
-                if let Some(best) = session.best_score() {
+            if let Some(best) = session.best_score() {
+                history.push(best);
+                if let Some(ref cb) = on_generation {
                     if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
                         stopped = true;
                         break;
@@ -932,13 +1064,14 @@ fn run_ga(
         if stopped {
             break;
         }
-        let extra = create_random_pop(
+        let mut extra = create_random_pop(
             &mut session.rng,
             &session.slots,
             n_pop,
             unique,
             parallel_threshold,
         )?;
+        repair_discrete_pop(py, session.repair.as_ref(), &mut extra, session.n_genes)?;
         session.pop.extend_from_slice(&extra);
         session.evaluate(py)?;
     }
@@ -947,6 +1080,7 @@ fn run_ga(
         session.population(),
         session.scores(),
         session.constraint_violations(),
+        history,
     ))
 }
 

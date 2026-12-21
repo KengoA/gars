@@ -1,7 +1,7 @@
 """High-level Python interface for the gars Rust genetic algorithm solver."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from gars._core import (
@@ -92,6 +92,13 @@ def _validate_objectives_args(
     return [e.node for e in objectives_expr] if objectives_expr is not None else None
 
 
+def _validate_multi_args(algorithm: str, n_partitions: int) -> None:
+    if algorithm not in ("nsga2", "nsga3"):
+        raise ValueError(f"Unsupported multi-objective algorithm: {algorithm!r}")
+    if n_partitions < 1:
+        raise ValueError("n_partitions must be >= 1")
+
+
 def _coerce_float_population(
     initial_population: Sequence[Sequence[float]] | None,
 ) -> list[list[float]] | None:
@@ -101,16 +108,18 @@ def _coerce_float_population(
 
 
 def _ranked_indices(
-    scores: list[float], constraint_violations: list[float] | None
+    scores: list[float],
+    constraint_violations: list[float] | None,
+    minimize: bool = False,
 ) -> list[int]:
     if constraint_violations is None:
-        return sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+        return sorted(range(len(scores)), key=lambda i: scores[i], reverse=not minimize)
     return sorted(
         range(len(scores)),
         key=lambda i: (
             constraint_violations[i] > 0.0,
             constraint_violations[i],
-            -scores[i],
+            scores[i] if minimize else -scores[i],
         ),
     )
 
@@ -167,6 +176,8 @@ class _BaseConfig:
     patience: int | None = None
     tol: float = 1e-9
     target_score: float | None = None
+    minimize: bool = False
+    eq_tol: float = 1e-6
 
     def __post_init__(self) -> None:
         if self.n_pop < 1:
@@ -177,6 +188,8 @@ class _BaseConfig:
             raise ValueError("patience must be >= 1")
         if self.tol < 0.0:
             raise ValueError("tol must be >= 0")
+        if self.eq_tol < 0.0:
+            raise ValueError("eq_tol must be >= 0")
 
 
 @dataclass
@@ -220,6 +233,8 @@ class _BaseResult(Generic[T]):
     population: list[list[T]]
     scores: list[float]
     constraint_violations: list[float] | None = None
+    history: list[float] = field(default_factory=list)
+    minimize: bool = False
 
     @property
     def is_feasible(self) -> bool:
@@ -230,19 +245,21 @@ class _BaseResult(Generic[T]):
 
     @property
     def best_individual(self) -> list[T]:
-        """Highest-scoring (feasible-first) individual in ``population``."""
-        idx = _ranked_indices(self.scores, self.constraint_violations)[0]
+        """Highest-scoring (or lowest if ``minimize=True``) feasible-first individual."""
+        idx = _ranked_indices(self.scores, self.constraint_violations, self.minimize)[0]
         return self.population[idx]
 
     @property
     def best_score(self) -> float:
-        """Highest (feasible-first) fitness score in ``scores``."""
-        idx = _ranked_indices(self.scores, self.constraint_violations)[0]
+        """Best (feasible-first) score in ``scores``."""
+        idx = _ranked_indices(self.scores, self.constraint_violations, self.minimize)[0]
         return self.scores[idx]
 
     def top_n(self, n: int) -> tuple[list[list[T]], list[float]]:
-        """Return the top ``n`` individuals sorted by feasibility and score descending."""
-        sorted_idx = _ranked_indices(self.scores, self.constraint_violations)[:n]
+        """Return the top ``n`` individuals sorted by feasibility and score."""
+        sorted_idx = _ranked_indices(
+            self.scores, self.constraint_violations, self.minimize
+        )[:n]
         return (
             [self.population[i] for i in sorted_idx],
             [self.scores[i] for i in sorted_idx],
@@ -275,7 +292,9 @@ class DiscreteResult(_BaseResult[int]):
         Returns:
             A ``(individuals, scores)`` tuple ordered from highest to lowest score.
         """
-        sorted_idx = _ranked_indices(self.scores, self.constraint_violations)
+        sorted_idx = _ranked_indices(
+            self.scores, self.constraint_violations, self.minimize
+        )
         if min_diff <= 0:
             selected = sorted_idx[:n]
         else:
@@ -344,6 +363,11 @@ class DiscreteGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[int]] | None = None,
+        eq_constraints: Callable[[list[int]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[int]], Sequence[int]] | None = None,
     ) -> GASession:
         """Create a stateful Rust :class:`GASession` for step-by-step control.
 
@@ -357,6 +381,9 @@ class DiscreteGA:
         )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
+        )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
         )
         init_pop_list = (
             [list(r) for r in initial_population]
@@ -384,6 +411,12 @@ class DiscreteGA:
             constraints_batch,
             constraints,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
         )
 
     def fit(
@@ -399,10 +432,13 @@ class DiscreteGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[int]] | None = None,
+        eq_constraints: Callable[[list[int]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[int]], Sequence[int]] | None = None,
     ) -> DiscreteResult:
         """Run the genetic algorithm and return the final population and scores.
-
-        Exactly one fitness evaluation mode must be provided:
 
         Args:
             fitness: Per-individual Python callback ``(ind) -> float``.
@@ -413,21 +449,21 @@ class DiscreteGA:
             fitness_capsule: ``PyCapsule`` named ``"gars.batch_scorer"`` wrapping
                 a native C/Rust ``CapsuleScorer`` (e.g. via ``gars-capsule``).
             on_generation: Optional callback ``(gen, best_score) -> bool | None``.
-            constraints: Per-individual constraint callback ``(ind) -> [g1, ...]``
+            constraints: Per-individual inequality constraint ``(ind) -> [g1, ...]``
                 where ``g(x) <= 0`` is feasible.
-            constraints_batch: Batched constraint callback ``(pop) -> [[g1, ...], ...]``.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` constraints
-                evaluated natively in Rust under ``g(x) <= 0``.
+            constraints_batch: Batched inequality constraint callback.
+            constraints_expr: Sequence of :class:`~gars.expr.Expr` inequality constraints.
             initial_population: Optional seed individuals to warm-start the run.
+            eq_constraints: Per-individual equality constraint ``(ind) -> [h1, ...]``
+                where ``|h(x)| <= eq_tol`` is feasible.
+            eq_constraints_batch: Batched equality constraint callback.
+            eq_constraints_expr: Sequence of :class:`~gars.expr.Expr` equality constraints.
+            repair: Optional callback ``(ind) -> repaired_ind`` applied after
+                initialization and mutation.
 
         Returns:
-            A :class:`DiscreteResult` containing the final population, scores,
-            and (when constraints are provided) ``constraint_violations``.
-
-        Raises:
-            ValueError: If zero or more than one fitness mode is provided, if more
-                than one constraint mode is provided, or if ``slots`` or the
-                expression/batch output is invalid.
+            A :class:`DiscreteResult` containing ``population``, ``scores``,
+            ``history``, ``is_feasible``, and ``constraint_violations``.
         """
         expr_node = self._validate_fitness_args(
             fitness, fitness_batch, fitness_expr, fitness_capsule
@@ -435,12 +471,15 @@ class DiscreteGA:
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
         )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
+        )
         init_pop_list = (
             [list(r) for r in initial_population]
             if initial_population is not None
             else None
         )
-        pop, scores, cvs = run_ga(
+        pop, scores, cvs, history = run_ga(
             self.slots,
             self.config.n_pop,
             self.config.n_gen,
@@ -466,8 +505,20 @@ class DiscreteGA:
             self.config.tol,
             self.config.target_score,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
         )
-        return DiscreteResult(population=pop, scores=scores, constraint_violations=cvs)
+        return DiscreteResult(
+            population=pop,
+            scores=scores,
+            constraint_violations=cvs,
+            history=history,
+            minimize=self.config.minimize,
+        )
 
     def fit_multi(
         self,
@@ -482,37 +533,24 @@ class DiscreteGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[int]] | None = None,
+        eq_constraints: Callable[[list[int]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[int]], Sequence[int]] | None = None,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
     ) -> ParetoResult[int]:
-        """Run multi-objective NSGA-II and return a :class:`ParetoResult`.
-
-        Args:
-            objectives: Per-individual callback ``(ind) -> [f1, ...]`` (maximized).
-            objectives_batch: Batched callback ``(pop) -> [[f1, ...], ...]``.
-            objectives_expr: Sequence of :class:`~gars.expr.Expr` objectives
-                evaluated natively in Rust.
-            on_generation: Optional callback ``(gen, front_size) -> bool | None``.
-            constraints: Per-individual constraint callback ``(ind) -> [g1, ...]``
-                where ``g(x) <= 0`` is feasible.
-            constraints_batch: Batched constraint callback ``(pop) -> [[g1, ...], ...]``.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` constraints.
-            initial_population: Optional seed individuals to warm-start the run.
-
-        Returns:
-            A :class:`ParetoResult` with ``population``, ``objectives``, ``ranks``,
-            and ``pareto_front`` (feasible rank-0 solutions).
-        """
-        provided = sum(
-            x is not None for x in (objectives, objectives_batch, objectives_expr)
-        )
-        if provided != 1:
-            raise ValueError(
-                "Provide exactly one of objectives, objectives_batch, or objectives_expr"
-            )
-        expr_nodes = (
-            [e.node for e in objectives_expr] if objectives_expr is not None else None
+        """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
+        _validate_multi_args(algorithm, n_partitions)
+        expr_nodes = _validate_objectives_args(
+            objectives, objectives_batch, objectives_expr
         )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
+        )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
         )
         init_pop_list = (
             [list(r) for r in initial_population]
@@ -538,6 +576,14 @@ class DiscreteGA:
             constraints_batch,
             constraints,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
+            algorithm,
+            n_partitions,
         )
         return ParetoResult(
             population=pop,
@@ -568,7 +614,7 @@ class ContinuousConfig(_BaseConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.crossover not in ("sbx", "blend", "uniform"):
+        if self.crossover not in ("sbx", "blend", "uniform", "de"):
             raise ValueError(f"Unsupported crossover: {self.crossover!r}")
         if self.mutation not in ("gaussian", "polynomial"):
             raise ValueError(f"Unsupported mutation: {self.mutation!r}")
@@ -606,6 +652,11 @@ class ContinuousGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[float]] | None = None,
+        eq_constraints: Callable[[list[float]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[float]], Sequence[float]] | None = None,
     ) -> ContinuousSession:
         """Create a stateful Rust :class:`ContinuousSession` for step-by-step control.
 
@@ -617,6 +668,9 @@ class ContinuousGA:
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
+        )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
         )
         init_pop_list = _coerce_float_population(initial_population)
         return ContinuousSession(
@@ -639,6 +693,12 @@ class ContinuousGA:
             constraints,
             self.config.mutation,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
         )
 
     def fit(
@@ -653,31 +713,44 @@ class ContinuousGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[float]] | None = None,
+        eq_constraints: Callable[[list[float]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[float]], Sequence[float]] | None = None,
     ) -> ContinuousResult:
         """Run the continuous GA and return the final population and scores.
 
         Args:
-            fitness: Per-individual Python callback ``(ind) -> float`` (maximized).
+            fitness: Per-individual Python callback ``(ind) -> float``.
             fitness_batch: Batched Python callback ``(population) -> scores``.
             fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
                 evaluated natively in Rust.
             on_generation: Optional callback ``(gen, best_score) -> bool | None``.
-            constraints: Per-individual constraint callback ``(ind) -> [g1, ...]``
+            constraints: Per-individual inequality constraint ``(ind) -> [g1, ...]``
                 where ``g(x) <= 0`` is feasible.
-            constraints_batch: Batched constraint callback ``(pop) -> [[g1, ...], ...]``.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` constraints.
+            constraints_batch: Batched inequality constraint callback.
+            constraints_expr: Sequence of :class:`~gars.expr.Expr` inequality constraints.
             initial_population: Optional seed individuals to warm-start the run.
+            eq_constraints: Per-individual equality constraint ``(ind) -> [h1, ...]``
+                where ``|h(x)| <= eq_tol`` is feasible.
+            eq_constraints_batch: Batched equality constraint callback.
+            eq_constraints_expr: Sequence of :class:`~gars.expr.Expr` equality constraints.
+            repair: Optional callback ``(ind) -> repaired_ind``.
 
         Returns:
             A :class:`ContinuousResult` with ``best_individual``, ``best_score``,
-            ``is_feasible``, and ``constraint_violations``.
+            ``history``, ``is_feasible``, and ``constraint_violations``.
         """
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
         )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
+        )
         init_pop_list = _coerce_float_population(initial_population)
-        pop, scores, cvs = run_real_ga(
+        pop, scores, cvs, history = run_real_ga(
             self.bounds,
             self.config.n_pop,
             self.config.n_gen,
@@ -702,9 +775,19 @@ class ContinuousGA:
             self.config.tol,
             self.config.target_score,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
         )
         return ContinuousResult(
-            population=pop, scores=scores, constraint_violations=cvs
+            population=pop,
+            scores=scores,
+            constraint_violations=cvs,
+            history=history,
+            minimize=self.config.minimize,
         )
 
     def fit_multi(
@@ -720,29 +803,24 @@ class ContinuousGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[float]] | None = None,
+        eq_constraints: Callable[[list[float]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[float]], Sequence[float]] | None = None,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
     ) -> ParetoResult[float]:
-        """Run multi-objective NSGA-II and return a :class:`ParetoResult`.
-
-        Args:
-            objectives: Per-individual callback ``(ind) -> [f1, ...]`` (maximized).
-            objectives_batch: Batched callback ``(pop) -> [[f1, ...], ...]``.
-            objectives_expr: Sequence of :class:`~gars.expr.Expr` objectives.
-            on_generation: Optional callback ``(gen, front_size) -> bool | None``.
-            constraints: Per-individual constraint callback ``(ind) -> [g1, ...]``
-                where ``g(x) <= 0`` is feasible.
-            constraints_batch: Batched constraint callback ``(pop) -> [[g1, ...], ...]``.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` constraints.
-            initial_population: Optional seed individuals to warm-start the run.
-
-        Returns:
-            A :class:`ParetoResult` with ``population``, ``objectives``, ``ranks``,
-            and ``pareto_front`` (feasible rank-0 solutions).
-        """
+        """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
+        _validate_multi_args(algorithm, n_partitions)
         expr_nodes = _validate_objectives_args(
             objectives, objectives_batch, objectives_expr
         )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
+        )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
         )
         init_pop_list = _coerce_float_population(initial_population)
         pop, objs, ranks, cvs = run_continuous_nsga2(
@@ -764,6 +842,14 @@ class ContinuousGA:
             constraints,
             self.config.mutation,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
+            algorithm,
+            n_partitions,
         )
         return ParetoResult(
             population=pop,
@@ -838,6 +924,13 @@ class MixedGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[int | float]] | None = None,
+        eq_constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[
+            [list[list[int | float]]], Sequence[Sequence[float]]
+        ]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
     ) -> MixedSession:
         """Create a stateful Rust :class:`MixedSession` for step-by-step control.
 
@@ -849,6 +942,9 @@ class MixedGA:
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
+        )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
         )
         init_pop_list = _coerce_float_population(initial_population)
         return MixedSession(
@@ -871,6 +967,12 @@ class MixedGA:
             constraints,
             self.config.mutation,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
         )
 
     def fit(
@@ -888,31 +990,24 @@ class MixedGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[int | float]] | None = None,
+        eq_constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[
+            [list[list[int | float]]], Sequence[Sequence[float]]
+        ]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
     ) -> MixedResult:
-        """Run the mixed-variable GA and return the final population and scores.
-
-        Args:
-            fitness: Per-individual Python callback ``(ind) -> float`` (maximized).
-            fitness_batch: Batched Python callback ``(population) -> scores``.
-            fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
-                evaluated natively in Rust.
-            on_generation: Optional callback ``(gen, best_score) -> bool | None``.
-            constraints: Per-individual constraint callback ``(ind) -> [g1, ...]``
-                where ``g(x) <= 0`` is feasible.
-            constraints_batch: Batched constraint callback ``(pop) -> [[g1, ...], ...]``.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` constraints.
-            initial_population: Optional seed individuals to warm-start the run.
-
-        Returns:
-            A :class:`MixedResult` with ``best_individual``, ``best_score``,
-            ``is_feasible``, and ``constraint_violations``.
-        """
+        """Run the mixed-variable GA and return the final population and scores."""
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
         )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
+        )
         init_pop_list = _coerce_float_population(initial_population)
-        pop, scores, cvs = run_mixed_ga(
+        pop, scores, cvs, history = run_mixed_ga(
             self.variables,
             self.config.n_pop,
             self.config.n_gen,
@@ -937,8 +1032,20 @@ class MixedGA:
             self.config.tol,
             self.config.target_score,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
         )
-        return MixedResult(population=pop, scores=scores, constraint_violations=cvs)
+        return MixedResult(
+            population=pop,
+            scores=scores,
+            constraint_violations=cvs,
+            history=history,
+            minimize=self.config.minimize,
+        )
 
     def fit_multi(
         self,
@@ -955,29 +1062,26 @@ class MixedGA:
         | None = None,
         constraints_expr: Sequence[Expr] | None = None,
         initial_population: Sequence[Sequence[int | float]] | None = None,
+        eq_constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[
+            [list[list[int | float]]], Sequence[Sequence[float]]
+        ]
+        | None = None,
+        eq_constraints_expr: Sequence[Expr] | None = None,
+        repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
     ) -> ParetoResult[int | float]:
-        """Run multi-objective NSGA-II and return a :class:`ParetoResult`.
-
-        Args:
-            objectives: Per-individual callback ``(ind) -> [f1, ...]`` (maximized).
-            objectives_batch: Batched callback ``(pop) -> [[f1, ...], ...]``.
-            objectives_expr: Sequence of :class:`~gars.expr.Expr` objectives.
-            on_generation: Optional callback ``(gen, front_size) -> bool | None``.
-            constraints: Per-individual constraint callback ``(ind) -> [g1, ...]``
-                where ``g(x) <= 0`` is feasible.
-            constraints_batch: Batched constraint callback ``(pop) -> [[g1, ...], ...]``.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` constraints.
-            initial_population: Optional seed individuals to warm-start the run.
-
-        Returns:
-            A :class:`ParetoResult` with ``population``, ``objectives``, ``ranks``,
-            and ``pareto_front`` (feasible rank-0 solutions).
-        """
+        """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
+        _validate_multi_args(algorithm, n_partitions)
         expr_nodes = _validate_objectives_args(
             objectives, objectives_batch, objectives_expr
         )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
+        )
+        eq_nodes = _validate_constraint_args(
+            eq_constraints, eq_constraints_batch, eq_constraints_expr
         )
         init_pop_list = _coerce_float_population(initial_population)
         pop, objs, ranks, cvs = run_mixed_nsga2(
@@ -999,6 +1103,14 @@ class MixedGA:
             constraints,
             self.config.mutation,
             init_pop_list,
+            self.config.minimize,
+            eq_nodes,
+            eq_constraints_batch,
+            eq_constraints,
+            self.config.eq_tol,
+            repair,
+            algorithm,
+            n_partitions,
         )
         return ParetoResult(
             population=pop,

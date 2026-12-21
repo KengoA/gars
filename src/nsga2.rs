@@ -212,7 +212,10 @@ fn constrained_dominates(a: &[f64], cv_a: f64, b: &[f64], cv_b: f64) -> bool {
     }
 }
 
-fn non_dominated_sort(objs: &[Vec<f64>], cvs: Option<&[f64]>) -> (Vec<Vec<usize>>, Vec<usize>) {
+pub(crate) fn non_dominated_sort(
+    objs: &[Vec<f64>],
+    cvs: Option<&[f64]>,
+) -> (Vec<Vec<usize>>, Vec<usize>) {
     let n = objs.len();
     let mut dom_count = vec![0usize; n];
     let mut dom_list = vec![Vec::<usize>::new(); n];
@@ -329,6 +332,38 @@ pub(crate) fn nsga2_select_survivors(
     (kept, kept_ranks)
 }
 
+pub(crate) fn build_ref_points(
+    algorithm: &str,
+    n_obj: usize,
+    n_partitions: usize,
+) -> PyResult<Option<Vec<Vec<f64>>>> {
+    if algorithm == "nsga3" {
+        if n_partitions == 0 {
+            return Err(PyValueError::new_err("n_partitions must be >= 1"));
+        }
+        Ok(Some(crate::nsga3::das_dennis(n_obj, n_partitions)))
+    } else if algorithm == "nsga2" {
+        Ok(None)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "Unsupported multi-objective algorithm: {algorithm:?}"
+        )))
+    }
+}
+
+pub(crate) fn select_nsga_survivors(
+    rng: &mut fastrand::Rng,
+    objs: &[Vec<f64>],
+    cvs: Option<&[f64]>,
+    n_keep: usize,
+    ref_points: Option<&[Vec<f64>]>,
+) -> (Vec<usize>, Vec<usize>) {
+    match ref_points {
+        Some(rp) => crate::nsga3::nsga3_select_survivors(rng, objs, cvs, n_keep, rp),
+        None => nsga2_select_survivors(objs, cvs, n_keep),
+    }
+}
+
 #[inline]
 pub(crate) fn nsga2_tournament(rng: &mut fastrand::Rng, ranks: &[usize], crowd: &[f64]) -> usize {
     let n = ranks.len();
@@ -362,6 +397,15 @@ pub(crate) fn compute_ranks_and_crowd(
 
 type Nsga2Result<T> = (Vec<Vec<T>>, Vec<Vec<f64>>, Vec<usize>, Option<Vec<f64>>);
 
+#[inline]
+pub(crate) fn negate_objs(objs: &mut [Vec<f64>]) {
+    for row in objs {
+        for v in row.iter_mut() {
+            *v = -*v;
+        }
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     slots,
@@ -382,6 +426,14 @@ type Nsga2Result<T> = (Vec<Vec<T>>, Vec<Vec<f64>>, Vec<usize>, Option<Vec<f64>>)
     constraints_batch=None,
     constraints_fn=None,
     initial_population=None,
+    minimize=false,
+    eq_constraints_expr=None,
+    eq_constraints_batch=None,
+    eq_constraints_fn=None,
+    eq_tol=1e-6,
+    repair=None,
+    algorithm="nsga2".to_string(),
+    n_partitions=12,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_discrete_nsga2(
@@ -404,6 +456,14 @@ pub fn run_discrete_nsga2(
     constraints_batch: Option<Bound<'_, PyAny>>,
     constraints_fn: Option<Bound<'_, PyAny>>,
     initial_population: Option<Vec<Vec<i64>>>,
+    minimize: bool,
+    eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    eq_constraints_batch: Option<Bound<'_, PyAny>>,
+    eq_constraints_fn: Option<Bound<'_, PyAny>>,
+    eq_tol: f64,
+    repair: Option<Bound<'_, PyAny>>,
+    algorithm: String,
+    n_partitions: usize,
 ) -> PyResult<Nsga2Result<i64>> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -429,7 +489,12 @@ pub fn run_discrete_nsga2(
         constraints_expr,
         constraints_batch,
         constraints_fn,
+        eq_constraints_expr,
+        eq_constraints_batch,
+        eq_constraints_fn,
+        eq_tol,
     )?;
+    let repair_py = repair.map(|r| r.unbind());
     let n_genes = slots.len();
     let mut rng = crate::make_rng(seed);
     let mut pop = crate::seed_discrete_pop(
@@ -440,7 +505,13 @@ pub fn run_discrete_nsga2(
         parallel_threshold,
         initial_population,
     )?;
+    crate::repair_discrete_pop(py, repair_py.as_ref(), &mut pop, n_genes)?;
     let mut objs = scorer.eval_discrete(py, &pop, n_genes, unique)?;
+    let n_obj = objs.first().map(|r| r.len()).unwrap_or(0);
+    let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
+    if minimize {
+        negate_objs(&mut objs);
+    }
     let mut cvs = match &constraint_scorer {
         Some(cs) => cs.eval_discrete(py, &pop, n_genes)?,
         None => vec![],
@@ -471,16 +542,22 @@ pub fn run_discrete_nsga2(
             );
         }
         crate::mutate_pop(&mut rng, &mut combined, &slots, n_mutate, max_swaps, unique);
+        crate::repair_discrete_pop(py, repair_py.as_ref(), &mut combined, n_genes)?;
 
-        let all_objs = scorer.eval_discrete(py, &combined, n_genes, unique)?;
+        let mut all_objs = scorer.eval_discrete(py, &combined, n_genes, unique)?;
+        if minimize {
+            negate_objs(&mut all_objs);
+        }
         let all_cvs = match &constraint_scorer {
             Some(cs) => cs.eval_discrete(py, &combined, n_genes)?,
             None => vec![],
         };
-        let (kept, _) = nsga2_select_survivors(
+        let (kept, _) = select_nsga_survivors(
+            &mut rng,
             &all_objs,
             constraint_scorer.as_ref().map(|_| all_cvs.as_slice()),
             n_pop,
+            ref_points.as_deref(),
         );
         let mut next_pop = Vec::with_capacity(kept.len() * n_genes);
         let mut next_objs = Vec::with_capacity(kept.len());
@@ -509,6 +586,9 @@ pub fn run_discrete_nsga2(
         }
     }
 
+    if minimize {
+        negate_objs(&mut objs);
+    }
     let individuals: Vec<Vec<i64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
     Ok((individuals, objs, ranks, constraint_scorer.map(|_| cvs)))
 }
@@ -533,6 +613,14 @@ pub fn run_discrete_nsga2(
     constraints_fn=None,
     mutation="gaussian".to_string(),
     initial_population=None,
+    minimize=false,
+    eq_constraints_expr=None,
+    eq_constraints_batch=None,
+    eq_constraints_fn=None,
+    eq_tol=1e-6,
+    repair=None,
+    algorithm="nsga2".to_string(),
+    n_partitions=12,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_continuous_nsga2(
@@ -555,6 +643,14 @@ pub fn run_continuous_nsga2(
     constraints_fn: Option<Bound<'_, PyAny>>,
     mutation: String,
     initial_population: Option<Vec<Vec<f64>>>,
+    minimize: bool,
+    eq_constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    eq_constraints_batch: Option<Bound<'_, PyAny>>,
+    eq_constraints_fn: Option<Bound<'_, PyAny>>,
+    eq_tol: f64,
+    repair: Option<Bound<'_, PyAny>>,
+    algorithm: String,
+    n_partitions: usize,
 ) -> PyResult<Nsga2Result<f64>> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -583,7 +679,12 @@ pub fn run_continuous_nsga2(
         constraints_expr,
         constraints_batch,
         constraints_fn,
+        eq_constraints_expr,
+        eq_constraints_batch,
+        eq_constraints_fn,
+        eq_tol,
     )?;
+    let repair_py = repair.map(|r| r.unbind());
     let mut rng = crate::make_rng(seed);
     let mut pop = crate::real::seed_real_pop(
         &mut rng,
@@ -592,7 +693,13 @@ pub fn run_continuous_nsga2(
         parallel_threshold,
         initial_population,
     )?;
+    crate::repair_real_pop(py, repair_py.as_ref(), &mut pop, &bounds)?;
     let mut objs = scorer.eval_real(py, &pop, n_genes)?;
+    let n_obj = objs.first().map(|r| r.len()).unwrap_or(0);
+    let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
+    if minimize {
+        negate_objs(&mut objs);
+    }
     let mut cvs = match &constraint_scorer {
         Some(cs) => cs.eval_real(py, &pop, n_genes)?,
         None => vec![],
@@ -620,16 +727,22 @@ pub fn run_continuous_nsga2(
             mutation_sigma,
             &mutation,
         );
+        crate::repair_real_pop(py, repair_py.as_ref(), &mut combined, &bounds)?;
 
-        let all_objs = scorer.eval_real(py, &combined, n_genes)?;
+        let mut all_objs = scorer.eval_real(py, &combined, n_genes)?;
+        if minimize {
+            negate_objs(&mut all_objs);
+        }
         let all_cvs = match &constraint_scorer {
             Some(cs) => cs.eval_real(py, &combined, n_genes)?,
             None => vec![],
         };
-        let (kept, _) = nsga2_select_survivors(
+        let (kept, _) = select_nsga_survivors(
+            &mut rng,
             &all_objs,
             constraint_scorer.as_ref().map(|_| all_cvs.as_slice()),
             n_pop,
+            ref_points.as_deref(),
         );
         let mut next_pop = Vec::with_capacity(kept.len() * n_genes);
         let mut next_objs = Vec::with_capacity(kept.len());
@@ -658,6 +771,9 @@ pub fn run_continuous_nsga2(
         }
     }
 
+    if minimize {
+        negate_objs(&mut objs);
+    }
     let individuals: Vec<Vec<f64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
     Ok((individuals, objs, ranks, constraint_scorer.map(|_| cvs)))
 }

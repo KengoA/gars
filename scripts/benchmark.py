@@ -14,6 +14,7 @@ from gars import (
     GAConfig,
     MixedConfig,
     MixedGA,
+    Sin,
     genes,
     pair,
     uniform_bounds,
@@ -2175,6 +2176,102 @@ def run_pressure_vessel_suite(n_pop: int, n_gen: int, runs: int) -> None:
     )
 
 
+def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
+    n_var, n_obj = 7, 4
+    bounds = uniform_bounds(n_var, 0.0, 1.0)
+    rc = ContinuousConfig(
+        n_pop=n_pop,
+        n_gen=n_gen,
+        n_breed=n_pop // 2,
+        n_mutate=n_pop // 2,
+        crossover="sbx",
+        mutation="polynomial",
+        minimize=True,
+    )
+    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, minimize=True)
+
+    def _dtlz2_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        g = np.sum((arr[:, n_obj - 1 :] - 0.5) ** 2, axis=1)
+        cols = []
+        for m in range(n_obj):
+            val = 1.0 + g
+            for k in range(n_obj - 1 - m):
+                val = val * np.cos(0.5 * math.pi * arr[:, k])
+            if m > 0:
+                val = val * np.sin(0.5 * math.pi * arr[:, n_obj - 1 - m])
+            cols.append(val)
+        return np.column_stack(cols).tolist()
+
+    def _gars_expr():
+        g_e = sum((genes[i] - 0.5) ** 2 for i in range(n_obj - 1, n_var))
+        objs = []
+        for m in range(n_obj):
+            prod = 1.0 + g_e
+            for k in range(n_obj - 1 - m):
+                prod = prod * Cos(0.5 * math.pi * genes[k])
+            if m > 0:
+                prod = prod * Sin(0.5 * math.pi * genes[n_obj - 1 - m])
+            objs.append(prod)
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_rc).fit_multi(
+                objectives_expr=objs, algorithm="nsga3", n_partitions=6
+            ),
+            lambda: float(
+                len(
+                    ContinuousGA(bounds, rc)
+                    .fit_multi(objectives_expr=objs, algorithm="nsga3", n_partitions=6)
+                    .pareto_front[0]
+                )
+            ),
+            runs,
+        )
+
+    def _gars_batch():
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_rc).fit_multi(
+                objectives_batch=_dtlz2_batch, algorithm="nsga3", n_partitions=6
+            ),
+            lambda: float(
+                len(
+                    ContinuousGA(bounds, rc)
+                    .fit_multi(
+                        objectives_batch=_dtlz2_batch,
+                        algorithm="nsga3",
+                        n_partitions=6,
+                    )
+                    .pareto_front[0]
+                )
+            ),
+            runs,
+        )
+
+    def _pymoo():
+        from pymoo.algorithms.moo.nsga3 import NSGA3
+        from pymoo.optimize import minimize
+        from pymoo.problems import get_problem
+        from pymoo.util.ref_dirs import get_reference_directions
+
+        prob = get_problem("dtlz2", n_var=n_var, n_obj=n_obj)
+        ref_dirs = get_reference_directions("das-dennis", n_obj, n_partitions=6)
+
+        def _once(pn, gn):
+            algo = NSGA3(ref_dirs=ref_dirs, pop_size=max(pn, len(ref_dirs)))
+            res = minimize(prob, algo, ("n_gen", gn), verbose=False)
+            return float(len(res.F))
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    _print_table(
+        f"4-Obj DTLZ2 NSGA-III (Avg Score = Front Size | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        [
+            ("gars (expr)", _gars_expr),
+            ("gars (batch)", _gars_batch),
+            ("pymoo", _pymoo),
+        ],
+    )
+
+
 def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
     print(f"\n=== {title} ===")
     print(
@@ -2212,6 +2309,7 @@ def main() -> None:
             "rosenbrock",
             "spring",
             "pressure_vessel",
+            "dtlz2",
             "all",
         ],
         default="all",
@@ -2247,6 +2345,8 @@ def main() -> None:
         run_spring_suite(args.n_pop, args.n_gen, args.runs)
     if args.problem in ("pressure_vessel", "all"):
         run_pressure_vessel_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("dtlz2", "all"):
+        run_dtlz2_suite(args.n_pop, args.n_gen, args.runs)
 
 
 if __name__ == "__main__":

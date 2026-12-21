@@ -13,8 +13,8 @@ Detailed reference for solvers, configuration, constraints, expression IR, state
 | `MixedGA(variables, config=None)` | Mix of `(low, high)` tuples (continuous) and `Sequence[int]` (discrete) | `list[int \| float]` |
 
 All three solvers expose the same three methods:
-- `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult`
-- `.fit_multi(...)` -> `ParetoResult` (NSGA-II)
+- `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult` (with `history`)
+- `.fit_multi(..., algorithm="nsga2" | "nsga3", n_partitions=12)` -> `ParetoResult` (NSGA-II or many-objective NSGA-III)
 - `.session(...)` -> `GASession`, `ContinuousSession`, or `MixedSession`
 
 ## 2. Configuration
