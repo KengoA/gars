@@ -98,8 +98,8 @@ Use `evaluate` / `evaluate_batch` when computing fitness and constraints in one 
 ```python
 def eval_batch(pop):
     scores = [-(x[0] ** 2 + x[1] ** 2) for x in pop]
-    g = [[-x[0]] for x in pop]              # g(x) <= 0
-    h = [[x[0] + x[1] - 1.0] for x in pop]   # |h(x)| <= eq_tol
+    g = [[-x[0]] for x in pop]  # g(x) <= 0
+    h = [[x[0] + x[1] - 1.0] for x in pop]  # |h(x)| <= eq_tol
     return scores, g, h
 ```
 
