@@ -1456,6 +1456,34 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
 
         return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
 
+    def _pymoo_moead():
+        from pymoo.algorithms.moo.moead import MOEAD
+        from pymoo.core.problem import Problem
+        from pymoo.optimize import minimize
+        from pymoo.util.ref_dirs import get_reference_directions
+
+        class Zdt1Prob(Problem):
+            def __init__(self):
+                super().__init__(n_var=n_dim, n_obj=2, xl=0.0, xu=1.0)
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = -np.asarray(_zdt1_batch(x), dtype=float)
+
+        def _once(pn, gn):
+            ref_dirs = get_reference_directions(
+                "uniform", 2, n_partitions=max(1, pn - 1)
+            )
+            algo = MOEAD(ref_dirs)
+            res = minimize(Zdt1Prob(), algo, ("n_gen", gn), verbose=False)
+            return ParetoResult(
+                population=res.X.tolist(),
+                objectives=res.F.tolist(),
+                ranks=[0] * len(res.F),
+                minimize=True,
+            ).hypervolume([1.1, 1.1])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
     def _radiate():
         import radiate as rd
 
@@ -1491,7 +1519,8 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
             ("gars (moead)", _gars_moead),
             ("radiate", _radiate),
             ("deap", _deap),
-            ("pymoo", _pymoo),
+            ("pymoo (nsga2)", _pymoo),
+            ("pymoo (moead)", _pymoo_moead),
         ],
     )
 
@@ -2587,9 +2616,9 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
 def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
     print(f"\n=== {title} ===")
     print(
-        f"{'Solver':<18} {'Avg (ms)':>10} {'Min (ms)':>10} {'Max (ms)':>10} {'Avg Score':>11}"
+        f"{'Solver':<18} {'Avg (ms)':>10} {'Min (ms)':>10} {'Max (ms)':>10} {'Avg Score':>11} {'Std':>9}"
     )
-    print("-" * 64)
+    print("-" * 74)
     for name, fn in entries:
         try:
             times, scores = fn()
@@ -2598,9 +2627,12 @@ def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
             continue
         avg_t = sum(times) / len(times)
         avg_s = sum(scores) / len(scores)
+        var_s = sum((s - avg_s) ** 2 for s in scores) / len(scores)
+        std_s = math.sqrt(var_s)
         score_str = f"{avg_s:>11.3f}" if abs(avg_s) < 10.0 else f"{avg_s:>11.1f}"
+        std_str = f"{std_s:>9.3f}" if abs(avg_s) < 10.0 else f"{std_s:>9.1f}"
         print(
-            f"{name:<18} {avg_t:>10.2f} {min(times):>10.2f} {max(times):>10.2f} {score_str}"
+            f"{name:<18} {avg_t:>10.2f} {min(times):>10.2f} {max(times):>10.2f} {score_str} {std_str}"
         )
 
 

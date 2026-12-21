@@ -178,6 +178,9 @@ pub(crate) fn run_cmaes(
         let mut b_mat = if diagonal { vec![] } else { c_mat.clone() };
         let mut d_vec = vec![1.0f64; n];
         let mut inv_sqrt_c = if diagonal { vec![] } else { c_mat.clone() };
+        let stag_limit = (20 + (30 * n) / lambda).max(25);
+        let mut round_best = f64::NEG_INFINITY;
+        let mut round_stale = 0usize;
 
         for g in 0..n_gen {
             // Sample lambda candidates.
@@ -254,6 +257,17 @@ pub(crate) fn run_cmaes(
             eval_count += lambda;
             if stopper.should_stop(feas_best, eval_count) {
                 break 'outer;
+            }
+            if n_compound > 1 {
+                if last_scores[best_i] > round_best + 1e-9 {
+                    round_best = last_scores[best_i];
+                    round_stale = 0;
+                } else {
+                    round_stale += 1;
+                    if round_stale >= stag_limit {
+                        break;
+                    }
+                }
             }
 
             // Update mean.
