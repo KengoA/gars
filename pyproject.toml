@@ -1,0 +1,40 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "fast-ga"
+version = "0.1.0"
+description = "Fast generic genetic algorithm solver in Python with a PyO3/Rayon Rust backend and flexible Rust, batched, and Python fitness callbacks"
+readme = "README.md"
+authors = [{ name = "Kengo Arao", email = "kengo@hey.com" }]
+license = { text = "MIT" }
+requires-python = ">=3.11"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+]
+dependencies = []
+
+[dependency-groups]
+dev = ["maturin>=1.0,<2.0", "numpy>=1.24.2", "pytest", "pytest-cov", "ruff"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "fast_ga._core"
+features = ["pyo3/extension-module"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]

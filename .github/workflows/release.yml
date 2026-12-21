@@ -1,0 +1,145 @@
+name: Release to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uv sync --locked --python 3.13
+      - run: uv run maturin develop --release
+      - run: |
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run pytest --cov=fast_ga --cov-report=term-missing --cov-fail-under=100 tests/
+
+  prepare:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.target_commitish || github.ref_name }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUMP_TYPE: ${{ inputs.bump }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re
+
+          pyproject = pathlib.Path("pyproject.toml")
+          pyproject_text = pyproject.read_text()
+
+          if os.environ["EVENT_NAME"] == "workflow_dispatch":
+              m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', pyproject_text, re.MULTILINE)
+              assert m
+              major, minor, patch = map(int, m.groups())
+              bump = os.environ["BUMP_TYPE"]
+              if bump == "major":
+                  version = f"{major + 1}.0.0"
+              elif bump == "minor":
+                  version = f"{major}.{minor + 1}.0"
+              else:
+                  version = f"{major}.{minor}.{patch + 1}"
+              tag = version
+          else:
+              tag = os.environ["TAG_NAME"]
+              version = tag.lstrip("v")
+
+          for path_str, pattern in [
+              ("pyproject.toml", r'^(version\s*=\s*")[^"]*(")'),
+              ("Cargo.toml", r'^(version\s*=\s*")[^"]*(")'),
+              ("python/fast_ga/__init__.py", r'^(__version__\s*=\s*")[^"]*(")'),
+          ]:
+              p = pathlib.Path(path_str)
+              updated, count = re.subn(pattern, rf'\g<1>{version}\g<2>', p.read_text(), count=1, flags=re.MULTILINE)
+              assert count == 1
+              p.write_text(updated)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out_file:
+              out_file.write(f"tag={tag}\n")
+          with open(os.environ["GITHUB_ENV"], "a") as env_file:
+              env_file.write(f"NEW_VERSION={version}\n")
+          EOF
+          uv lock
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml Cargo.toml python/fast_ga/__init__.py uv.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "Bump version to ${NEW_VERSION}"
+            git push
+          fi
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${NEW_VERSION}" --title "${NEW_VERSION}" --generate-notes --target "${GITHUB_REF_NAME}"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            sdist: "true"
+          - os: macos-latest
+            sdist: "false"
+          - os: windows-latest
+            sdist: "false"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist ${{ matrix.sdist == 'true' && '--sdist' || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/*
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
