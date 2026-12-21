@@ -25,7 +25,7 @@ from gars.expr import (
 )
 from gars.solver import GA, GAConfig, GAResult, uniform_slots
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "GA",
