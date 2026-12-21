@@ -167,6 +167,28 @@ def bench_pygad(n_pop: int, n_gen: int, runs: int) -> tuple[list[float], list[fl
     return times, scores
 
 
+def bench_radiate(n_pop: int, n_gen: int, runs: int) -> tuple[list[float], list[float]]:
+    import radiate as rd
+
+    def _run(pop_n: int, gens: int) -> float:
+        engine = (
+            rd.Engine.int(N_GENES, init_range=(LOW, HIGH), bounds=(LOW, HIGH))
+            .fitness(lambda ind: float(sum(ind)))
+            .size(pop_n)
+            .limit(rd.Limit.generations(gens))
+        )
+        return float(engine.run().score[0])
+
+    _run(20, 2)
+    times, scores = [], []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        best = _run(n_pop, n_gen)
+        times.append((time.perf_counter() - t0) * 1000)
+        scores.append(best)
+    return times, scores
+
+
 def bench_pymoo(n_pop: int, n_gen: int, runs: int) -> tuple[list[float], list[float]]:
     from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
     from pymoo.core.problem import Problem
@@ -218,6 +240,7 @@ def main() -> None:
         ("deap", bench_deap),
         ("pygad", bench_pygad),
         ("pymoo", bench_pymoo),
+        ("radiate", bench_radiate),
     ]
 
     print(
