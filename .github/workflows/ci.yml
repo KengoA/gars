@@ -34,4 +34,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: uv sync --locked --python ${{ matrix.python-version }}
       - run: uv run maturin develop --release
-      - run: uv run pytest --cov=fast_ga --cov-report=term-missing --cov-fail-under=100 tests/
+      - run: uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/

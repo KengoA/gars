@@ -1,4 +1,4 @@
-# fast-ga
+# gars
 
 A generic genetic algorithm solver for Python backed by a PyO3 + Rayon Rust engine, supporting flexible **Rust (`PyCapsule`)**, **batched Python/NumPy**, and **per-individual Python** fitness callbacks.
 
@@ -14,14 +14,14 @@ A generic genetic algorithm solver for Python backed by a PyO3 + Rayon Rust engi
 ## Installation
 
 ```bash
-pip install fast-ga
+pip install gars
 ```
 
 ## Quickstart
 
 ### 1. Per-individual Python callback
 ```python
-from fast_ga import GA, GAConfig
+from gars import GA, GAConfig
 
 slots = [[1, 2], [2, 3, 4], [4, 5]]
 ga = GA(slots, GAConfig(n_pop=100, n_gen=20, unique=True, seed=42))
@@ -32,7 +32,7 @@ print(res.best_individual, res.best_score)  # [2, 4, 5] 11.0
 ### 2. Batched Python / NumPy callback (1 FFI call per generation)
 ```python
 import numpy as np
-from fast_ga import GA, GAConfig, uniform_slots
+from gars import GA, GAConfig, uniform_slots
 
 weights = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
 ga = GA(uniform_slots(5, 0, 10), GAConfig(n_pop=1000, n_gen=32))
@@ -42,14 +42,14 @@ print(res.best_individual, res.best_score)
 
 ### 3. Zero-FFI Rust `PyCapsule` callback
 ```python
-from fast_ga import GA, GAConfig, make_sum_scorer_capsule, uniform_slots
+from gars import GA, GAConfig, make_sum_scorer_capsule, uniform_slots
 
 ga = GA(uniform_slots(8, 0, 100), GAConfig(n_pop=5000, n_gen=64))
 res = ga.fit(fitness_capsule=make_sum_scorer_capsule())
 print(res.best_individual, res.best_score)
 ```
 
-To expose your own Rust scorer from another PyO3 crate, return a `PyCapsule` named `"fast_ga.batch_scorer"` wrapping `CapsuleScorer { func, user_data }`:
+To expose your own Rust scorer from another PyO3 crate, return a `PyCapsule` named `"gars.batch_scorer"` wrapping `CapsuleScorer { func, user_data }`:
 
 ```rust
 #[repr(C)]

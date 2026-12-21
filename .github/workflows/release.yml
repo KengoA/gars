@@ -30,7 +30,7 @@ jobs:
       - run: |
           uv run ruff check .
           uv run ruff format --check .
-          uv run pytest --cov=fast_ga --cov-report=term-missing --cov-fail-under=100 tests/
+          uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/
 
   prepare:
     needs: test
@@ -78,7 +78,7 @@ jobs:
           for path_str, pattern in [
               ("pyproject.toml", r'^(version\s*=\s*")[^"]*(")'),
               ("Cargo.toml", r'^(version\s*=\s*")[^"]*(")'),
-              ("python/fast_ga/__init__.py", r'^(__version__\s*=\s*")[^"]*(")'),
+              ("python/gars/__init__.py", r'^(__version__\s*=\s*")[^"]*(")'),
           ]:
               p = pathlib.Path(path_str)
               updated, count = re.subn(pattern, rf'\g<1>{version}\g<2>', p.read_text(), count=1, flags=re.MULTILINE)
@@ -94,7 +94,7 @@ jobs:
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml Cargo.toml python/fast_ga/__init__.py uv.lock
+          git add pyproject.toml Cargo.toml python/gars/__init__.py uv.lock
           if ! git diff --cached --quiet; then
             git commit -m "Bump version to ${NEW_VERSION}"
             git push

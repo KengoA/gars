@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rayon::prelude::*;
 
-const CAPSULE_NAME: &[u8] = b"fast_ga.batch_scorer\0";
+const CAPSULE_NAME: &[u8] = b"gars.batch_scorer\0";
 
 #[repr(C)]
 pub struct CapsuleScorer {
@@ -43,7 +43,7 @@ fn make_sum_scorer_capsule(py: Python<'_>) -> PyResult<Py<PyCapsule>> {
         func: default_sum_scorer,
         user_data: 0,
     };
-    let cap = PyCapsule::new_with_value(py, scorer, c"fast_ga.batch_scorer")?;
+    let cap = PyCapsule::new_with_value(py, scorer, c"gars.batch_scorer")?;
     Ok(cap.unbind())
 }
 

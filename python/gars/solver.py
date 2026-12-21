@@ -1,10 +1,10 @@
-"""High-level Python interface for the fast-ga Rust genetic algorithm solver."""
+"""High-level Python interface for the gars Rust genetic algorithm solver."""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from fast_ga._core import run_ga
+from gars._core import run_ga
 
 
 def uniform_slots(n_genes: int, low: int, high: int) -> list[list[int]]:

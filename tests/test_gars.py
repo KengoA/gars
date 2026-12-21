@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from fast_ga import GA, GAConfig, make_sum_scorer_capsule, uniform_slots
+from gars import GA, GAConfig, make_sum_scorer_capsule, uniform_slots
 
 
 def test_single_python_fitness_with_heterogeneous_slots():

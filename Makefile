@@ -9,4 +9,4 @@ build:
 	uv run maturin develop --release
 
 test:
-	uv run pytest --cov=fast_ga --cov-report=term-missing --cov-fail-under=100 tests/
+	uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/
