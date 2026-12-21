@@ -2,7 +2,7 @@
 
 import random
 
-from gars import GA, GAConfig, genes, uniform_slots, when
+from gars import DiscreteConfig, DiscreteGA, genes, uniform_slots, when
 
 
 def main() -> None:
@@ -23,9 +23,9 @@ def main() -> None:
         .otherwise(-excess)
     )
 
-    ga = GA(
+    ga = DiscreteGA(
         uniform_slots(n_items, 0, 2),
-        GAConfig(
+        DiscreteConfig(
             n_pop=1000, n_gen=32, n_breed=500, n_mutate=500, n_compound=1, seed=42
         ),
     )

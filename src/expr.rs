@@ -13,10 +13,16 @@ pub enum PairExpr {
     LookupGenes { table: Vec<f64>, stride: usize },
     Neg(Box<PairExpr>),
     Abs(Box<PairExpr>),
+    Sin(Box<PairExpr>),
+    Cos(Box<PairExpr>),
+    Exp(Box<PairExpr>),
+    Sqrt(Box<PairExpr>),
+    Log(Box<PairExpr>),
     Add(Box<PairExpr>, Box<PairExpr>),
     Sub(Box<PairExpr>, Box<PairExpr>),
     Mul(Box<PairExpr>, Box<PairExpr>),
     Div(Box<PairExpr>, Box<PairExpr>),
+    Pow(Box<PairExpr>, Box<PairExpr>),
     Min(Box<PairExpr>, Box<PairExpr>),
     Max(Box<PairExpr>, Box<PairExpr>),
     Lt(Box<PairExpr>, Box<PairExpr>),
@@ -44,10 +50,16 @@ pub enum Expr {
     Reduction(usize),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
+    Sin(Box<Expr>),
+    Cos(Box<Expr>),
+    Exp(Box<Expr>),
+    Sqrt(Box<Expr>),
+    Log(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
     Div(Box<Expr>, Box<Expr>),
+    Pow(Box<Expr>, Box<Expr>),
     Min(Box<Expr>, Box<Expr>),
     Max(Box<Expr>, Box<Expr>),
     Lt(Box<Expr>, Box<Expr>),
@@ -151,17 +163,21 @@ impl PairExpr {
                     Self::LookupPos { table, stride }
                 })
             }
-            "neg" | "abs" => {
+            "neg" | "abs" | "sin" | "cos" | "exp" | "sqrt" | "log" => {
                 check_len(t, 2, &op)?;
                 let a = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
-                Ok(if op == "neg" {
-                    Self::Neg(a)
-                } else {
-                    Self::Abs(a)
+                Ok(match op.as_str() {
+                    "neg" => Self::Neg(a),
+                    "abs" => Self::Abs(a),
+                    "sin" => Self::Sin(a),
+                    "cos" => Self::Cos(a),
+                    "exp" => Self::Exp(a),
+                    "sqrt" => Self::Sqrt(a),
+                    _ => Self::Log(a),
                 })
             }
-            "add" | "sub" | "mul" | "div" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq"
-            | "ne" => {
+            "add" | "sub" | "mul" | "div" | "pow" | "min" | "max" | "lt" | "le" | "gt" | "ge"
+            | "eq" | "ne" => {
                 check_len(t, 3, &op)?;
                 let a = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
                 let b = Box::new(Self::from_py(&t.get_item(2)?, slots)?);
@@ -170,6 +186,7 @@ impl PairExpr {
                     "sub" => Self::Sub(a, b),
                     "mul" => Self::Mul(a, b),
                     "div" => Self::Div(a, b),
+                    "pow" => Self::Pow(a, b),
                     "min" => Self::Min(a, b),
                     "max" => Self::Max(a, b),
                     "lt" => Self::Lt(a, b),
@@ -207,6 +224,18 @@ impl PairExpr {
             },
             Self::Neg(a) => -a.eval(i, j, gi, gj),
             Self::Abs(a) => a.eval(i, j, gi, gj).abs(),
+            Self::Sin(a) => a.eval(i, j, gi, gj).sin(),
+            Self::Cos(a) => a.eval(i, j, gi, gj).cos(),
+            Self::Exp(a) => a.eval(i, j, gi, gj).exp(),
+            Self::Sqrt(a) => a.eval(i, j, gi, gj).max(0.0).sqrt(),
+            Self::Log(a) => {
+                let v = a.eval(i, j, gi, gj);
+                if v > 0.0 {
+                    v.ln()
+                } else {
+                    0.0
+                }
+            }
             Self::Add(a, b) => a.eval(i, j, gi, gj) + b.eval(i, j, gi, gj),
             Self::Sub(a, b) => a.eval(i, j, gi, gj) - b.eval(i, j, gi, gj),
             Self::Mul(a, b) => a.eval(i, j, gi, gj) * b.eval(i, j, gi, gj),
@@ -218,6 +247,7 @@ impl PairExpr {
                     a.eval(i, j, gi, gj) / d
                 }
             }
+            Self::Pow(a, b) => a.eval(i, j, gi, gj).powf(b.eval(i, j, gi, gj)),
             Self::Min(a, b) => a.eval(i, j, gi, gj).min(b.eval(i, j, gi, gj)),
             Self::Max(a, b) => a.eval(i, j, gi, gj).max(b.eval(i, j, gi, gj)),
             Self::Lt(a, b) => f64::from(a.eval(i, j, gi, gj) < b.eval(i, j, gi, gj)),
@@ -231,6 +261,60 @@ impl PairExpr {
                     a.eval(i, j, gi, gj)
                 } else {
                     b.eval(i, j, gi, gj)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn eval_f64(&self, i: usize, j: usize, gi: f64, gj: f64) -> f64 {
+        match self {
+            Self::Const(v) => *v,
+            Self::IdxI => i as f64,
+            Self::IdxJ => j as f64,
+            Self::GeneI => gi,
+            Self::GeneJ => gj,
+            Self::LookupPos { table, stride } => unsafe { *table.get_unchecked(i * stride + j) },
+            Self::LookupGenes { .. } => 0.0,
+            Self::Neg(a) => -a.eval_f64(i, j, gi, gj),
+            Self::Abs(a) => a.eval_f64(i, j, gi, gj).abs(),
+            Self::Sin(a) => a.eval_f64(i, j, gi, gj).sin(),
+            Self::Cos(a) => a.eval_f64(i, j, gi, gj).cos(),
+            Self::Exp(a) => a.eval_f64(i, j, gi, gj).exp(),
+            Self::Sqrt(a) => a.eval_f64(i, j, gi, gj).max(0.0).sqrt(),
+            Self::Log(a) => {
+                let v = a.eval_f64(i, j, gi, gj);
+                if v > 0.0 {
+                    v.ln()
+                } else {
+                    0.0
+                }
+            }
+            Self::Add(a, b) => a.eval_f64(i, j, gi, gj) + b.eval_f64(i, j, gi, gj),
+            Self::Sub(a, b) => a.eval_f64(i, j, gi, gj) - b.eval_f64(i, j, gi, gj),
+            Self::Mul(a, b) => a.eval_f64(i, j, gi, gj) * b.eval_f64(i, j, gi, gj),
+            Self::Div(a, b) => {
+                let d = b.eval_f64(i, j, gi, gj);
+                if d == 0.0 {
+                    0.0
+                } else {
+                    a.eval_f64(i, j, gi, gj) / d
+                }
+            }
+            Self::Pow(a, b) => a.eval_f64(i, j, gi, gj).powf(b.eval_f64(i, j, gi, gj)),
+            Self::Min(a, b) => a.eval_f64(i, j, gi, gj).min(b.eval_f64(i, j, gi, gj)),
+            Self::Max(a, b) => a.eval_f64(i, j, gi, gj).max(b.eval_f64(i, j, gi, gj)),
+            Self::Lt(a, b) => f64::from(a.eval_f64(i, j, gi, gj) < b.eval_f64(i, j, gi, gj)),
+            Self::Le(a, b) => f64::from(a.eval_f64(i, j, gi, gj) <= b.eval_f64(i, j, gi, gj)),
+            Self::Gt(a, b) => f64::from(a.eval_f64(i, j, gi, gj) > b.eval_f64(i, j, gi, gj)),
+            Self::Ge(a, b) => f64::from(a.eval_f64(i, j, gi, gj) >= b.eval_f64(i, j, gi, gj)),
+            Self::Eq(a, b) => f64::from(a.eval_f64(i, j, gi, gj) == b.eval_f64(i, j, gi, gj)),
+            Self::Ne(a, b) => f64::from(a.eval_f64(i, j, gi, gj) != b.eval_f64(i, j, gi, gj)),
+            Self::Where(c, a, b) => {
+                if c.eval_f64(i, j, gi, gj) != 0.0 {
+                    a.eval_f64(i, j, gi, gj)
+                } else {
+                    b.eval_f64(i, j, gi, gj)
                 }
             }
         }
@@ -444,17 +528,21 @@ impl Expr {
                 );
                 Ok(Self::Reduction(idx))
             }
-            "neg" | "abs" => {
+            "neg" | "abs" | "sin" | "cos" | "exp" | "sqrt" | "log" => {
                 check_len(t, 2, &op)?;
                 let a = Box::new(Self::from_py(&t.get_item(1)?, slots, reductions)?);
-                Ok(if op == "neg" {
-                    Self::Neg(a)
-                } else {
-                    Self::Abs(a)
+                Ok(match op.as_str() {
+                    "neg" => Self::Neg(a),
+                    "abs" => Self::Abs(a),
+                    "sin" => Self::Sin(a),
+                    "cos" => Self::Cos(a),
+                    "exp" => Self::Exp(a),
+                    "sqrt" => Self::Sqrt(a),
+                    _ => Self::Log(a),
                 })
             }
-            "add" | "sub" | "mul" | "div" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq"
-            | "ne" => {
+            "add" | "sub" | "mul" | "div" | "pow" | "min" | "max" | "lt" | "le" | "gt" | "ge"
+            | "eq" | "ne" => {
                 check_len(t, 3, &op)?;
                 let a = Box::new(Self::from_py(&t.get_item(1)?, slots, reductions)?);
                 let b = Box::new(Self::from_py(&t.get_item(2)?, slots, reductions)?);
@@ -463,6 +551,7 @@ impl Expr {
                     "sub" => Self::Sub(a, b),
                     "mul" => Self::Mul(a, b),
                     "div" => Self::Div(a, b),
+                    "pow" => Self::Pow(a, b),
                     "min" => Self::Min(a, b),
                     "max" => Self::Max(a, b),
                     "lt" => Self::Lt(a, b),
@@ -497,6 +586,18 @@ impl Expr {
             Self::Reduction(idx) => regs[*idx],
             Self::Neg(a) => -a.eval(ind, regs),
             Self::Abs(a) => a.eval(ind, regs).abs(),
+            Self::Sin(a) => a.eval(ind, regs).sin(),
+            Self::Cos(a) => a.eval(ind, regs).cos(),
+            Self::Exp(a) => a.eval(ind, regs).exp(),
+            Self::Sqrt(a) => a.eval(ind, regs).max(0.0).sqrt(),
+            Self::Log(a) => {
+                let v = a.eval(ind, regs);
+                if v > 0.0 {
+                    v.ln()
+                } else {
+                    0.0
+                }
+            }
             Self::Add(a, b) => a.eval(ind, regs) + b.eval(ind, regs),
             Self::Sub(a, b) => a.eval(ind, regs) - b.eval(ind, regs),
             Self::Mul(a, b) => a.eval(ind, regs) * b.eval(ind, regs),
@@ -508,6 +609,7 @@ impl Expr {
                     a.eval(ind, regs) / d
                 }
             }
+            Self::Pow(a, b) => a.eval(ind, regs).powf(b.eval(ind, regs)),
             Self::Min(a, b) => a.eval(ind, regs).min(b.eval(ind, regs)),
             Self::Max(a, b) => a.eval(ind, regs).max(b.eval(ind, regs)),
             Self::Lt(a, b) => f64::from(a.eval(ind, regs) < b.eval(ind, regs)),
@@ -543,6 +645,18 @@ impl Expr {
             Self::Reduction(idx) => regs[*idx],
             Self::Neg(a) => -a.eval_f64(ind, regs),
             Self::Abs(a) => a.eval_f64(ind, regs).abs(),
+            Self::Sin(a) => a.eval_f64(ind, regs).sin(),
+            Self::Cos(a) => a.eval_f64(ind, regs).cos(),
+            Self::Exp(a) => a.eval_f64(ind, regs).exp(),
+            Self::Sqrt(a) => a.eval_f64(ind, regs).max(0.0).sqrt(),
+            Self::Log(a) => {
+                let v = a.eval_f64(ind, regs);
+                if v > 0.0 {
+                    v.ln()
+                } else {
+                    0.0
+                }
+            }
             Self::Add(a, b) => a.eval_f64(ind, regs) + b.eval_f64(ind, regs),
             Self::Sub(a, b) => a.eval_f64(ind, regs) - b.eval_f64(ind, regs),
             Self::Mul(a, b) => a.eval_f64(ind, regs) * b.eval_f64(ind, regs),
@@ -554,6 +668,7 @@ impl Expr {
                     a.eval_f64(ind, regs) / d
                 }
             }
+            Self::Pow(a, b) => a.eval_f64(ind, regs).powf(b.eval_f64(ind, regs)),
             Self::Min(a, b) => a.eval_f64(ind, regs).min(b.eval_f64(ind, regs)),
             Self::Max(a, b) => a.eval_f64(ind, regs).max(b.eval_f64(ind, regs)),
             Self::Lt(a, b) => f64::from(a.eval_f64(ind, regs) < b.eval_f64(ind, regs)),
@@ -569,7 +684,15 @@ impl Expr {
                     b.eval_f64(ind, regs)
                 }
             }
-            Self::PairwiseSum(_) => 0.0,
+            Self::PairwiseSum(p) => {
+                let mut total = 0.0;
+                for (i, &gi) in ind.iter().enumerate() {
+                    for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
+                        total += p.eval_f64(i, j, gi, gj);
+                    }
+                }
+                total
+            }
         }
     }
 }

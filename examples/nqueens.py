@@ -1,15 +1,15 @@
 """N-Queens example using the Polars-style pairwise Expression IR."""
 
-from gars import GA, GAConfig, pair, uniform_slots
+from gars import DiscreteConfig, DiscreteGA, pair, uniform_slots
 
 
 def main() -> None:
     n = 16
     expr = -((pair.gi - pair.gj).abs() == (pair.j - pair.i)).pairwise_sum()
 
-    ga = GA(
+    ga = DiscreteGA(
         uniform_slots(n, 0, n),
-        GAConfig(
+        DiscreteConfig(
             n_pop=1000,
             n_gen=32,
             n_breed=500,

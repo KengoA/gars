@@ -1,19 +1,21 @@
-"""Continuous optimization example: 10D Rastrigin minimization with ContinuousGA."""
+"""Continuous optimization example: 10D Rastrigin minimization with gars Expression IR."""
 
-import numpy as np
-from gars import ContinuousConfig, ContinuousGA, uniform_bounds
+import math
 
-
-def rastrigin_batch(pop: list[list[float]]) -> list[float]:
-    arr = np.asarray(pop, dtype=float)
-    n = arr.shape[1]
-    vals = 10.0 * n + np.sum(arr**2 - 10.0 * np.cos(2.0 * np.pi * arr), axis=1)
-    return (-vals).tolist()
+from gars import ContinuousConfig, ContinuousGA, genes, uniform_bounds
 
 
 def main() -> None:
+    n_dim = 10
+    rastrigin = -(
+        10.0 * n_dim
+        + sum(
+            genes[i] ** 2 - 10.0 * (2.0 * math.pi * genes[i]).cos()
+            for i in range(n_dim)
+        )
+    )
     ga = ContinuousGA(
-        uniform_bounds(10, -5.12, 5.12),
+        uniform_bounds(n_dim, -5.12, 5.12),
         ContinuousConfig(
             n_pop=1000,
             n_gen=60,
@@ -25,7 +27,7 @@ def main() -> None:
             seed=42,
         ),
     )
-    res = ga.fit(fitness_batch=rastrigin_batch)
+    res = ga.fit(fitness_expr=rastrigin)
     print(f"Best Rastrigin value: {-res.best_score:.4f} (global min: 0.0)")
     print(f"Best point: {[round(x, 4) for x in res.best_individual]}")
 

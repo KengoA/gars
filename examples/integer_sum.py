@@ -1,13 +1,13 @@
 """Integer sum maximization example using a Python fitness callback."""
 
-from gars import GA, GAConfig, uniform_slots
+from gars import DiscreteConfig, DiscreteGA, uniform_slots
 
 
 def main() -> None:
     slots = uniform_slots(16, 0, 100)
-    ga = GA(
+    ga = DiscreteGA(
         slots,
-        GAConfig(
+        DiscreteConfig(
             n_pop=1000, n_gen=32, n_breed=500, n_mutate=500, n_compound=1, seed=42
         ),
     )

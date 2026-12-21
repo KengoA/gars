@@ -50,6 +50,12 @@ class Expr:
     def __rtruediv__(self, other: int | float) -> Expr:
         return Expr(("div", _coerce(other), self.node))
 
+    def __pow__(self, other: Expr | int | float) -> Expr:
+        return Expr(("pow", self.node, _coerce(other)))
+
+    def __rpow__(self, other: int | float) -> Expr:
+        return Expr(("pow", _coerce(other), self.node))
+
     def __lt__(self, other: Expr | int | float) -> Expr:
         return Expr(("lt", self.node, _coerce(other)))
 
@@ -83,6 +89,21 @@ class Expr:
 
     def abs(self) -> Expr:
         return Expr(("abs", self.node))
+
+    def sin(self) -> Expr:
+        return Expr(("sin", self.node))
+
+    def cos(self) -> Expr:
+        return Expr(("cos", self.node))
+
+    def exp(self) -> Expr:
+        return Expr(("exp", self.node))
+
+    def sqrt(self) -> Expr:
+        return Expr(("sqrt", self.node))
+
+    def log(self) -> Expr:
+        return Expr(("log", self.node))
 
     def min(self, other: Expr | int | float) -> Expr:
         return Expr(("min", self.node, _coerce(other)))
@@ -193,6 +214,26 @@ def TourLookup(matrix: Sequence[Sequence[float]]) -> Expr:
 
 def Abs(value: Expr | int | float) -> Expr:
     return Expr(("abs", _coerce(value)))
+
+
+def Sin(value: Expr | int | float) -> Expr:
+    return Expr(("sin", _coerce(value)))
+
+
+def Cos(value: Expr | int | float) -> Expr:
+    return Expr(("cos", _coerce(value)))
+
+
+def Exp(value: Expr | int | float) -> Expr:
+    return Expr(("exp", _coerce(value)))
+
+
+def Sqrt(value: Expr | int | float) -> Expr:
+    return Expr(("sqrt", _coerce(value)))
+
+
+def Log(value: Expr | int | float) -> Expr:
+    return Expr(("log", _coerce(value)))
 
 
 def Min(a: Expr | int | float, b: Expr | int | float) -> Expr:

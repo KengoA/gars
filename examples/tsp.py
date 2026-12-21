@@ -2,7 +2,7 @@
 
 import random
 
-from gars import GA, GAConfig, genes, uniform_slots
+from gars import DiscreteConfig, DiscreteGA, genes, uniform_slots
 
 
 def main() -> None:
@@ -14,9 +14,9 @@ def main() -> None:
         for x1, y1 in coords
     ]
 
-    ga = GA(
+    ga = DiscreteGA(
         uniform_slots(n_cities, 0, n_cities),
-        GAConfig(
+        DiscreteConfig(
             n_pop=1000,
             n_gen=32,
             n_breed=500,

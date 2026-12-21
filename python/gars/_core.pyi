@@ -20,6 +20,11 @@ class GASession:
         fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None = None,
         fitness_fn: Callable[[list[int]], float] | None = None,
         init_pop: bool = True,
+        constraints_expr: list[tuple[Any, ...]] | None = None,
+        constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        | None = None,
+        constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
+        initial_population: list[list[int]] | None = None,
     ) -> None: ...
     def create_random_pop(self) -> None: ...
     def evaluate(self) -> None: ...
@@ -32,9 +37,52 @@ class GASession:
     @property
     def scores(self) -> list[float]: ...
     @property
+    def constraint_violations(self) -> list[float] | None: ...
+    @property
     def best_score(self) -> float | None: ...
     @property
     def best_individual(self) -> list[int] | None: ...
+
+class ContinuousSession:
+    def __init__(
+        self,
+        bounds: list[tuple[float, float]],
+        n_pop: int = 1000,
+        n_breed: int = 100,
+        n_mutate: int = 100,
+        crossover: str = "sbx",
+        selection: str = "elitism",
+        tournament_k: int = 3,
+        mutation_sigma: float = 0.1,
+        seed: int | None = None,
+        parallel_threshold: int = 4096,
+        fitness_expr: tuple[Any, ...] | None = None,
+        fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None = None,
+        fitness_fn: Callable[[list[float]], float] | None = None,
+        init_pop: bool = True,
+        constraints_expr: list[tuple[Any, ...]] | None = None,
+        constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        | None = None,
+        constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
+        mutation: str = "gaussian",
+        initial_population: list[list[float]] | None = None,
+    ) -> None: ...
+    def create_random_pop(self) -> None: ...
+    def evaluate(self) -> None: ...
+    def breed(self) -> None: ...
+    def mutate(self) -> None: ...
+    def step(self) -> None: ...
+    def add_random_pop(self) -> None: ...
+    @property
+    def population(self) -> list[list[float]]: ...
+    @property
+    def scores(self) -> list[float]: ...
+    @property
+    def constraint_violations(self) -> list[float] | None: ...
+    @property
+    def best_score(self) -> float | None: ...
+    @property
+    def best_individual(self) -> list[float] | None: ...
 
 def run_ga(
     slots: list[list[int]],
@@ -55,7 +103,15 @@ def run_ga(
     fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None,
     fitness_fn: Callable[[list[int]], float] | None,
     on_generation: Callable[[int, float], bool | None] | None = None,
-) -> tuple[list[list[int]], list[float]]: ...
+    constraints_expr: list[tuple[Any, ...]] | None = None,
+    constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+    | None = None,
+    constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
+    patience: int | None = None,
+    tol: float = 1e-9,
+    target_score: float | None = None,
+    initial_population: list[list[int]] | None = None,
+) -> tuple[list[list[int]], list[float], list[float] | None]: ...
 def run_real_ga(
     bounds: list[tuple[float, float]],
     n_pop: int,
@@ -73,7 +129,16 @@ def run_real_ga(
     fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None,
     fitness_fn: Callable[[list[float]], float] | None,
     on_generation: Callable[[int, float], bool | None] | None = None,
-) -> tuple[list[list[float]], list[float]]: ...
+    constraints_expr: list[tuple[Any, ...]] | None = None,
+    constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+    | None = None,
+    constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
+    mutation: str = "gaussian",
+    patience: int | None = None,
+    tol: float = 1e-9,
+    target_score: float | None = None,
+    initial_population: list[list[float]] | None = None,
+) -> tuple[list[list[float]], list[float], list[float] | None]: ...
 def run_discrete_nsga2(
     slots: list[list[int]],
     n_pop: int,
@@ -89,7 +154,12 @@ def run_discrete_nsga2(
     objectives_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]] | None,
     objectives_fn: Callable[[list[int]], Sequence[float]] | None,
     on_generation: Callable[[int, int], bool | None] | None = None,
-) -> tuple[list[list[int]], list[list[float]], list[int]]: ...
+    constraints_expr: list[tuple[Any, ...]] | None = None,
+    constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+    | None = None,
+    constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
+    initial_population: list[list[int]] | None = None,
+) -> tuple[list[list[int]], list[list[float]], list[int], list[float] | None]: ...
 def run_continuous_nsga2(
     bounds: list[tuple[float, float]],
     n_pop: int,
@@ -104,4 +174,106 @@ def run_continuous_nsga2(
     objectives_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]] | None,
     objectives_fn: Callable[[list[float]], Sequence[float]] | None,
     on_generation: Callable[[int, int], bool | None] | None = None,
-) -> tuple[list[list[float]], list[list[float]], list[int]]: ...
+    constraints_expr: list[tuple[Any, ...]] | None = None,
+    constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+    | None = None,
+    constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
+    mutation: str = "gaussian",
+    initial_population: list[list[float]] | None = None,
+) -> tuple[list[list[float]], list[list[float]], list[int], list[float] | None]: ...
+
+class MixedSession:
+    def __init__(
+        self,
+        variables: list[tuple[float, float] | list[int]],
+        n_pop: int = 1000,
+        n_breed: int = 100,
+        n_mutate: int = 100,
+        crossover: str = "sbx",
+        selection: str = "elitism",
+        tournament_k: int = 3,
+        mutation_sigma: float = 0.1,
+        seed: int | None = None,
+        parallel_threshold: int = 4096,
+        fitness_expr: tuple[Any, ...] | None = None,
+        fitness_batch: Callable[[list[list[int | float]]], Sequence[float]]
+        | None = None,
+        fitness_fn: Callable[[list[int | float]], float] | None = None,
+        init_pop: bool = True,
+        constraints_expr: list[tuple[Any, ...]] | None = None,
+        constraints_batch: Callable[
+            [list[list[int | float]]], Sequence[Sequence[float]]
+        ]
+        | None = None,
+        constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
+        mutation: str = "gaussian",
+        initial_population: list[list[float]] | None = None,
+    ) -> None: ...
+    def create_random_pop(self) -> None: ...
+    def evaluate(self) -> None: ...
+    def breed(self) -> None: ...
+    def mutate(self) -> None: ...
+    def step(self) -> None: ...
+    def add_random_pop(self) -> None: ...
+    @property
+    def population(self) -> list[list[int | float]]: ...
+    @property
+    def scores(self) -> list[float]: ...
+    @property
+    def constraint_violations(self) -> list[float] | None: ...
+    @property
+    def best_score(self) -> float | None: ...
+    @property
+    def best_individual(self) -> list[int | float] | None: ...
+
+def run_mixed_ga(
+    variables: list[tuple[float, float] | list[int]],
+    n_pop: int,
+    n_gen: int,
+    n_breed: int,
+    n_mutate: int,
+    n_compound: int,
+    crossover: str,
+    selection: str,
+    tournament_k: int,
+    mutation_sigma: float,
+    seed: int | None,
+    parallel_threshold: int,
+    fitness_expr: tuple[Any, ...] | None,
+    fitness_batch: Callable[[list[list[int | float]]], Sequence[float]] | None,
+    fitness_fn: Callable[[list[int | float]], float] | None,
+    on_generation: Callable[[int, float], bool | None] | None = None,
+    constraints_expr: list[tuple[Any, ...]] | None = None,
+    constraints_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    | None = None,
+    constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
+    mutation: str = "gaussian",
+    patience: int | None = None,
+    tol: float = 1e-9,
+    target_score: float | None = None,
+    initial_population: list[list[float]] | None = None,
+) -> tuple[list[list[int | float]], list[float], list[float] | None]: ...
+def run_mixed_nsga2(
+    variables: list[tuple[float, float] | list[int]],
+    n_pop: int,
+    n_gen: int,
+    n_breed: int,
+    n_mutate: int,
+    crossover: str,
+    mutation_sigma: float,
+    seed: int | None,
+    parallel_threshold: int,
+    objectives_expr: list[tuple[Any, ...]] | None,
+    objectives_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    | None,
+    objectives_fn: Callable[[list[int | float]], Sequence[float]] | None,
+    on_generation: Callable[[int, int], bool | None] | None = None,
+    constraints_expr: list[tuple[Any, ...]] | None = None,
+    constraints_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    | None = None,
+    constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
+    mutation: str = "gaussian",
+    initial_population: list[list[float]] | None = None,
+) -> tuple[
+    list[list[int | float]], list[list[float]], list[int], list[float] | None
+]: ...

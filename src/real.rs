@@ -117,10 +117,60 @@ pub(crate) fn create_random_real_pop(
 }
 
 #[inline]
-fn normal_sample(rng: &mut fastrand::Rng) -> f64 {
+pub(crate) fn normal_sample(rng: &mut fastrand::Rng) -> f64 {
     let u1 = rng.f64().max(1e-12);
     let u2 = rng.f64();
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+#[inline]
+pub(crate) fn sbx_gene(rng: &mut fastrand::Rng, x1: f64, x2: f64, lo: f64, hi: f64) -> f64 {
+    let eta = 15.0;
+    if (x1 - x2).abs() <= 1e-14 || rng.bool() {
+        return if rng.bool() { x1 } else { x2 };
+    }
+    let u = rng.f64().clamp(1e-12, 1.0 - 1e-12);
+    let beta = if u <= 0.5 {
+        (2.0 * u).powf(1.0 / (eta + 1.0))
+    } else {
+        (1.0 / (2.0 * (1.0 - u))).powf(1.0 / (eta + 1.0))
+    };
+    let child = if rng.bool() {
+        0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2)
+    } else {
+        0.5 * ((1.0 - beta) * x1 + (1.0 + beta) * x2)
+    };
+    child.clamp(lo, hi)
+}
+
+#[inline]
+pub(crate) fn blend_gene(rng: &mut fastrand::Rng, x1: f64, x2: f64, lo: f64, hi: f64) -> f64 {
+    let a = x1.min(x2);
+    let b = x1.max(x2);
+    let d = 0.5 * (b - a);
+    let c_lo = (a - d).max(lo);
+    let c_hi = (b + d).min(hi);
+    c_lo + rng.f64() * (c_hi - c_lo)
+}
+
+#[inline]
+pub(crate) fn poly_mutate_gene(rng: &mut fastrand::Rng, val: f64, lo: f64, hi: f64) -> f64 {
+    let eta_m = 20.0;
+    let mut_pow = 1.0 / (eta_m + 1.0);
+    let span = hi - lo;
+    let delta_1 = (val - lo) / span;
+    let delta_2 = (hi - val) / span;
+    let u = rng.f64().clamp(1e-12, 1.0 - 1e-12);
+    let delta_q = if u < 0.5 {
+        let xy = 1.0 - delta_1;
+        let v = 2.0 * u + (1.0 - 2.0 * u) * xy.powf(eta_m + 1.0);
+        v.powf(mut_pow) - 1.0
+    } else {
+        let xy = 1.0 - delta_2;
+        let v = 2.0 * (1.0 - u) + 2.0 * (u - 0.5) * xy.powf(eta_m + 1.0);
+        1.0 - v.powf(mut_pow)
+    };
+    (val + delta_q * span).clamp(lo, hi)
 }
 
 #[inline]
@@ -133,17 +183,11 @@ pub(crate) fn crossover_real_pair(
     out: &mut Vec<f64>,
 ) {
     let n_genes = bounds.len();
-    let eta = 15.0;
     match crossover {
         "blend" => {
             for j in 0..n_genes {
                 let (lo, hi) = bounds[j];
-                let a = p1[j].min(p2[j]);
-                let b = p1[j].max(p2[j]);
-                let d = 0.5 * (b - a);
-                let c_lo = (a - d).max(lo);
-                let c_hi = (b + d).min(hi);
-                out.push(c_lo + rng.f64() * (c_hi - c_lo));
+                out.push(blend_gene(rng, p1[j], p2[j], lo, hi));
             }
         }
         "uniform" => {
@@ -154,24 +198,7 @@ pub(crate) fn crossover_real_pair(
         _ => {
             for j in 0..n_genes {
                 let (lo, hi) = bounds[j];
-                let x1 = p1[j];
-                let x2 = p2[j];
-                if (x1 - x2).abs() <= 1e-14 || rng.bool() {
-                    out.push(if rng.bool() { x1 } else { x2 });
-                    continue;
-                }
-                let u = rng.f64().clamp(1e-12, 1.0 - 1e-12);
-                let beta = if u <= 0.5 {
-                    (2.0 * u).powf(1.0 / (eta + 1.0))
-                } else {
-                    (1.0 / (2.0 * (1.0 - u))).powf(1.0 / (eta + 1.0))
-                };
-                let child = if rng.bool() {
-                    0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2)
-                } else {
-                    0.5 * ((1.0 - beta) * x1 + (1.0 + beta) * x2)
-                };
-                out.push(child.clamp(lo, hi));
+                out.push(sbx_gene(rng, p1[j], p2[j], lo, hi));
             }
         }
     }
@@ -182,6 +209,7 @@ fn breed_real_pop(
     rng: &mut fastrand::Rng,
     pop: &[f64],
     scores: &[f64],
+    cvs: Option<&[f64]>,
     bounds: &[(f64, f64)],
     n_breed: usize,
     crossover: &str,
@@ -196,9 +224,7 @@ fn breed_real_pop(
     let n_elites = n.min((n_breed / 4).max(2));
     let mut order: Vec<usize> = (0..n).collect();
     order.select_nth_unstable_by(n_elites - 1, |&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
+        crate::constraints::cmp_desc(scores, cvs, a, b)
     });
     let elite_indices = &order[..n_elites];
 
@@ -208,13 +234,49 @@ fn breed_real_pop(
     }
 
     for _ in 0..n_breed {
-        let i1 = crate::select_parent(rng, scores, elite_indices, selection, tournament_k);
-        let i2 = crate::select_parent(rng, scores, elite_indices, selection, tournament_k);
+        let i1 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
+        let i2 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
         let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
         let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
         crossover_real_pair(rng, p1, p2, bounds, crossover, &mut out);
     }
     out
+}
+
+pub(crate) fn seed_real_pop(
+    rng: &mut fastrand::Rng,
+    bounds: &[(f64, f64)],
+    n_pop: usize,
+    par_threshold: usize,
+    initial_population: Option<Vec<Vec<f64>>>,
+) -> PyResult<Vec<f64>> {
+    let Some(init) = initial_population else {
+        return Ok(create_random_real_pop(rng, bounds, n_pop, par_threshold));
+    };
+    let n_genes = bounds.len();
+    let mut pop = Vec::with_capacity(init.len().max(n_pop) * n_genes);
+    for (idx, row) in init.iter().enumerate() {
+        if row.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "initial_population[{idx}] has length {}, expected {n_genes}",
+                row.len()
+            )));
+        }
+        for (j, &val) in row.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(PyValueError::new_err(format!(
+                    "initial_population[{idx}][{j}] must be finite"
+                )));
+            }
+            let (lo, hi) = bounds[j];
+            pop.push(val.clamp(lo, hi));
+        }
+    }
+    if init.len() < n_pop {
+        let extra = create_random_real_pop(rng, bounds, n_pop - init.len(), par_threshold);
+        pop.extend_from_slice(&extra);
+    }
+    Ok(pop)
 }
 
 pub(crate) fn mutate_real_pop(
@@ -223,6 +285,7 @@ pub(crate) fn mutate_real_pop(
     bounds: &[(f64, f64)],
     n_mutate: usize,
     sigma: f64,
+    mutation: &str,
 ) {
     let n_genes = bounds.len();
     let n_pop = pop.len() / n_genes;
@@ -230,6 +293,8 @@ pub(crate) fn mutate_real_pop(
         return;
     }
     let mut buf = vec![0.0f64; n_genes];
+    let eta_m = 20.0;
+    let mut_pow = 1.0 / (eta_m + 1.0);
     for _ in 0..n_mutate {
         let src = rng.usize(..n_pop);
         let start = src * n_genes;
@@ -239,15 +304,339 @@ pub(crate) fn mutate_real_pop(
         for _ in 0..n_muts {
             let pos = rng.usize(..n_genes);
             let (lo, hi) = bounds[pos];
-            let step = sigma * (hi - lo) * normal_sample(rng);
-            buf[pos] = (buf[pos] + step).clamp(lo, hi);
+            if mutation == "polynomial" {
+                let span = hi - lo;
+                let delta_1 = (buf[pos] - lo) / span;
+                let delta_2 = (hi - buf[pos]) / span;
+                let u = rng.f64().clamp(1e-12, 1.0 - 1e-12);
+                let delta_q = if u < 0.5 {
+                    let xy = 1.0 - delta_1;
+                    let val = 2.0 * u + (1.0 - 2.0 * u) * xy.powf(eta_m + 1.0);
+                    val.powf(mut_pow) - 1.0
+                } else {
+                    let xy = 1.0 - delta_2;
+                    let val = 2.0 * (1.0 - u) + 2.0 * (u - 0.5) * xy.powf(eta_m + 1.0);
+                    1.0 - val.powf(mut_pow)
+                };
+                buf[pos] = (buf[pos] + delta_q * span).clamp(lo, hi);
+            } else {
+                let step = sigma * (hi - lo) * normal_sample(rng);
+                buf[pos] = (buf[pos] + step).clamp(lo, hi);
+            }
         }
         pop.extend_from_slice(&buf);
     }
 }
 
+#[pyclass]
+pub struct ContinuousSession {
+    bounds: Vec<(f64, f64)>,
+    n_genes: usize,
+    n_pop: usize,
+    n_breed: usize,
+    n_mutate: usize,
+    crossover: String,
+    selection: String,
+    tournament_k: usize,
+    mutation: String,
+    mutation_sigma: f64,
+    parallel_threshold: usize,
+    rng: fastrand::Rng,
+    scorer: RealScorer,
+    constraint_scorer: Option<crate::constraints::ConstraintScorer>,
+    pop: Vec<f64>,
+    scores: Vec<f64>,
+    cvs: Vec<f64>,
+}
+
+impl ContinuousSession {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        bounds: Vec<(f64, f64)>,
+        n_pop: usize,
+        n_breed: usize,
+        n_mutate: usize,
+        crossover: String,
+        selection: String,
+        tournament_k: usize,
+        mutation: String,
+        mutation_sigma: f64,
+        seed: Option<u64>,
+        parallel_threshold: usize,
+        fitness_expr: Option<Bound<'_, PyAny>>,
+        fitness_batch: Option<Bound<'_, PyAny>>,
+        fitness_fn: Option<Bound<'_, PyAny>>,
+        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        constraints_batch: Option<Bound<'_, PyAny>>,
+        constraints_fn: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        if n_pop == 0 {
+            return Err(PyValueError::new_err("n_pop must be >= 1"));
+        }
+        if bounds.is_empty() {
+            return Err(PyValueError::new_err("bounds cannot be empty"));
+        }
+        for (j, &(lo, hi)) in bounds.iter().enumerate() {
+            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                return Err(PyValueError::new_err(format!(
+                    "invalid bounds at index {j}: ({lo}, {hi})"
+                )));
+            }
+        }
+        let n_genes = bounds.len();
+        let scorer = RealScorer::from_py(
+            n_genes,
+            parallel_threshold,
+            fitness_expr,
+            fitness_batch,
+            fitness_fn,
+        )?;
+        let constraint_scorer = crate::constraints::ConstraintScorer::from_py_real(
+            n_genes,
+            parallel_threshold,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+        )?;
+        Ok(Self {
+            bounds,
+            n_genes,
+            n_pop,
+            n_breed,
+            n_mutate,
+            crossover,
+            selection,
+            tournament_k,
+            mutation,
+            mutation_sigma,
+            parallel_threshold,
+            rng: crate::make_rng(seed),
+            scorer,
+            constraint_scorer,
+            pop: vec![],
+            scores: vec![],
+            cvs: vec![],
+        })
+    }
+}
+
+#[pymethods]
+impl ContinuousSession {
+    #[new]
+    #[pyo3(signature = (
+        bounds,
+        n_pop=1000,
+        n_breed=100,
+        n_mutate=100,
+        crossover="sbx".to_string(),
+        selection="elitism".to_string(),
+        tournament_k=3,
+        mutation_sigma=0.1,
+        seed=None,
+        parallel_threshold=4096,
+        fitness_expr=None,
+        fitness_batch=None,
+        fitness_fn=None,
+        init_pop=true,
+        constraints_expr=None,
+        constraints_batch=None,
+        constraints_fn=None,
+        mutation="gaussian".to_string(),
+        initial_population=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        py: Python<'_>,
+        bounds: Vec<(f64, f64)>,
+        n_pop: usize,
+        n_breed: usize,
+        n_mutate: usize,
+        crossover: String,
+        selection: String,
+        tournament_k: usize,
+        mutation_sigma: f64,
+        seed: Option<u64>,
+        parallel_threshold: usize,
+        fitness_expr: Option<Bound<'_, PyAny>>,
+        fitness_batch: Option<Bound<'_, PyAny>>,
+        fitness_fn: Option<Bound<'_, PyAny>>,
+        init_pop: bool,
+        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        constraints_batch: Option<Bound<'_, PyAny>>,
+        constraints_fn: Option<Bound<'_, PyAny>>,
+        mutation: String,
+        initial_population: Option<Vec<Vec<f64>>>,
+    ) -> PyResult<Self> {
+        let mut session = Self::build(
+            bounds,
+            n_pop,
+            n_breed,
+            n_mutate,
+            crossover,
+            selection,
+            tournament_k,
+            mutation,
+            mutation_sigma,
+            seed,
+            parallel_threshold,
+            fitness_expr,
+            fitness_batch,
+            fitness_fn,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+        )?;
+        if let Some(init) = initial_population {
+            session.pop = seed_real_pop(
+                &mut session.rng,
+                &session.bounds,
+                session.n_pop,
+                session.parallel_threshold,
+                Some(init),
+            )?;
+            session.evaluate(py)?;
+        } else if init_pop {
+            session.create_random_pop(py)?;
+        }
+        Ok(session)
+    }
+
+    fn create_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.pop = create_random_real_pop(
+            &mut self.rng,
+            &self.bounds,
+            self.n_pop,
+            self.parallel_threshold,
+        );
+        self.evaluate(py)
+    }
+
+    fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.scores = self.scorer.evaluate(py, &self.pop, self.n_genes)?;
+        self.cvs = match &self.constraint_scorer {
+            Some(cs) => cs.eval_real(py, &self.pop, self.n_genes)?,
+            None => vec![],
+        };
+        Ok(())
+    }
+
+    fn breed(&mut self) {
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        self.pop = breed_real_pop(
+            &mut self.rng,
+            &self.pop,
+            &self.scores,
+            cvs,
+            &self.bounds,
+            self.n_breed,
+            &self.crossover,
+            &self.selection,
+            self.tournament_k,
+        );
+    }
+
+    fn mutate(&mut self) {
+        mutate_real_pop(
+            &mut self.rng,
+            &mut self.pop,
+            &self.bounds,
+            self.n_mutate,
+            self.mutation_sigma,
+            &self.mutation,
+        );
+    }
+
+    fn step(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.breed();
+        self.mutate();
+        self.evaluate(py)
+    }
+
+    fn add_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
+        let extra = create_random_real_pop(
+            &mut self.rng,
+            &self.bounds,
+            self.n_pop,
+            self.parallel_threshold,
+        );
+        self.pop.extend_from_slice(&extra);
+        self.evaluate(py)
+    }
+
+    #[getter]
+    fn population(&self) -> Vec<Vec<f64>> {
+        self.pop
+            .chunks_exact(self.n_genes)
+            .map(|c| c.to_vec())
+            .collect()
+    }
+
+    #[getter]
+    fn scores(&self) -> Vec<f64> {
+        self.scores.clone()
+    }
+
+    #[getter]
+    fn constraint_violations(&self) -> Option<Vec<f64>> {
+        self.constraint_scorer.as_ref().map(|_| self.cvs.clone())
+    }
+
+    #[getter]
+    fn best_score(&self) -> Option<f64> {
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let idx = crate::constraints::best_index(&self.scores, cvs)?;
+        Some(self.scores[idx])
+    }
+
+    #[getter]
+    fn best_individual(&self) -> Option<Vec<f64>> {
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let idx = crate::constraints::best_index(&self.scores, cvs)?;
+        Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
+    }
+}
+
+impl ContinuousSession {
+    fn best_feasible_score(&self) -> Option<f64> {
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let idx = crate::constraints::best_index(&self.scores, cvs)?;
+        if let Some(cv) = cvs {
+            if cv[idx] > 0.0 {
+                return None;
+            }
+        }
+        Some(self.scores[idx])
+    }
+}
+
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    bounds,
+    n_pop,
+    n_gen,
+    n_breed,
+    n_mutate,
+    n_compound,
+    crossover,
+    selection,
+    tournament_k,
+    mutation_sigma,
+    seed,
+    parallel_threshold,
+    fitness_expr,
+    fitness_batch,
+    fitness_fn,
+    on_generation=None,
+    constraints_expr=None,
+    constraints_batch=None,
+    constraints_fn=None,
+    mutation="gaussian".to_string(),
+    patience=None,
+    tol=1e-9,
+    target_score=None,
+    initial_population=None,
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
     py: Python<'_>,
     bounds: Vec<(f64, f64)>,
@@ -266,67 +655,77 @@ pub fn run_real_ga(
     fitness_batch: Option<Bound<'_, PyAny>>,
     fitness_fn: Option<Bound<'_, PyAny>>,
     on_generation: Option<Bound<'_, PyAny>>,
-) -> PyResult<(Vec<Vec<f64>>, Vec<f64>)> {
-    if bounds.is_empty() {
-        return Err(PyValueError::new_err("bounds cannot be empty"));
-    }
-    for (j, &(lo, hi)) in bounds.iter().enumerate() {
-        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-            return Err(PyValueError::new_err(format!(
-                "invalid bounds at index {j}: ({lo}, {hi})"
-            )));
-        }
-    }
-
-    let n_genes = bounds.len();
-    let scorer = RealScorer::from_py(
-        n_genes,
+    constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    constraints_batch: Option<Bound<'_, PyAny>>,
+    constraints_fn: Option<Bound<'_, PyAny>>,
+    mutation: String,
+    patience: Option<usize>,
+    tol: f64,
+    target_score: Option<f64>,
+    initial_population: Option<Vec<Vec<f64>>>,
+) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>)> {
+    let mut session = ContinuousSession::build(
+        bounds,
+        n_pop,
+        n_breed,
+        n_mutate,
+        crossover,
+        selection,
+        tournament_k,
+        mutation,
+        mutation_sigma,
+        seed,
         parallel_threshold,
         fitness_expr,
         fitness_batch,
         fitness_fn,
+        constraints_expr,
+        constraints_batch,
+        constraints_fn,
     )?;
+    if initial_population.is_some() {
+        session.pop = seed_real_pop(
+            &mut session.rng,
+            &session.bounds,
+            session.n_pop,
+            session.parallel_threshold,
+            initial_population,
+        )?;
+        session.evaluate(py)?;
+    } else {
+        session.create_random_pop(py)?;
+    }
 
-    let mut rng = crate::make_rng(seed);
-    let mut pop = create_random_real_pop(&mut rng, &bounds, n_pop, parallel_threshold);
-
+    let mut stopper = crate::EarlyStopper::new(patience, tol, target_score);
     for _ in 0..n_compound {
-        let mut scores = scorer.evaluate(py, &pop, n_genes)?;
         let mut stopped = false;
         for g in 0..n_gen {
-            pop = breed_real_pop(
-                &mut rng,
-                &pop,
-                &scores,
-                &bounds,
-                n_breed,
-                &crossover,
-                &selection,
-                tournament_k,
-            );
-            mutate_real_pop(&mut rng, &mut pop, &bounds, n_mutate, mutation_sigma);
-            scores = scorer.evaluate(py, &pop, n_genes)?;
+            session.step(py)?;
             if let Some(ref cb) = on_generation {
-                if let Some(best) = scores
-                    .iter()
-                    .copied()
-                    .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                {
+                if let Some(best) = session.best_score() {
                     if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
                         stopped = true;
                         break;
                     }
                 }
             }
+            if stopper.should_stop(session.best_feasible_score()) {
+                stopped = true;
+                break;
+            }
         }
         if stopped {
             break;
         }
-        let extra = create_random_real_pop(&mut rng, &bounds, n_pop, parallel_threshold);
-        pop.extend_from_slice(&extra);
+        let extra =
+            create_random_real_pop(&mut session.rng, &session.bounds, n_pop, parallel_threshold);
+        session.pop.extend_from_slice(&extra);
+        session.evaluate(py)?;
     }
 
-    let scores = scorer.evaluate(py, &pop, n_genes)?;
-    let individuals: Vec<Vec<f64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
-    Ok((individuals, scores))
+    Ok((
+        session.population(),
+        session.scores(),
+        session.constraint_violations(),
+    ))
 }

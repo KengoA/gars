@@ -1,6 +1,6 @@
 """Fantasy NBA lineup optimization example using gars Expression IR (no NumPy needed)."""
 
-from gars import GA, GAConfig, genes, when
+from gars import DiscreteConfig, DiscreteGA, genes, when
 
 # Sample player pool: (name, eligible_positions, salary, projected_fpts)
 PLAYERS = [
@@ -44,9 +44,9 @@ def main() -> None:
     pts = genes.sum_lookup(fpts)
     expr = when(sal <= SALARY_CAP).then(pts).otherwise(SALARY_CAP - sal)
 
-    ga = GA(
+    ga = DiscreteGA(
         slots,
-        GAConfig(
+        DiscreteConfig(
             n_pop=1000,
             n_gen=40,
             n_breed=400,

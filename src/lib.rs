@@ -1,4 +1,6 @@
+mod constraints;
 mod expr;
+mod mixed;
 mod nsga2;
 mod real;
 
@@ -247,6 +249,7 @@ pub(crate) fn create_random_pop(
 pub(crate) fn select_parent(
     rng: &mut fastrand::Rng,
     scores: &[f64],
+    cvs: Option<&[f64]>,
     elite_indices: &[usize],
     selection: &str,
     tournament_k: usize,
@@ -256,7 +259,7 @@ pub(crate) fn select_parent(
         let mut best = rng.usize(..scores.len());
         for _ in 1..k {
             let cand = rng.usize(..scores.len());
-            if scores[cand] > scores[best] {
+            if constraints::is_better(scores, cvs, cand, best) {
                 best = cand;
             }
         }
@@ -313,10 +316,135 @@ pub(crate) fn order_crossover(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn crossover_discrete_pair(
+    rng: &mut fastrand::Rng,
+    p1: &[i64],
+    p2: &[i64],
+    slots: &[Vec<i64>],
+    unique: bool,
+    crossover: &str,
+    child: &mut [i64],
+    out: &mut Vec<i64>,
+) {
+    let n_genes = p1.len();
+    if unique {
+        order_crossover(rng, p1, p2, slots, child);
+        out.extend_from_slice(child);
+    } else if crossover == "one_point" && n_genes > 1 {
+        let split = rng.usize(1..n_genes);
+        out.extend_from_slice(&p1[..split]);
+        out.extend_from_slice(&p2[split..]);
+    } else if crossover == "two_point" && n_genes > 2 {
+        let mut a = rng.usize(0..n_genes);
+        let mut b = rng.usize(0..n_genes);
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        out.extend_from_slice(&p1[..a]);
+        out.extend_from_slice(&p2[a..=b]);
+        out.extend_from_slice(&p1[b + 1..]);
+    } else {
+        for j in 0..n_genes {
+            out.push(if rng.bool() { p1[j] } else { p2[j] });
+        }
+    }
+}
+
+pub(crate) fn seed_discrete_pop(
+    rng: &mut fastrand::Rng,
+    slots: &[Vec<i64>],
+    n_pop: usize,
+    unique: bool,
+    par_threshold: usize,
+    initial_population: Option<Vec<Vec<i64>>>,
+) -> PyResult<Vec<i64>> {
+    let Some(init) = initial_population else {
+        return create_random_pop(rng, slots, n_pop, unique, par_threshold);
+    };
+    let n_genes = slots.len();
+    let mut pop = Vec::with_capacity(init.len().max(n_pop) * n_genes);
+    for (idx, row) in init.iter().enumerate() {
+        if row.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "initial_population[{idx}] has length {}, expected {n_genes}",
+                row.len()
+            )));
+        }
+        if unique {
+            for (i, &val) in row.iter().enumerate() {
+                if row[..i].contains(&val) {
+                    return Err(PyValueError::new_err(format!(
+                        "initial_population[{idx}] contains duplicate gene {val} with unique=True"
+                    )));
+                }
+            }
+        }
+        pop.extend_from_slice(row);
+    }
+    if init.len() < n_pop {
+        let extra = create_random_pop(rng, slots, n_pop - init.len(), unique, par_threshold)?;
+        pop.extend_from_slice(&extra);
+    }
+    Ok(pop)
+}
+
+pub(crate) struct EarlyStopper {
+    patience: Option<usize>,
+    tol: f64,
+    target_score: Option<f64>,
+    best: Option<f64>,
+    stale: usize,
+}
+
+impl EarlyStopper {
+    pub(crate) fn new(patience: Option<usize>, tol: f64, target_score: Option<f64>) -> Self {
+        Self {
+            patience,
+            tol,
+            target_score,
+            best: None,
+            stale: 0,
+        }
+    }
+
+    pub(crate) fn should_stop(&mut self, current_best: Option<f64>) -> bool {
+        let Some(score) = current_best else {
+            return false;
+        };
+        if let Some(target) = self.target_score {
+            if score >= target {
+                return true;
+            }
+        }
+        if let Some(patience) = self.patience {
+            match self.best {
+                None => {
+                    self.best = Some(score);
+                    self.stale = 0;
+                }
+                Some(prev) => {
+                    if score > prev + self.tol {
+                        self.best = Some(score);
+                        self.stale = 0;
+                    } else {
+                        self.stale += 1;
+                        if self.stale >= patience {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn breed_pop(
     rng: &mut fastrand::Rng,
     pop: &[i64],
     scores: &[f64],
+    cvs: Option<&[f64]>,
     slots: &[Vec<i64>],
     n_breed: usize,
     unique: bool,
@@ -332,9 +460,7 @@ fn breed_pop(
     let n_elites = n.min((n_breed / 4).max(2));
     let mut order: Vec<usize> = (0..n).collect();
     order.select_nth_unstable_by(n_elites - 1, |&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
+        constraints::cmp_desc(scores, cvs, a, b)
     });
     let elite_indices = &order[..n_elites];
 
@@ -345,23 +471,12 @@ fn breed_pop(
 
     let mut child = vec![0i64; n_genes];
     for _ in 0..n_breed {
-        let i1 = select_parent(rng, scores, elite_indices, selection, tournament_k);
-        let i2 = select_parent(rng, scores, elite_indices, selection, tournament_k);
+        let i1 = select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
+        let i2 = select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
         let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
         let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
 
-        if unique {
-            order_crossover(rng, p1, p2, slots, &mut child);
-            out.extend_from_slice(&child);
-        } else if crossover == "one_point" && n_genes > 1 {
-            let split = rng.usize(1..n_genes);
-            out.extend_from_slice(&p1[..split]);
-            out.extend_from_slice(&p2[split..]);
-        } else {
-            for j in 0..n_genes {
-                out.push(if rng.bool() { p1[j] } else { p2[j] });
-            }
-        }
+        crossover_discrete_pair(rng, p1, p2, slots, unique, crossover, &mut child, &mut out);
     }
     out
 }
@@ -430,8 +545,10 @@ pub struct GASession {
     parallel_threshold: usize,
     rng: fastrand::Rng,
     scorer: OwnedScorer,
+    constraint_scorer: Option<constraints::ConstraintScorer>,
     pop: Vec<i64>,
     scores: Vec<f64>,
+    cvs: Vec<f64>,
 }
 
 impl GASession {
@@ -452,7 +569,13 @@ impl GASession {
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
+        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        constraints_batch: Option<Bound<'_, PyAny>>,
+        constraints_fn: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        if n_pop == 0 {
+            return Err(PyValueError::new_err("n_pop must be >= 1"));
+        }
         if slots.is_empty() {
             return Err(PyValueError::new_err("slots cannot be empty"));
         }
@@ -469,6 +592,13 @@ impl GASession {
             fitness_batch,
             fitness_fn,
         )?;
+        let constraint_scorer = constraints::ConstraintScorer::from_py_discrete(
+            &slots,
+            parallel_threshold,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+        )?;
         let n_genes = slots.len();
         Ok(Self {
             slots,
@@ -484,8 +614,10 @@ impl GASession {
             parallel_threshold,
             rng: make_rng(seed),
             scorer,
+            constraint_scorer,
             pop: vec![],
             scores: vec![],
+            cvs: vec![],
         })
     }
 }
@@ -510,6 +642,10 @@ impl GASession {
         fitness_batch=None,
         fitness_fn=None,
         init_pop=true,
+        constraints_expr=None,
+        constraints_batch=None,
+        constraints_fn=None,
+        initial_population=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -530,6 +666,10 @@ impl GASession {
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
         init_pop: bool,
+        constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+        constraints_batch: Option<Bound<'_, PyAny>>,
+        constraints_fn: Option<Bound<'_, PyAny>>,
+        initial_population: Option<Vec<Vec<i64>>>,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             slots,
@@ -547,8 +687,21 @@ impl GASession {
             fitness_expr,
             fitness_batch,
             fitness_fn,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
         )?;
-        if init_pop {
+        if let Some(init) = initial_population {
+            session.pop = seed_discrete_pop(
+                &mut session.rng,
+                &session.slots,
+                session.n_pop,
+                session.unique,
+                session.parallel_threshold,
+                Some(init),
+            )?;
+            session.evaluate(py)?;
+        } else if init_pop {
             session.create_random_pop(py)?;
         }
         Ok(session)
@@ -562,24 +715,27 @@ impl GASession {
             self.unique,
             self.parallel_threshold,
         )?;
-        self.scores = self
-            .scorer
-            .evaluate(py, &self.pop, self.n_genes, self.unique)?;
-        Ok(())
+        self.evaluate(py)
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
         self.scores = self
             .scorer
             .evaluate(py, &self.pop, self.n_genes, self.unique)?;
+        self.cvs = match &self.constraint_scorer {
+            Some(cs) => cs.eval_discrete(py, &self.pop, self.n_genes)?,
+            None => vec![],
+        };
         Ok(())
     }
 
     fn breed(&mut self) {
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         self.pop = breed_pop(
             &mut self.rng,
             &self.pop,
             &self.scores,
+            cvs,
             &self.slots,
             self.n_breed,
             self.unique,
@@ -632,26 +788,67 @@ impl GASession {
     }
 
     #[getter]
+    fn constraint_violations(&self) -> Option<Vec<f64>> {
+        self.constraint_scorer.as_ref().map(|_| self.cvs.clone())
+    }
+
+    #[getter]
     fn best_score(&self) -> Option<f64> {
-        self.scores
-            .iter()
-            .copied()
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let idx = constraints::best_index(&self.scores, cvs)?;
+        Some(self.scores[idx])
     }
 
     #[getter]
     fn best_individual(&self) -> Option<Vec<i64>> {
-        let (idx, _) = self
-            .scores
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))?;
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let idx = constraints::best_index(&self.scores, cvs)?;
         Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
     }
 }
 
+impl GASession {
+    pub(crate) fn best_feasible_score(&self) -> Option<f64> {
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let idx = constraints::best_index(&self.scores, cvs)?;
+        if let Some(cv) = cvs {
+            if cv[idx] > 0.0 {
+                return None;
+            }
+        }
+        Some(self.scores[idx])
+    }
+}
+
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    slots,
+    n_pop,
+    n_gen,
+    n_breed,
+    n_mutate,
+    n_compound,
+    unique,
+    crossover,
+    selection,
+    tournament_k,
+    max_swaps,
+    seed,
+    parallel_threshold,
+    fitness_capsule,
+    fitness_expr,
+    fitness_batch,
+    fitness_fn,
+    on_generation=None,
+    constraints_expr=None,
+    constraints_batch=None,
+    constraints_fn=None,
+    patience=None,
+    tol=1e-9,
+    target_score=None,
+    initial_population=None,
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_ga(
     py: Python<'_>,
     slots: Vec<Vec<i64>>,
@@ -672,7 +869,14 @@ fn run_ga(
     fitness_batch: Option<Bound<'_, PyAny>>,
     fitness_fn: Option<Bound<'_, PyAny>>,
     on_generation: Option<Bound<'_, PyAny>>,
-) -> PyResult<(Vec<Vec<i64>>, Vec<f64>)> {
+    constraints_expr: Option<Vec<Bound<'_, PyAny>>>,
+    constraints_batch: Option<Bound<'_, PyAny>>,
+    constraints_fn: Option<Bound<'_, PyAny>>,
+    patience: Option<usize>,
+    tol: f64,
+    target_score: Option<f64>,
+    initial_population: Option<Vec<Vec<i64>>>,
+) -> PyResult<(Vec<Vec<i64>>, Vec<f64>, Option<Vec<f64>>)> {
     let mut session = GASession::build(
         slots,
         n_pop,
@@ -689,11 +893,26 @@ fn run_ga(
         fitness_expr,
         fitness_batch,
         fitness_fn,
+        constraints_expr,
+        constraints_batch,
+        constraints_fn,
     )?;
-    session.create_random_pop(py)?;
-
-    for _ in 0..n_compound {
+    if initial_population.is_some() {
+        session.pop = seed_discrete_pop(
+            &mut session.rng,
+            &session.slots,
+            session.n_pop,
+            session.unique,
+            session.parallel_threshold,
+            initial_population,
+        )?;
         session.evaluate(py)?;
+    } else {
+        session.create_random_pop(py)?;
+    }
+
+    let mut stopper = EarlyStopper::new(patience, tol, target_score);
+    for _ in 0..n_compound {
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
@@ -704,6 +923,10 @@ fn run_ga(
                         break;
                     }
                 }
+            }
+            if stopper.should_stop(session.best_feasible_score()) {
+                stopped = true;
+                break;
             }
         }
         if stopped {
@@ -717,18 +940,26 @@ fn run_ga(
             parallel_threshold,
         )?;
         session.pop.extend_from_slice(&extra);
+        session.evaluate(py)?;
     }
 
-    session.evaluate(py)?;
-    Ok((session.population(), session.scores()))
+    Ok((
+        session.population(),
+        session.scores(),
+        session.constraint_violations(),
+    ))
 }
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GASession>()?;
+    m.add_class::<real::ContinuousSession>()?;
+    m.add_class::<mixed::MixedSession>()?;
     m.add_function(wrap_pyfunction!(run_ga, m)?)?;
     m.add_function(wrap_pyfunction!(real::run_real_ga, m)?)?;
+    m.add_function(wrap_pyfunction!(mixed::run_mixed_ga, m)?)?;
     m.add_function(wrap_pyfunction!(nsga2::run_discrete_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(nsga2::run_continuous_nsga2, m)?)?;
+    m.add_function(wrap_pyfunction!(mixed::run_mixed_nsga2, m)?)?;
     Ok(())
 }
