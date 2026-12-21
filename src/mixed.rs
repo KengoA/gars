@@ -6,8 +6,9 @@ use rayon::prelude::*;
 use crate::constraints::{self, ConstraintScorer};
 use crate::expr::CompiledExpr;
 use crate::nsga2::{
-    build_ref_points, compute_ranks_and_crowd, moead_init_ideal, moead_pick_parents,
-    moead_replace_neighbors, moead_weights_and_neighbors, nsga2_tournament, select_nsga_survivors,
+    build_ref_points, compute_ranks_and_crowd, moead_init_ideal, moead_pick_3_parents,
+    moead_pick_parents, moead_replace_neighbors, moead_weights_and_neighbors, nsga2_tournament,
+    select_nsga_survivors, validate_objectives,
 };
 use crate::real::{blend_gene, normal_sample, poly_mutate_gene, sbx_gene};
 
@@ -97,9 +98,12 @@ fn create_random_mixed_pop(
     let n_genes = vars.len();
     let mut pop = vec![0.0f64; n_pop * n_genes];
     if n_pop >= par_threshold {
+        let base_seed = rng.u64(..);
         pop.par_chunks_exact_mut(n_genes)
-            .for_each_init(fastrand::Rng::new, |trng, slot| {
-                fill_random_mixed(trng, vars, slot);
+            .enumerate()
+            .for_each(|(i, slot)| {
+                let mut trng = crate::indexed_rng(base_seed, i);
+                fill_random_mixed(&mut trng, vars, slot);
             });
     } else {
         for slot in pop.chunks_exact_mut(n_genes) {
@@ -107,6 +111,35 @@ fn create_random_mixed_pop(
         }
     }
     pop
+}
+
+fn coerce_mixed_gene(val: f64, var: &VarKind, ctx: &str, j: usize) -> PyResult<f64> {
+    if !val.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "{ctx}[{j}] returned non-finite value; must be finite"
+        )));
+    }
+    match var {
+        VarKind::Continuous(lo, hi) => Ok(val.clamp(*lo, *hi)),
+        VarKind::Discrete(choices) => {
+            let rounded = val.round();
+            if (val - rounded).abs() > 1e-9
+                || rounded < (i64::MIN as f64)
+                || rounded >= (i64::MAX as f64)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "{ctx}[{j}] discrete value {val} must be an integer in allowed choices"
+                )));
+            }
+            let iv = rounded as i64;
+            if !choices.contains(&iv) {
+                return Err(PyValueError::new_err(format!(
+                    "{ctx}[{j}] discrete value {iv} is not in allowed choices"
+                )));
+            }
+            Ok(iv as f64)
+        }
+    }
 }
 
 fn seed_mixed_pop(
@@ -128,16 +161,9 @@ fn seed_mixed_pop(
                 row.len()
             )));
         }
+        let ctx = format!("initial_population[{idx}]");
         for (j, &val) in row.iter().enumerate() {
-            if !val.is_finite() {
-                return Err(PyValueError::new_err(format!(
-                    "initial_population[{idx}][{j}] must be finite"
-                )));
-            }
-            match &vars[j] {
-                VarKind::Discrete(_) => pop.push(val.round()),
-                VarKind::Continuous(lo, hi) => pop.push(val.clamp(*lo, *hi)),
-            }
+            pop.push(coerce_mixed_gene(val, &vars[j], &ctx, j)?);
         }
     }
     if init.len() < n_pop {
@@ -210,6 +236,43 @@ fn breed_mixed_pop(
         out.extend_from_slice(&pop[idx * n_genes..(idx + 1) * n_genes]);
     }
 
+    if crossover == "de" {
+        let f_weight = 0.5;
+        let cr = 0.9;
+        for _ in 0..n_breed {
+            let i0 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
+            let ib = elite_indices[rng.usize(..elite_indices.len())];
+            let r1 = rng.usize(..n);
+            let r2 = rng.usize(..n);
+            let p0 = &pop[i0 * n_genes..(i0 + 1) * n_genes];
+            let pb = &pop[ib * n_genes..(ib + 1) * n_genes];
+            let pr1 = &pop[r1 * n_genes..(r1 + 1) * n_genes];
+            let pr2 = &pop[r2 * n_genes..(r2 + 1) * n_genes];
+            let j_rand = rng.usize(..n_genes);
+            for (j, v) in vars.iter().enumerate() {
+                let val = match v {
+                    VarKind::Discrete(_) => {
+                        if rng.bool() {
+                            p0[j]
+                        } else {
+                            pb[j]
+                        }
+                    }
+                    VarKind::Continuous(lo, hi) => {
+                        if j == j_rand || rng.f64() < cr {
+                            (p0[j] + f_weight * (pb[j] - p0[j]) + f_weight * (pr1[j] - pr2[j]))
+                                .clamp(*lo, *hi)
+                        } else {
+                            p0[j]
+                        }
+                    }
+                };
+                out.push(val);
+            }
+        }
+        return out;
+    }
+
     for _ in 0..n_breed {
         let i1 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
         let i2 = crate::select_parent(rng, scores, cvs, elite_indices, selection, tournament_k);
@@ -246,9 +309,22 @@ fn mutate_mixed_pop(
                 VarKind::Discrete(choices) => {
                     if choices.len() > 1 {
                         let cur = buf[pos].round() as i64;
-                        let mut cand = choices[rng.usize(..choices.len())];
+                        let mut cand = if let Some(cur_idx) = choices.iter().position(|&c| c == cur)
+                        {
+                            choices
+                                [(cur_idx + 1 + rng.usize(..(choices.len() - 1))) % choices.len()]
+                        } else {
+                            choices[rng.usize(..choices.len())]
+                        };
                         if cand == cur {
-                            cand = choices[(rng.usize(..choices.len()) + 1) % choices.len()];
+                            let start = rng.usize(..choices.len());
+                            for k in 0..choices.len() {
+                                let alt = choices[(start + k) % choices.len()];
+                                if alt != cur {
+                                    cand = alt;
+                                    break;
+                                }
+                            }
                         }
                         buf[pos] = cand as f64;
                     }
@@ -460,14 +536,12 @@ fn repair_mixed_pop(
                 repaired.len()
             )));
         }
-        for (dst, (&val, v)) in chunk.iter_mut().zip(repaired.iter().zip(vars.iter())) {
-            if !val.is_finite() {
-                return Err(PyValueError::new_err("repair returned non-finite value"));
-            }
-            *dst = match v {
-                VarKind::Discrete(_) => val.round(),
-                VarKind::Continuous(lo, hi) => val.clamp(*lo, *hi),
-            };
+        for (j, (dst, (&val, v))) in chunk
+            .iter_mut()
+            .zip(repaired.iter().zip(vars.iter()))
+            .enumerate()
+        {
+            *dst = coerce_mixed_gene(val, v, "repair", j)?;
         }
     }
     Ok(())
@@ -575,10 +649,14 @@ impl MixedSession {
     }
 
     fn best_feasible_score(&self) -> Option<f64> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n == 0 || self.scores.len() != cur_n {
+            return None;
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = constraints::best_index(&self.scores, cvs)?;
         if let Some(cv) = cvs {
-            if cv[idx] > 0.0 {
+            if cv[idx] > 0.0 || cv[idx].is_nan() {
                 return None;
             }
         }
@@ -721,7 +799,13 @@ impl MixedSession {
         Ok(())
     }
 
-    fn breed(&mut self) {
+    fn breed(&mut self) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n > 0 && self.scores.len() != cur_n {
+            return Err(PyValueError::new_err(
+                "Population has not been evaluated; call evaluate() before breed()",
+            ));
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         self.pop = breed_mixed_pop(
             &mut self.rng,
@@ -734,6 +818,9 @@ impl MixedSession {
             &self.selection,
             self.tournament_k,
         );
+        self.scores.clear();
+        self.cvs.clear();
+        Ok(())
     }
 
     fn mutate(&mut self) {
@@ -745,10 +832,16 @@ impl MixedSession {
             self.mutation_sigma,
             &self.mutation,
         );
+        self.scores.clear();
+        self.cvs.clear();
     }
 
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.breed();
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n > 0 && self.scores.len() != cur_n {
+            self.evaluate(py)?;
+        }
+        self.breed()?;
         self.mutate();
         repair_mixed_pop(py, self.repair.as_ref(), &mut self.pop, &self.vars)?;
         self.evaluate(py)
@@ -782,18 +875,14 @@ impl MixedSession {
                     self.n_genes
                 )));
             }
+            let ctx = format!("population[{i}]");
             for (j, &val) in row.iter().enumerate() {
-                match &self.vars[j] {
-                    VarKind::Continuous(lo, hi) => flat.push(val.clamp(*lo, *hi)),
-                    VarKind::Discrete(_) => flat.push(val.round()),
-                }
+                flat.push(coerce_mixed_gene(val, &self.vars[j], &ctx, j)?);
             }
         }
         self.pop = flat;
-        self.scores.resize(pop.len(), 0.0);
-        if self.constraint_scorer.is_some() {
-            self.cvs.resize(pop.len(), 0.0);
-        }
+        self.scores.clear();
+        self.cvs.clear();
         Ok(())
     }
 
@@ -808,11 +897,22 @@ impl MixedSession {
 
     #[getter]
     fn constraint_violations(&self) -> Option<Vec<f64>> {
-        self.constraint_scorer.as_ref().map(|_| self.cvs.clone())
+        let cur_n = self.pop.len() / self.n_genes;
+        self.constraint_scorer.as_ref().and_then(|_| {
+            if self.cvs.len() == cur_n {
+                Some(self.cvs.clone())
+            } else {
+                None
+            }
+        })
     }
 
     #[getter]
     fn best_score(&self) -> Option<f64> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n == 0 || self.scores.len() != cur_n {
+            return None;
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = constraints::best_index(&self.scores, cvs)?;
         let val = self.scores[idx];
@@ -821,6 +921,10 @@ impl MixedSession {
 
     #[getter]
     fn best_individual(&self, py: Python<'_>) -> PyResult<Option<Py<PyList>>> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n == 0 || self.scores.len() != cur_n {
+            return Ok(None);
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let Some(idx) = constraints::best_index(&self.scores, cvs) else {
             return Ok(None);
@@ -946,35 +1050,34 @@ pub fn run_mixed_ga(
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
     let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
-    for _ in 0..n_compound {
+    'outer: for round in 0..n_compound {
         if stopper.budget_exhausted(session.eval_count) {
             break;
         }
-        let mut stopped = false;
+        stopper.reset_patience();
         for g in 0..n_gen {
             session.step(py)?;
             if let Some(best) = session.best_score() {
                 history.push(best);
                 if let Some(ref cb) = on_generation {
                     if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
-                        stopped = true;
-                        break;
+                        break 'outer;
                     }
                 }
             }
-            if stopper.should_stop(session.best_feasible_score(), session.eval_count) {
-                stopped = true;
-                break;
+            match stopper.check(session.best_feasible_score(), session.eval_count) {
+                crate::StopReason::None => {}
+                crate::StopReason::RoundPatience => break,
+                crate::StopReason::Global => break 'outer,
             }
         }
-        if stopped {
-            break;
+        if round + 1 < n_compound {
+            let mut extra =
+                create_random_mixed_pop(&mut session.rng, &session.vars, n_pop, parallel_threshold);
+            repair_mixed_pop(py, session.repair.as_ref(), &mut extra, &session.vars)?;
+            session.pop.extend_from_slice(&extra);
+            session.evaluate(py)?;
         }
-        let mut extra =
-            create_random_mixed_pop(&mut session.rng, &session.vars, n_pop, parallel_threshold);
-        repair_mixed_pop(py, session.repair.as_ref(), &mut extra, &session.vars)?;
-        session.pop.extend_from_slice(&extra);
-        session.evaluate(py)?;
     }
 
     Ok((
@@ -1083,8 +1186,13 @@ pub fn run_mixed_nsga2(
         initial_population,
     )?;
     repair_mixed_pop(py, repair_py.as_ref(), &mut pop, &vars)?;
+    if eliminate_duplicates {
+        crate::dedup_flat_slice(&mut pop, n_genes, |c| {
+            c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
+        });
+    }
     let mut objs = scorer.eval(py, &pop, &vars)?;
-    let n_obj = objs.first().map(|r| r.len()).unwrap_or(0);
+    let n_obj = validate_objectives(&objs, None)?;
     let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
     if minimize {
         for row in &mut objs {
@@ -1100,8 +1208,9 @@ pub fn run_mixed_nsga2(
     let start_time = std::time::Instant::now();
     let mut eval_count = pop.len() / n_genes;
     let is_moead = algorithm == "moead";
+    let init_n = pop.len() / n_genes;
     let (weights, neighbors) = if is_moead {
-        moead_weights_and_neighbors(&mut rng, n_pop, n_obj)
+        moead_weights_and_neighbors(&mut rng, init_n.max(1), n_obj)
     } else {
         (vec![], vec![])
     };
@@ -1128,11 +1237,41 @@ pub fn run_mixed_nsga2(
             let cur_n = pop.len() / n_genes;
             let mut off = Vec::with_capacity(cur_n * n_genes);
             for i in 0..cur_n {
-                let (i1, i2) = moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
                 let before = off.len();
-                crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut off);
+                if crossover == "de" {
+                    let (i1, i2, i3) =
+                        moead_pick_3_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                    let p0 = &pop[i * n_genes..(i + 1) * n_genes];
+                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                    let p3 = &pop[i3 * n_genes..(i3 + 1) * n_genes];
+                    let j_rand = rng.usize(..n_genes);
+                    for (j, vk) in vars.iter().enumerate() {
+                        let val = match vk {
+                            VarKind::Discrete(_) => {
+                                if rng.bool() {
+                                    p0[j]
+                                } else {
+                                    p1[j]
+                                }
+                            }
+                            VarKind::Continuous(lo, hi) => {
+                                if j == j_rand || rng.f64() < 0.9 {
+                                    (p1[j] + 0.5 * (p2[j] - p3[j])).clamp(*lo, *hi)
+                                } else {
+                                    p0[j]
+                                }
+                            }
+                        };
+                        off.push(val);
+                    }
+                } else {
+                    let (i1, i2) =
+                        moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                    crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut off);
+                }
                 for (j, vk) in vars.iter().enumerate() {
                     if rng.f64() < 1.0 / (n_genes as f64).max(1.0) {
                         match vk {
@@ -1150,6 +1289,7 @@ pub fn run_mixed_nsga2(
             repair_mixed_pop(py, repair_py.as_ref(), &mut off, &vars)?;
             eval_count += off.len() / n_genes;
             let mut off_objs = scorer.eval(py, &off, &vars)?;
+            validate_objectives(&off_objs, Some(n_obj))?;
             if minimize {
                 for row in &mut off_objs {
                     for v in row.iter_mut() {
@@ -1174,6 +1314,8 @@ pub fn run_mixed_nsga2(
                 &neighbors,
                 &mut ideal,
                 constraint_scorer.is_some(),
+                eliminate_duplicates,
+                |a, b| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
             );
             if on_generation.is_some() || g + 1 == n_gen {
                 (ranks, crowd) = compute_ranks_and_crowd(
@@ -1193,12 +1335,46 @@ pub fn run_mixed_nsga2(
         let mut combined = Vec::with_capacity((cur_n + n_breed + n_mutate) * n_genes);
         combined.extend_from_slice(&pop);
 
-        for _ in 0..n_breed {
-            let i1 = nsga2_tournament(&mut rng, &ranks, &crowd);
-            let i2 = nsga2_tournament(&mut rng, &ranks, &crowd);
-            let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-            let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-            crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut combined);
+        if crossover == "de" && cur_n > 0 {
+            for _ in 0..n_breed {
+                let i0 = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let ib = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let r1 = rng.usize(..cur_n);
+                let r2 = rng.usize(..cur_n);
+                let p0 = &pop[i0 * n_genes..(i0 + 1) * n_genes];
+                let pb = &pop[ib * n_genes..(ib + 1) * n_genes];
+                let pr1 = &pop[r1 * n_genes..(r1 + 1) * n_genes];
+                let pr2 = &pop[r2 * n_genes..(r2 + 1) * n_genes];
+                let j_rand = rng.usize(..n_genes);
+                for (j, vk) in vars.iter().enumerate() {
+                    let val = match vk {
+                        VarKind::Discrete(_) => {
+                            if rng.bool() {
+                                p0[j]
+                            } else {
+                                pb[j]
+                            }
+                        }
+                        VarKind::Continuous(lo, hi) => {
+                            if j == j_rand || rng.f64() < 0.9 {
+                                (p0[j] + 0.5 * (pb[j] - p0[j]) + 0.5 * (pr1[j] - pr2[j]))
+                                    .clamp(*lo, *hi)
+                            } else {
+                                p0[j]
+                            }
+                        }
+                    };
+                    combined.push(val);
+                }
+            }
+        } else {
+            for _ in 0..n_breed {
+                let i1 = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let i2 = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut combined);
+            }
         }
         mutate_mixed_pop(
             &mut rng,
@@ -1217,6 +1393,7 @@ pub fn run_mixed_nsga2(
         eval_count += combined.len() / n_genes;
 
         let mut all_objs = scorer.eval(py, &combined, &vars)?;
+        validate_objectives(&all_objs, Some(n_obj))?;
         if minimize {
             for row in &mut all_objs {
                 for v in row.iter_mut() {

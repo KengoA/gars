@@ -1,9 +1,8 @@
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constraints::{self, ConstraintScorer};
-use crate::real::{normal_sample, RealScorer};
-use crate::{repair_real_pop, EarlyStopper};
+use crate::real::{create_random_real_pop, normal_sample, seed_real_pop, RealScorer};
+use crate::{repair_real_pop, EarlyStopper, StopReason};
 
 /// Symmetric Jacobi eigendecomposition of an `n x n` matrix `a`.
 /// Returns `(eigenvalues, eigenvectors_columns)` where `eigenvectors[row][col]` is component `row`
@@ -101,26 +100,6 @@ pub(crate) fn run_cmaes(
     let chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
 
     let mut rng = crate::make_rng(seed);
-    let mut mean: Vec<f64> = if let Some(ref init) = initial_population {
-        if init.is_empty() {
-            bounds.iter().map(|&(lo, hi)| 0.5 * (lo + hi)).collect()
-        } else {
-            if init[0].len() != n {
-                return Err(PyValueError::new_err(format!(
-                    "initial_population[0] has length {}, expected {n}",
-                    init[0].len()
-                )));
-            }
-            init[0]
-                .iter()
-                .zip(bounds.iter())
-                .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
-                .collect()
-        }
-    } else {
-        bounds.iter().map(|&(lo, hi)| 0.5 * (lo + hi)).collect()
-    };
-
     let spans: Vec<f64> = bounds.iter().map(|&(lo, hi)| hi - lo).collect();
     let init_sigma = (mutation_sigma * spans.iter().sum::<f64>() / nf).max(1e-6);
 
@@ -129,18 +108,61 @@ pub(crate) fn run_cmaes(
     let mut eval_count = 0usize;
     let mut history = Vec::with_capacity(n_compound * n_gen);
 
+    let has_init = initial_population
+        .as_ref()
+        .is_some_and(|rows| !rows.is_empty());
+    let mut mean: Vec<f64> = bounds.iter().map(|&(lo, hi)| 0.5 * (lo + hi)).collect();
     let mut best_overall_ind = mean.clone();
     let mut best_overall_score = f64::NEG_INFINITY;
     let mut best_overall_cv = 0.0f64;
+    let mut has_evaluated = false;
 
-    let mut last_pop = vec![0.0f64; base_lambda * n];
-    let mut last_scores = vec![0.0f64; base_lambda];
-    let mut last_cvs = vec![0.0f64; base_lambda];
+    let mut last_pop = Vec::new();
+    let mut last_scores = Vec::new();
+    let mut last_cvs = Vec::new();
+
+    if has_init {
+        let mut init_pop = seed_real_pop(
+            &mut rng,
+            &bounds,
+            base_lambda,
+            parallel_threshold,
+            initial_population,
+        )?;
+        repair_real_pop(py, repair.as_ref(), &mut init_pop, &bounds)?;
+        let n_init = init_pop.len() / n;
+        let mut scores = scorer.evaluate(py, &init_pop, n)?;
+        if minimize {
+            for s in &mut scores {
+                *s = -*s;
+            }
+        }
+        let cvs = match &constraint_scorer {
+            Some(cs) => cs.eval_real(py, &init_pop, n)?,
+            None => vec![],
+        };
+        let cvs_opt = constraint_scorer.as_ref().map(|_| cvs.as_slice());
+        if let Some(best_i) = constraints::best_index(&scores, cvs_opt) {
+            best_overall_score = scores[best_i];
+            best_overall_cv = cvs_opt.map(|c| c[best_i]).unwrap_or(0.0);
+            best_overall_ind = init_pop[best_i * n..(best_i + 1) * n].to_vec();
+            mean.copy_from_slice(&best_overall_ind);
+        }
+        eval_count += n_init;
+        last_pop = init_pop;
+        last_scores = scores;
+        last_cvs = cvs;
+        has_evaluated = true;
+    }
 
     let total_gens = n_compound * n_gen;
     let mut g_total = 0usize;
 
     'outer: for round in 0..n_compound {
+        if stopper.budget_exhausted(eval_count) {
+            break;
+        }
+        stopper.reset_patience();
         let lambda = base_lambda.saturating_mul(1usize << round.min(6)).min(1024);
         let mu = (lambda / 2).max(1);
         let raw_w: Vec<f64> = (0..mu)
@@ -179,10 +201,15 @@ pub(crate) fn run_cmaes(
         let mut d_vec = vec![1.0f64; n];
         let mut inv_sqrt_c = if diagonal { vec![] } else { c_mat.clone() };
         let stag_limit = (20 + (30 * n) / lambda).max(25);
-        let mut round_best = f64::NEG_INFINITY;
+        let mut round_best_score = f64::NEG_INFINITY;
+        let mut round_best_cv = f64::INFINITY;
+        let mut round_has_best = false;
         let mut round_stale = 0usize;
 
         for g in 0..n_gen {
+            if stopper.budget_exhausted(eval_count) {
+                break 'outer;
+            }
             // Sample lambda candidates.
             let mut pop = Vec::with_capacity(lambda * n);
             for _ in 0..lambda {
@@ -220,7 +247,7 @@ pub(crate) fn run_cmaes(
 
             let best_i = order[0];
             let best_cv = cvs_opt.map(|c| c[best_i]).unwrap_or(0.0);
-            if g_total == 0
+            if !has_evaluated
                 || constraints::deb_better(
                     scores[best_i],
                     best_cv,
@@ -231,13 +258,14 @@ pub(crate) fn run_cmaes(
                 best_overall_score = scores[best_i];
                 best_overall_cv = best_cv;
                 best_overall_ind = pop[best_i * n..(best_i + 1) * n].to_vec();
+                has_evaluated = true;
             }
             g_total += 1;
 
             let rep_score = if minimize {
-                -scores[best_i]
+                -best_overall_score
             } else {
-                scores[best_i]
+                best_overall_score
             };
             history.push(rep_score);
             last_pop = pop;
@@ -249,18 +277,30 @@ pub(crate) fn run_cmaes(
                     break 'outer;
                 }
             }
-            let feas_best = if best_cv <= 0.0 {
+            let feas_best = if best_overall_cv <= 0.0 && !best_overall_cv.is_nan() {
                 Some(best_overall_score)
             } else {
                 None
             };
             eval_count += lambda;
-            if stopper.should_stop(feas_best, eval_count) {
-                break 'outer;
+            match stopper.check(feas_best, eval_count) {
+                StopReason::None => {}
+                StopReason::RoundPatience => break,
+                StopReason::Global => break 'outer,
             }
             if n_compound > 1 {
-                if last_scores[best_i] > round_best + 1e-9 {
-                    round_best = last_scores[best_i];
+                if !round_has_best
+                    || constraints::deb_better_tol(
+                        last_scores[best_i],
+                        best_cv,
+                        round_best_score,
+                        round_best_cv,
+                        1e-9,
+                    )
+                {
+                    round_best_score = last_scores[best_i];
+                    round_best_cv = best_cv;
+                    round_has_best = true;
                     round_stale = 0;
                 } else {
                     round_stale += 1;
@@ -370,7 +410,32 @@ pub(crate) fn run_cmaes(
                 }
             }
         }
-        let _ = (total_gens, parallel_threshold);
+        let _ = (total_gens, g_total, parallel_threshold);
+    }
+
+    if !has_evaluated {
+        let mut fallback_pop =
+            create_random_real_pop(&mut rng, &bounds, base_lambda, parallel_threshold);
+        repair_real_pop(py, repair.as_ref(), &mut fallback_pop, &bounds)?;
+        let mut scores = scorer.evaluate(py, &fallback_pop, n)?;
+        if minimize {
+            for s in &mut scores {
+                *s = -*s;
+            }
+        }
+        let cvs = match &constraint_scorer {
+            Some(cs) => cs.eval_real(py, &fallback_pop, n)?,
+            None => vec![],
+        };
+        let cvs_opt = constraint_scorer.as_ref().map(|_| cvs.as_slice());
+        if let Some(best_i) = constraints::best_index(&scores, cvs_opt) {
+            best_overall_score = scores[best_i];
+            best_overall_cv = cvs_opt.map(|c| c[best_i]).unwrap_or(0.0);
+            best_overall_ind = fallback_pop[best_i * n..(best_i + 1) * n].to_vec();
+        }
+        last_pop = fallback_pop;
+        last_scores = scores;
+        last_cvs = cvs;
     }
 
     // Ensure best_overall_ind is present in final population.

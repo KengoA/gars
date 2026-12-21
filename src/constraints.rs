@@ -24,30 +24,89 @@ pub fn sum_violation(vals: &[f64], is_eq: bool, eq_tol: f64) -> f64 {
     vals.iter().map(|&v| val_violation(v, is_eq, eq_tol)).sum()
 }
 
+#[inline]
+fn score_better(a: f64, b: f64) -> bool {
+    match (a.is_nan(), b.is_nan()) {
+        (true, _) => false,
+        (false, true) => true,
+        (false, false) => a > b,
+    }
+}
+
+#[inline]
+fn score_cmp_desc(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => b.partial_cmp(&a).unwrap_or(Ordering::Equal),
+    }
+}
+
+#[inline]
+fn clean_cv(cv: f64) -> f64 {
+    if cv.is_nan() {
+        f64::INFINITY
+    } else {
+        cv
+    }
+}
+
 /// Returns `true` if individual `a` is strictly better than `b` under Deb's feasibility rules
 /// (for maximization).
 #[inline]
 pub fn deb_better(score_a: f64, cv_a: f64, score_b: f64, cv_b: f64) -> bool {
-    let feas_a = cv_a <= 0.0;
-    let feas_b = cv_b <= 0.0;
+    let ca = clean_cv(cv_a);
+    let cb = clean_cv(cv_b);
+    let feas_a = ca <= 0.0;
+    let feas_b = cb <= 0.0;
     match (feas_a, feas_b) {
-        (true, true) => score_a > score_b,
-        (true, false) => true,
+        (true, true) => score_better(score_a, score_b),
+        (true, false) => !score_a.is_nan() || score_b.is_nan(),
         (false, true) => false,
-        (false, false) => cv_a < cv_b,
+        (false, false) => ca < cb,
+    }
+}
+
+/// Like [`deb_better`], requiring improvement larger than `tol` when comparing two feasible scores
+/// or two infeasible constraint violations.
+#[inline]
+pub fn deb_better_tol(score_a: f64, cv_a: f64, score_b: f64, cv_b: f64, tol: f64) -> bool {
+    let ca = clean_cv(cv_a);
+    let cb = clean_cv(cv_b);
+    let feas_a = ca <= 0.0;
+    let feas_b = cb <= 0.0;
+    match (feas_a, feas_b) {
+        (true, true) => match (score_a.is_nan(), score_b.is_nan()) {
+            (true, _) => false,
+            (false, true) => true,
+            (false, false) => score_a > score_b + tol,
+        },
+        (true, false) => !score_a.is_nan(),
+        (false, true) => false,
+        (false, false) => ca + tol < cb,
     }
 }
 
 /// Descending ordering under Deb's feasibility rules (best individual sorts first).
 #[inline]
 pub fn deb_cmp_desc(score_a: f64, cv_a: f64, score_b: f64, cv_b: f64) -> Ordering {
-    let feas_a = cv_a <= 0.0;
-    let feas_b = cv_b <= 0.0;
+    let ca = clean_cv(cv_a);
+    let cb = clean_cv(cv_b);
+    let feas_a = ca <= 0.0 && !score_a.is_nan();
+    let feas_b = cb <= 0.0 && !score_b.is_nan();
     match (feas_a, feas_b) {
-        (true, true) => score_b.partial_cmp(&score_a).unwrap_or(Ordering::Equal),
+        (true, true) => score_cmp_desc(score_a, score_b),
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
-        (false, false) => cv_a.partial_cmp(&cv_b).unwrap_or(Ordering::Equal),
+        (false, false) => match (score_a.is_nan(), score_b.is_nan()) {
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            _ => ca
+                .partial_cmp(&cb)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| score_cmp_desc(score_a, score_b)),
+        },
     }
 }
 
@@ -56,7 +115,7 @@ pub fn deb_cmp_desc(score_a: f64, cv_a: f64, score_b: f64, cv_b: f64) -> Orderin
 pub fn cmp_desc(scores: &[f64], cvs: Option<&[f64]>, a: usize, b: usize) -> Ordering {
     match cvs {
         Some(cv) => deb_cmp_desc(scores[a], cv[a], scores[b], cv[b]),
-        None => scores[b].partial_cmp(&scores[a]).unwrap_or(Ordering::Equal),
+        None => score_cmp_desc(scores[a], scores[b]),
     }
 }
 
@@ -65,7 +124,7 @@ pub fn cmp_desc(scores: &[f64], cvs: Option<&[f64]>, a: usize, b: usize) -> Orde
 pub fn is_better(scores: &[f64], cvs: Option<&[f64]>, a: usize, b: usize) -> bool {
     match cvs {
         Some(cv) => deb_better(scores[a], cv[a], scores[b], cv[b]),
-        None => scores[a] > scores[b],
+        None => score_better(scores[a], scores[b]),
     }
 }
 

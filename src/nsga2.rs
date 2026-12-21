@@ -184,28 +184,59 @@ impl MultiScorer {
     }
 }
 
-#[inline]
-fn dominates(a: &[f64], b: &[f64]) -> bool {
-    let mut strictly_better = false;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        if x < y {
-            return false;
-        }
-        if x > y {
-            strictly_better = true;
+pub(crate) fn validate_objectives(objs: &[Vec<f64>], expected_m: Option<usize>) -> PyResult<usize> {
+    if objs.is_empty() {
+        return Ok(expected_m.unwrap_or(0));
+    }
+    let m = expected_m.unwrap_or_else(|| objs[0].len());
+    if m == 0 {
+        return Err(PyValueError::new_err(
+            "objectives must return at least 1 objective value",
+        ));
+    }
+    for (i, row) in objs.iter().enumerate() {
+        if row.len() != m {
+            return Err(PyValueError::new_err(format!(
+                "objectives row {i} has length {}, expected {m}",
+                row.len()
+            )));
         }
     }
-    strictly_better
+    Ok(m)
+}
+
+#[inline]
+fn dominates(a: &[f64], b: &[f64]) -> bool {
+    let a_nan = a.iter().any(|v| v.is_nan());
+    let b_nan = b.iter().any(|v| v.is_nan());
+    match (a_nan, b_nan) {
+        (true, _) => false,
+        (false, true) => true,
+        (false, false) => {
+            let mut strictly_better = false;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                if x < y {
+                    return false;
+                }
+                if x > y {
+                    strictly_better = true;
+                }
+            }
+            strictly_better
+        }
+    }
 }
 
 #[inline]
 fn constrained_dominates(a: &[f64], cv_a: f64, b: &[f64], cv_b: f64) -> bool {
-    let feas_a = cv_a <= 0.0;
-    let feas_b = cv_b <= 0.0;
+    let ca = if cv_a.is_nan() { f64::INFINITY } else { cv_a };
+    let cb = if cv_b.is_nan() { f64::INFINITY } else { cv_b };
+    let feas_a = ca <= 0.0;
+    let feas_b = cb <= 0.0;
     match (feas_a, feas_b) {
         (true, false) => true,
         (false, true) => false,
-        (false, false) => cv_a < cv_b,
+        (false, false) => ca < cb,
         (true, true) => dominates(a, b),
     }
 }
@@ -277,17 +308,26 @@ fn crowding_distance(front: &[usize], objs: &[Vec<f64>]) -> Vec<f64> {
     #[allow(clippy::needless_range_loop)]
     for m in 0..n_obj {
         order.sort_by(|&a, &b| {
-            objs[front[a]][m]
-                .partial_cmp(&objs[front[b]][m])
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let va = objs[front[a]][m];
+            let vb = objs[front[b]][m];
+            match (va.is_nan(), vb.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal),
+            }
         });
-        dist[order[0]] = f64::INFINITY;
+        let valid_lo = order.iter().position(|&idx| !objs[front[idx]][m].is_nan());
+        let Some(lo_pos) = valid_lo else {
+            continue;
+        };
+        dist[order[lo_pos]] = f64::INFINITY;
         dist[order[k - 1]] = f64::INFINITY;
-        let span = objs[front[order[k - 1]]][m] - objs[front[order[0]]][m];
+        let span = objs[front[order[k - 1]]][m] - objs[front[order[lo_pos]]][m];
         if span <= 0.0 || !span.is_finite() {
             continue;
         }
-        for pos in 1..(k - 1) {
+        for pos in (lo_pos + 1)..(k - 1) {
             dist[order[pos]] +=
                 (objs[front[order[pos + 1]]][m] - objs[front[order[pos - 1]]][m]) / span;
         }
@@ -421,11 +461,21 @@ fn moead_better(
     w: &[f64],
     ideal: &[f64],
 ) -> bool {
-    match (cv_a <= 0.0, cv_b <= 0.0) {
-        (true, false) => true,
+    let ca = if cv_a.is_nan() { f64::INFINITY } else { cv_a };
+    let cb = if cv_b.is_nan() { f64::INFINITY } else { cv_b };
+    let a_nan = obj_a.iter().any(|v| v.is_nan());
+    let b_nan = obj_b.iter().any(|v| v.is_nan());
+    match (ca <= 0.0, cb <= 0.0) {
+        (true, false) => !a_nan || b_nan,
         (false, true) => false,
-        (false, false) => cv_a < cv_b,
-        (true, true) => moead_tchebycheff(obj_a, w, ideal) < moead_tchebycheff(obj_b, w, ideal),
+        (false, false) => ca < cb,
+        (true, true) => match (a_nan, b_nan) {
+            (true, _) => false,
+            (false, true) => true,
+            (false, false) => {
+                moead_tchebycheff(obj_a, w, ideal) < moead_tchebycheff(obj_b, w, ideal)
+            }
+        },
     }
 }
 
@@ -433,13 +483,18 @@ pub(crate) fn moead_init_ideal(objs: &[Vec<f64>], cvs: &[f64], n_obj: usize) -> 
     let mut ideal = vec![f64::NEG_INFINITY; n_obj];
     let has_feas = !cvs.is_empty() && cvs.iter().any(|&c| c <= 0.0);
     for (i, row) in objs.iter().enumerate() {
-        if has_feas && cvs[i] > 0.0 {
+        if has_feas && (cvs[i] > 0.0 || cvs[i].is_nan()) {
             continue;
         }
         for (k, &v) in row.iter().enumerate() {
-            if v > ideal[k] {
+            if !v.is_nan() && v > ideal[k] {
                 ideal[k] = v;
             }
+        }
+    }
+    for v in &mut ideal {
+        if !v.is_finite() {
+            *v = 0.0;
         }
     }
     ideal
@@ -448,11 +503,11 @@ pub(crate) fn moead_init_ideal(objs: &[Vec<f64>], cvs: &[f64], n_obj: usize) -> 
 pub(crate) fn moead_update_ideal(ideal: &mut [f64], objs: &[Vec<f64>], cvs: &[f64]) {
     let has_feas = cvs.is_empty() || cvs.iter().any(|&c| c <= 0.0);
     for (i, row) in objs.iter().enumerate() {
-        if has_feas && !cvs.is_empty() && cvs[i] > 0.0 {
+        if has_feas && !cvs.is_empty() && (cvs[i] > 0.0 || cvs[i].is_nan()) {
             continue;
         }
         for (k, &v) in row.iter().enumerate() {
-            if v > ideal[k] {
+            if !v.is_nan() && v > ideal[k] {
                 ideal[k] = v;
             }
         }
@@ -471,8 +526,24 @@ pub(crate) fn moead_pick_parents(
     }
 }
 
+pub(crate) fn moead_pick_3_parents(
+    rng: &mut fastrand::Rng,
+    nb: &[usize],
+    n_pop: usize,
+) -> (usize, usize, usize) {
+    if rng.f64() < 0.9 && !nb.is_empty() {
+        (
+            nb[rng.usize(..nb.len())],
+            nb[rng.usize(..nb.len())],
+            nb[rng.usize(..nb.len())],
+        )
+    } else {
+        (rng.usize(..n_pop), rng.usize(..n_pop), rng.usize(..n_pop))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn moead_replace_neighbors<T: Copy>(
+pub(crate) fn moead_replace_neighbors<T: Copy, F: Fn(&[T], &[T]) -> bool>(
     rng: &mut fastrand::Rng,
     pop: &mut [T],
     objs: &mut [Vec<f64>],
@@ -485,26 +556,38 @@ pub(crate) fn moead_replace_neighbors<T: Copy>(
     neighbors: &[Vec<usize>],
     ideal: &mut [f64],
     has_c: bool,
+    eliminate_duplicates: bool,
+    eq_ind: F,
 ) {
     moead_update_ideal(ideal, off_objs, off_cvs);
+    let n_pop = objs.len();
     let n_children = off_objs.len();
+    let max_replace = if eliminate_duplicates { 1 } else { 2 };
     for i in 0..n_children {
+        let cand_slice = &off[i * n_genes..(i + 1) * n_genes];
+        if eliminate_duplicates
+            && (0..n_pop).any(|k| eq_ind(&pop[k * n_genes..(k + 1) * n_genes], cand_slice))
+        {
+            continue;
+        }
         let nb = &neighbors[i % neighbors.len()];
         let mut order = nb.to_vec();
         rng.shuffle(&mut order);
         let c_cv = if has_c { off_cvs[i] } else { 0.0 };
         let mut replaced = 0usize;
         for j in order {
+            if j >= n_pop {
+                continue;
+            }
             let p_cv = if has_c { cvs[j] } else { 0.0 };
             if moead_better(&off_objs[i], c_cv, &objs[j], p_cv, &weights[j], ideal) {
-                pop[j * n_genes..(j + 1) * n_genes]
-                    .copy_from_slice(&off[i * n_genes..(i + 1) * n_genes]);
+                pop[j * n_genes..(j + 1) * n_genes].copy_from_slice(cand_slice);
                 objs[j] = off_objs[i].clone();
                 if has_c {
                     cvs[j] = c_cv;
                 }
                 replaced += 1;
-                if replaced >= 2 {
+                if replaced >= max_replace {
                     break;
                 }
             }
@@ -528,6 +611,9 @@ pub(crate) fn select_nsga_survivors(
 #[inline]
 pub(crate) fn nsga2_tournament(rng: &mut fastrand::Rng, ranks: &[usize], crowd: &[f64]) -> usize {
     let n = ranks.len();
+    if n == 0 {
+        return 0;
+    }
     let a = rng.usize(..n);
     let b = rng.usize(..n);
     if ranks[a] < ranks[b] {
@@ -672,9 +758,12 @@ pub fn run_discrete_nsga2(
         parallel_threshold,
         initial_population,
     )?;
-    crate::repair_discrete_pop(py, repair_py.as_ref(), &mut pop, n_genes)?;
+    crate::repair_discrete_pop(py, repair_py.as_ref(), &mut pop, &slots, unique)?;
+    if eliminate_duplicates {
+        crate::dedup_flat_slice(&mut pop, n_genes, |c| c.to_vec());
+    }
     let mut objs = scorer.eval_discrete(py, &pop, n_genes, unique)?;
-    let n_obj = objs.first().map(|r| r.len()).unwrap_or(0);
+    let n_obj = validate_objectives(&objs, None)?;
     let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
     if minimize {
         negate_objs(&mut objs);
@@ -686,8 +775,9 @@ pub fn run_discrete_nsga2(
     let start_time = std::time::Instant::now();
     let mut eval_count = pop.len() / n_genes;
     let is_moead = algorithm == "moead";
+    let init_n = pop.len() / n_genes;
     let (weights, neighbors) = if is_moead {
-        moead_weights_and_neighbors(&mut rng, n_pop, n_obj)
+        moead_weights_and_neighbors(&mut rng, init_n.max(1), n_obj)
     } else {
         (vec![], vec![])
     };
@@ -726,19 +816,22 @@ pub fn run_discrete_nsga2(
                 if rng.f64() < 0.5 && n_genes > 0 {
                     let pos = rng.usize(..n_genes);
                     if unique {
-                        if n_genes >= 2 {
-                            let pos2 = rng.usize(..n_genes);
-                            off.swap(before + pos, before + pos2);
-                        }
+                        crate::mutate_unique_gene(
+                            &mut rng,
+                            &mut off[before..before + n_genes],
+                            &slots,
+                            pos,
+                        );
                     } else {
                         let slot = &slots[pos];
                         off[before + pos] = slot[rng.usize(..slot.len())];
                     }
                 }
             }
-            crate::repair_discrete_pop(py, repair_py.as_ref(), &mut off, n_genes)?;
+            crate::repair_discrete_pop(py, repair_py.as_ref(), &mut off, &slots, unique)?;
             eval_count += off.len() / n_genes;
             let mut off_objs = scorer.eval_discrete(py, &off, n_genes, unique)?;
+            validate_objectives(&off_objs, Some(n_obj))?;
             if minimize {
                 negate_objs(&mut off_objs);
             }
@@ -759,6 +852,8 @@ pub fn run_discrete_nsga2(
                 &neighbors,
                 &mut ideal,
                 constraint_scorer.is_some(),
+                eliminate_duplicates,
+                |a, b| a == b,
             );
             if on_generation.is_some() || g + 1 == n_gen {
                 (ranks, crowd) = compute_ranks_and_crowd(
@@ -795,13 +890,14 @@ pub fn run_discrete_nsga2(
             );
         }
         crate::mutate_pop(&mut rng, &mut combined, &slots, n_mutate, max_swaps, unique);
-        crate::repair_discrete_pop(py, repair_py.as_ref(), &mut combined, n_genes)?;
+        crate::repair_discrete_pop(py, repair_py.as_ref(), &mut combined, &slots, unique)?;
         if eliminate_duplicates {
             crate::dedup_flat_slice(&mut combined, n_genes, |c| c.to_vec());
         }
         eval_count += combined.len() / n_genes;
 
         let mut all_objs = scorer.eval_discrete(py, &combined, n_genes, unique)?;
+        validate_objectives(&all_objs, Some(n_obj))?;
         if minimize {
             negate_objs(&mut all_objs);
         }
@@ -957,8 +1053,13 @@ pub fn run_continuous_nsga2(
         initial_population,
     )?;
     crate::repair_real_pop(py, repair_py.as_ref(), &mut pop, &bounds)?;
+    if eliminate_duplicates {
+        crate::dedup_flat_slice(&mut pop, n_genes, |c| {
+            c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
+        });
+    }
     let mut objs = scorer.eval_real(py, &pop, n_genes)?;
-    let n_obj = objs.first().map(|r| r.len()).unwrap_or(0);
+    let n_obj = validate_objectives(&objs, None)?;
     let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
     if minimize {
         negate_objs(&mut objs);
@@ -970,8 +1071,9 @@ pub fn run_continuous_nsga2(
     let start_time = std::time::Instant::now();
     let mut eval_count = pop.len() / n_genes;
     let is_moead = algorithm == "moead";
+    let init_n = pop.len() / n_genes;
     let (weights, neighbors) = if is_moead {
-        moead_weights_and_neighbors(&mut rng, n_pop, n_obj)
+        moead_weights_and_neighbors(&mut rng, init_n.max(1), n_obj)
     } else {
         (vec![], vec![])
     };
@@ -998,12 +1100,33 @@ pub fn run_continuous_nsga2(
             let cur_n = pop.len() / n_genes;
             let mut off = Vec::with_capacity(cur_n * n_genes);
             for i in 0..cur_n {
-                let (i1, i2) = moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
                 let before = off.len();
-                crate::real::crossover_real_pair(&mut rng, p1, p2, &bounds, &crossover, &mut off);
-                off.truncate(before + n_genes);
+                if crossover == "de" {
+                    let (i1, i2, i3) =
+                        moead_pick_3_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                    let p0 = &pop[i * n_genes..(i + 1) * n_genes];
+                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                    let p3 = &pop[i3 * n_genes..(i3 + 1) * n_genes];
+                    let j_rand = rng.usize(..n_genes);
+                    for (j, &(lo, hi)) in bounds.iter().enumerate() {
+                        let val = if j == j_rand || rng.f64() < 0.9 {
+                            (p1[j] + 0.5 * (p2[j] - p3[j])).clamp(lo, hi)
+                        } else {
+                            p0[j]
+                        };
+                        off.push(val);
+                    }
+                } else {
+                    let (i1, i2) =
+                        moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                    crate::real::crossover_real_pair(
+                        &mut rng, p1, p2, &bounds, &crossover, &mut off,
+                    );
+                    off.truncate(before + n_genes);
+                }
                 for (j, &(lo, hi)) in bounds.iter().enumerate() {
                     if rng.f64() < 1.0 / (n_genes as f64).max(1.0) {
                         let span = hi - lo;
@@ -1020,6 +1143,7 @@ pub fn run_continuous_nsga2(
             crate::repair_real_pop(py, repair_py.as_ref(), &mut off, &bounds)?;
             eval_count += off.len() / n_genes;
             let mut off_objs = scorer.eval_real(py, &off, n_genes)?;
+            validate_objectives(&off_objs, Some(n_obj))?;
             if minimize {
                 negate_objs(&mut off_objs);
             }
@@ -1040,6 +1164,8 @@ pub fn run_continuous_nsga2(
                 &neighbors,
                 &mut ideal,
                 constraint_scorer.is_some(),
+                eliminate_duplicates,
+                |a, b| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
             );
             if on_generation.is_some() || g + 1 == n_gen {
                 (ranks, crowd) = compute_ranks_and_crowd(
@@ -1059,12 +1185,41 @@ pub fn run_continuous_nsga2(
         let mut combined = Vec::with_capacity((cur_n + n_breed + n_mutate) * n_genes);
         combined.extend_from_slice(&pop);
 
-        for _ in 0..n_breed {
-            let i1 = nsga2_tournament(&mut rng, &ranks, &crowd);
-            let i2 = nsga2_tournament(&mut rng, &ranks, &crowd);
-            let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-            let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-            crate::real::crossover_real_pair(&mut rng, p1, p2, &bounds, &crossover, &mut combined);
+        if crossover == "de" && cur_n > 0 {
+            for _ in 0..n_breed {
+                let i0 = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let ib = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let r1 = rng.usize(..cur_n);
+                let r2 = rng.usize(..cur_n);
+                let p0 = &pop[i0 * n_genes..(i0 + 1) * n_genes];
+                let pb = &pop[ib * n_genes..(ib + 1) * n_genes];
+                let pr1 = &pop[r1 * n_genes..(r1 + 1) * n_genes];
+                let pr2 = &pop[r2 * n_genes..(r2 + 1) * n_genes];
+                let j_rand = rng.usize(..n_genes);
+                for (j, &(lo, hi)) in bounds.iter().enumerate() {
+                    let val = if j == j_rand || rng.f64() < 0.9 {
+                        (p0[j] + 0.5 * (pb[j] - p0[j]) + 0.5 * (pr1[j] - pr2[j])).clamp(lo, hi)
+                    } else {
+                        p0[j]
+                    };
+                    combined.push(val);
+                }
+            }
+        } else {
+            for _ in 0..n_breed {
+                let i1 = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let i2 = nsga2_tournament(&mut rng, &ranks, &crowd);
+                let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                crate::real::crossover_real_pair(
+                    &mut rng,
+                    p1,
+                    p2,
+                    &bounds,
+                    &crossover,
+                    &mut combined,
+                );
+            }
         }
         crate::real::mutate_real_pop(
             &mut rng,
@@ -1083,6 +1238,7 @@ pub fn run_continuous_nsga2(
         eval_count += combined.len() / n_genes;
 
         let mut all_objs = scorer.eval_real(py, &combined, n_genes)?;
+        validate_objectives(&all_objs, Some(n_obj))?;
         if minimize {
             negate_objs(&mut all_objs);
         }
@@ -1175,31 +1331,41 @@ pub fn compute_hypervolume(
         return Ok(0.0);
     }
     let m = objs[0].len();
+    if m == 0 {
+        return Err(PyValueError::new_err(
+            "objectives must have at least 1 objective dimension",
+        ));
+    }
     if ref_point.len() != m {
         return Err(PyValueError::new_err(format!(
             "ref_point length ({}) must match objective count ({m})",
             ref_point.len()
         )));
     }
+    if !ref_point.iter().all(|v| v.is_finite()) {
+        return Err(PyValueError::new_err("ref_point values must be finite"));
+    }
     let r: Vec<f64> = ref_point
         .iter()
         .map(|&v| if minimize { -v } else { v })
         .collect();
-    let shifted: Vec<Vec<f64>> = objs
-        .iter()
-        .filter_map(|row| {
-            let s: Vec<f64> = row
-                .iter()
-                .enumerate()
-                .map(|(k, &v)| (if minimize { -v } else { v }) - r[k])
-                .collect();
-            if s.iter().all(|&v| v > 0.0) {
-                Some(s)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut shifted: Vec<Vec<f64>> = Vec::with_capacity(objs.len());
+    for (i, row) in objs.iter().enumerate() {
+        if row.len() != m {
+            return Err(PyValueError::new_err(format!(
+                "objectives row {i} has length {}, expected {m}",
+                row.len()
+            )));
+        }
+        let s: Vec<f64> = row
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| (if minimize { -v } else { v }) - r[k])
+            .collect();
+        if s.iter().all(|&v| v.is_finite() && v > 0.0) {
+            shifted.push(s);
+        }
+    }
     let mut refs: Vec<&[f64]> = shifted.iter().map(|v| v.as_slice()).collect();
     Ok(hv_recursive(&mut refs, m))
 }

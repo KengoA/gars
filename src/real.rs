@@ -109,9 +109,12 @@ pub(crate) fn create_random_real_pop(
     let n_genes = bounds.len();
     let mut pop = vec![0.0f64; n_pop * n_genes];
     if n_pop >= par_threshold {
+        let base_seed = rng.u64(..);
         pop.par_chunks_exact_mut(n_genes)
-            .for_each_init(fastrand::Rng::new, |trng, slot| {
-                fill_random_real(trng, bounds, slot);
+            .enumerate()
+            .for_each(|(i, slot)| {
+                let mut trng = crate::indexed_rng(base_seed, i);
+                fill_random_real(&mut trng, bounds, slot);
             });
     } else {
         for slot in pop.chunks_exact_mut(n_genes) {
@@ -611,7 +614,13 @@ impl ContinuousSession {
         Ok(())
     }
 
-    fn breed(&mut self) {
+    fn breed(&mut self) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n > 0 && self.scores.len() != cur_n {
+            return Err(PyValueError::new_err(
+                "Population has not been evaluated; call evaluate() before breed()",
+            ));
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         self.pop = breed_real_pop(
             &mut self.rng,
@@ -624,6 +633,9 @@ impl ContinuousSession {
             &self.selection,
             self.tournament_k,
         );
+        self.scores.clear();
+        self.cvs.clear();
+        Ok(())
     }
 
     fn mutate(&mut self) {
@@ -635,10 +647,16 @@ impl ContinuousSession {
             self.mutation_sigma,
             &self.mutation,
         );
+        self.scores.clear();
+        self.cvs.clear();
     }
 
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.breed();
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n > 0 && self.scores.len() != cur_n {
+            self.evaluate(py)?;
+        }
+        self.breed()?;
         self.mutate();
         crate::repair_real_pop(py, self.repair.as_ref(), &mut self.pop, &self.bounds)?;
         self.evaluate(py)
@@ -675,15 +693,18 @@ impl ContinuousSession {
                     self.n_genes
                 )));
             }
-            for (&val, &(lo, hi)) in row.iter().zip(self.bounds.iter()) {
+            for (j, (&val, &(lo, hi))) in row.iter().zip(self.bounds.iter()).enumerate() {
+                if !val.is_finite() {
+                    return Err(PyValueError::new_err(format!(
+                        "population[{i}][{j}] must be finite"
+                    )));
+                }
                 flat.push(val.clamp(lo, hi));
             }
         }
         self.pop = flat;
-        self.scores.resize(pop.len(), 0.0);
-        if self.constraint_scorer.is_some() {
-            self.cvs.resize(pop.len(), 0.0);
-        }
+        self.scores.clear();
+        self.cvs.clear();
         Ok(())
     }
 
@@ -698,11 +719,22 @@ impl ContinuousSession {
 
     #[getter]
     fn constraint_violations(&self) -> Option<Vec<f64>> {
-        self.constraint_scorer.as_ref().map(|_| self.cvs.clone())
+        let cur_n = self.pop.len() / self.n_genes;
+        self.constraint_scorer.as_ref().and_then(|_| {
+            if self.cvs.len() == cur_n {
+                Some(self.cvs.clone())
+            } else {
+                None
+            }
+        })
     }
 
     #[getter]
     fn best_score(&self) -> Option<f64> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n == 0 || self.scores.len() != cur_n {
+            return None;
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         let val = self.scores[idx];
@@ -711,6 +743,10 @@ impl ContinuousSession {
 
     #[getter]
     fn best_individual(&self) -> Option<Vec<f64>> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n == 0 || self.scores.len() != cur_n {
+            return None;
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
@@ -719,10 +755,14 @@ impl ContinuousSession {
 
 impl ContinuousSession {
     fn best_feasible_score(&self) -> Option<f64> {
+        let cur_n = self.pop.len() / self.n_genes;
+        if cur_n == 0 || self.scores.len() != cur_n {
+            return None;
+        }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         if let Some(cv) = cvs {
-            if cv[idx] > 0.0 {
+            if cv[idx] > 0.0 || cv[idx].is_nan() {
                 return None;
             }
         }
@@ -953,35 +993,38 @@ pub fn run_real_ga(
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
     let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
-    for _ in 0..n_compound {
+    'outer: for round in 0..n_compound {
         if stopper.budget_exhausted(session.eval_count) {
             break;
         }
-        let mut stopped = false;
+        stopper.reset_patience();
         for g in 0..n_gen {
             session.step(py)?;
             if let Some(best) = session.best_score() {
                 history.push(best);
                 if let Some(ref cb) = on_generation {
                     if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
-                        stopped = true;
-                        break;
+                        break 'outer;
                     }
                 }
             }
-            if stopper.should_stop(session.best_feasible_score(), session.eval_count) {
-                stopped = true;
-                break;
+            match stopper.check(session.best_feasible_score(), session.eval_count) {
+                crate::StopReason::None => {}
+                crate::StopReason::RoundPatience => break,
+                crate::StopReason::Global => break 'outer,
             }
         }
-        if stopped {
-            break;
+        if round + 1 < n_compound {
+            let mut extra = create_random_real_pop(
+                &mut session.rng,
+                &session.bounds,
+                n_pop,
+                parallel_threshold,
+            );
+            crate::repair_real_pop(py, session.repair.as_ref(), &mut extra, &session.bounds)?;
+            session.pop.extend_from_slice(&extra);
+            session.evaluate(py)?;
         }
-        let mut extra =
-            create_random_real_pop(&mut session.rng, &session.bounds, n_pop, parallel_threshold);
-        crate::repair_real_pop(py, session.repair.as_ref(), &mut extra, &session.bounds)?;
-        session.pop.extend_from_slice(&extra);
-        session.evaluate(py)?;
     }
 
     Ok((
@@ -1137,12 +1180,12 @@ fn run_pso(
                 break;
             }
         }
-        let feas_best = if gbest_cv <= 0.0 {
+        let feas_best = if gbest_cv <= 0.0 && !gbest_cv.is_nan() {
             Some(gbest_score)
         } else {
             None
         };
-        if stopper.should_stop(feas_best, session.eval_count) {
+        if stopper.check(feas_best, session.eval_count) != crate::StopReason::None {
             break;
         }
     }

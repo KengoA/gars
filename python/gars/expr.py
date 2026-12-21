@@ -78,6 +78,11 @@ class Expr:
             return NotImplemented
         return Expr(("ne", self.node, _coerce(other)))
 
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "Truth value of an Expr is ambiguous. Use '&', '|', '~' or Where()/when() instead of Python 'and', 'or', 'not', or chained comparisons."
+        )
+
     def __and__(self, other: Expr | int | float) -> Expr:
         return Where(self, Where(other, 1.0, 0.0), 0.0)
 

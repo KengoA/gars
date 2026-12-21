@@ -280,7 +280,7 @@ def test_fitness_expr_dsl_and_parallel():
         [[1, 2], [2, 3]],
         GAConfig(n_pop=10, n_gen=1, n_breed=2, n_mutate=2, n_compound=1, seed=1),
     ).fit(fitness_expr=rich_expr)
-    assert len(res_rich.scores) == 16
+    assert len(res_rich.scores) == 6
 
 
 def test_polars_style_expr_syntax():
@@ -320,7 +320,7 @@ def test_polars_style_expr_syntax():
         [[1, 2], [2, 3]],
         GAConfig(n_pop=8, n_gen=1, n_breed=2, n_mutate=2, n_compound=1, seed=1),
     ).fit(fitness_expr=chain_expr)
-    assert len(res_chain.scores) == 14
+    assert len(res_chain.scores) == 6
 
     # Division by zero returns 0.0 instead of NaN/Inf
     div0 = (genes[0] / 0.0) + PairwiseSum(pair.gi / 0.0)
@@ -978,7 +978,7 @@ def test_mixed_ga_single_multi_constraints_and_session():
         fitness_batch=lambda pop: [float(r[0]) + r[1] for r in pop],
         constraints_batch=lambda pop: [[r[1] - 1.0] for r in pop],
     )
-    assert len(res_batch.population) >= 16
+    assert len(res_batch.population) == 14
 
     # MixedSession
     msess = mga.session(fitness_expr=genes[0] + genes[1], init_pop=False)
@@ -1328,7 +1328,7 @@ def test_combined_evaluate_and_evaluate_batch():
     ).fit(evaluate_batch=disc_eval_batch)
     assert res_d.is_feasible
     assert res_d.best_score == 6.0
-    assert calls == 7  # init + 5 gens + 1 restart (not 14!)
+    assert calls == 6  # init + 5 gens (no wasted trailing restart)
 
     # DiscreteGA.session + ContinuousGA.session + ContinuousGA.fit + MixedGA.session/fit with evaluate
     sess_d = DiscreteGA(
@@ -1739,3 +1739,488 @@ def test_lbest_pso_sep_cmaes_moead_and_session_population():
     sm.population = [[0.8, 1], [0.1, 0]]
     sm.evaluate()
     assert sm.best_score == pytest.approx(1.8)
+
+
+def test_adversarial_memory_safety_deep_ast_and_capsules():
+    # 1. Out-of-bounds lookup indices via initial_population, repair, and session.population
+    dga = DiscreteGA([[0, 1], [0, 1]], DiscreteConfig(n_pop=4, n_gen=1, n_compound=1))
+    lu_expr = (
+        genes.sum_lookup([10.0, 20.0])
+        + genes.tour_lookup([[0.0, 1.0], [2.0, 0.0]])
+        + pair.lookup_genes([[0.0, 3.0], [4.0, 0.0]]).pairwise_sum()
+    )
+    with pytest.raises(ValueError, match="not in slots"):
+        dga.fit(fitness_expr=lu_expr, initial_population=[[-1, 0]])
+    with pytest.raises(ValueError, match="not in slots"):
+        dga.fit(fitness_expr=lu_expr, initial_population=[[999999, 0]])
+    with pytest.raises(ValueError, match="not in slots"):
+        dga.fit(fitness_expr=lu_expr, repair=lambda _ind: [-1, 0])
+
+    sess = dga.session(fitness_expr=lu_expr)
+    with pytest.raises(ValueError, match="not in slots"):
+        sess.population = [[-1, 0]]
+    with pytest.raises(ValueError, match="has length"):
+        sess.population = [[0]]
+
+    # 2. Null function pointer in ctypes CapsuleScorer rejected cleanly
+    class NullCapsuleScorer(ctypes.Structure):
+        _fields_ = [("func", ctypes.c_void_p), ("user_data", ctypes.c_size_t)]
+
+    null_scorer = NullCapsuleScorer(func=0, user_data=0)
+    pycapsule_new = ctypes.pythonapi.PyCapsule_New
+    pycapsule_new.restype = ctypes.py_object
+    pycapsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    null_cap = pycapsule_new(ctypes.byref(null_scorer), b"gars.batch_scorer", None)
+    with pytest.raises(ValueError, match="func cannot be null"):
+        dga.fit(fitness_capsule=null_cap)
+
+    # 3. Deep 3000-node left-deep and right-deep Expr and PairExpr (stack spill > 32 + Rayon)
+    left_deep = genes[0]
+    for _ in range(3000):
+        left_deep = left_deep + 1.0
+    right_deep = lit(0.0)
+    for _ in range(60):
+        right_deep = genes[0] + (genes[1] + right_deep)
+    pair_deep = pair.gi
+    for _ in range(1000):
+        pair_deep = pair_deep + 1.0
+    deep_where = (
+        when(left_deep > 0.0).then(right_deep + pair_deep.pairwise_sum()).otherwise(0.0)
+    )
+
+    res_deep = ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(
+            n_pop=64,
+            n_gen=2,
+            n_breed=8,
+            n_mutate=8,
+            n_compound=1,
+            parallel_threshold=16,
+            seed=1,
+        ),
+    ).fit(fitness_expr=deep_where)
+    assert res_deep.best_score > 1000.0
+
+    res_deep_d = DiscreteGA(
+        [[1, 2], [3, 4]],
+        DiscreteConfig(
+            n_pop=32,
+            n_gen=1,
+            n_breed=4,
+            n_mutate=4,
+            n_compound=1,
+            parallel_threshold=8,
+            seed=1,
+        ),
+    ).fit(fitness_expr=deep_where)
+    assert res_deep_d.best_score > 1000.0
+
+
+def test_adversarial_determinism_domains_and_operators():
+    # 4. Parallel seed determinism (n_pop >= parallel_threshold) across all 3 solvers
+    d_cfg = DiscreteConfig(n_pop=128, n_gen=3, parallel_threshold=16, seed=99)
+    r1 = DiscreteGA(uniform_slots(5, 0, 10), d_cfg).fit(fitness_expr=genes.sum())
+    r2 = DiscreteGA(uniform_slots(5, 0, 10), d_cfg).fit(fitness_expr=genes.sum())
+    assert r1.population == r2.population and r1.scores == r2.scores
+
+    c_cfg = ContinuousConfig(n_pop=128, n_gen=3, parallel_threshold=16, seed=99)
+    c1 = ContinuousGA(uniform_bounds(4, -2.0, 2.0), c_cfg).fit(fitness_expr=genes.sum())
+    c2 = ContinuousGA(uniform_bounds(4, -2.0, 2.0), c_cfg).fit(fitness_expr=genes.sum())
+    assert c1.population == c2.population and c1.scores == c2.scores
+
+    m_cfg = MixedConfig(n_pop=128, n_gen=3, parallel_threshold=16, seed=99)
+    m1 = MixedGA([[0, 1, 2], (-1.0, 1.0)], m_cfg).fit(fitness_expr=genes.sum())
+    m2 = MixedGA([[0, 1, 2], (-1.0, 1.0)], m_cfg).fit(fitness_expr=genes.sum())
+    assert m1.population == m2.population and m1.scores == m2.scores
+
+    # 5. Domain validation on MixedGA and unique=True on DiscreteGA
+    mga = MixedGA([[0, 10], (0.0, 1.0)], MixedConfig(n_pop=4, n_gen=1, n_compound=1))
+    with pytest.raises(ValueError, match="not in allowed choices"):
+        mga.fit(fitness_expr=genes.sum(), initial_population=[[5, 0.5]])
+    with pytest.raises(ValueError, match="must be an integer"):
+        mga.fit(fitness_expr=genes.sum(), initial_population=[[0.4, 0.5]])
+    with pytest.raises(ValueError, match="not in allowed choices"):
+        mga.fit(fitness_expr=genes.sum(), repair=lambda _ind: [99, 0.5])
+    ms = mga.session(fitness_expr=genes.sum())
+    with pytest.raises(ValueError, match="not in allowed choices"):
+        ms.population = [[7, 0.5]]
+    with pytest.raises(ValueError, match="non-finite"):
+        ms.population = [[0, float("nan")]]
+    with pytest.raises(ValueError, match="has length"):
+        ms.population = [[0]]
+
+    cs = ContinuousGA([(0.0, 1.0), (0.0, 1.0)], ContinuousConfig(n_pop=4)).session(
+        fitness_expr=genes.sum()
+    )
+    with pytest.raises(ValueError, match="must be finite"):
+        cs.population = [[float("nan"), 0.5]]
+    with pytest.raises(ValueError, match="has length"):
+        cs.population = [[0.5]]
+
+    uga = DiscreteGA([[0, 1], [1, 2]], DiscreteConfig(n_pop=4, n_gen=1, unique=True))
+    with pytest.raises(ValueError, match="duplicate gene"):
+        uga.fit(fitness_expr=genes.sum(), repair=lambda _ind: [1, 1])
+    us = uga.session(fitness_expr=genes.sum())
+    with pytest.raises(ValueError, match="duplicate gene"):
+        us.population = [[1, 1]]
+
+    # 6. Heterogeneous unique=True in MOEA/D and rigid-slot mutate_pop
+    het_slots = [[0, 1], [1, 2], [2, 3], [4]]
+    mo_het = DiscreteGA(
+        het_slots,
+        DiscreteConfig(
+            n_pop=20, n_gen=12, n_breed=10, n_mutate=10, unique=True, seed=7
+        ),
+    ).fit_multi(
+        objectives_expr=[genes[0] + genes[1], genes[2] + genes[3]], algorithm="moead"
+    )
+    for ind in mo_het.population:
+        assert len(set(ind)) == 4
+        assert all(ind[j] in het_slots[j] for j in range(4))
+
+    rigid_slots = [[0, 1], [0, 1], [2, 3], [2, 3]]
+    res_rigid = DiscreteGA(
+        rigid_slots,
+        DiscreteConfig(
+            n_pop=20, n_gen=10, n_breed=10, n_mutate=10, unique=True, seed=3
+        ),
+    ).fit(fitness_expr=genes[0] + 2.0 * genes[2])
+    for ind in res_rigid.population:
+        assert len(set(ind)) == 4
+        assert all(ind[j] in rigid_slots[j] for j in range(4))
+
+    # 7. Genuine DE crossover in MixedGA (fit + fit_multi) and ContinuousGA.fit_multi
+    res_m_de = MixedGA(
+        [[0, 1, 2], (-2.0, 2.0), (-2.0, 2.0)],
+        MixedConfig(n_pop=24, n_gen=10, n_breed=12, n_mutate=6, crossover="de", seed=1),
+    ).fit(fitness_expr=genes[0] - (genes[1] ** 2 + genes[2] ** 2))
+    assert res_m_de.best_score > 1.8
+
+    for alg in ("nsga2", "moead"):
+        mo_c_de = ContinuousGA(
+            uniform_bounds(3, 0.0, 1.0),
+            ContinuousConfig(
+                n_pop=16, n_gen=6, n_breed=8, n_mutate=4, crossover="de", seed=2
+            ),
+        ).fit_multi(
+            objectives_expr=[genes[0], 1.0 - genes[0] - genes[1] ** 2], algorithm=alg
+        )
+        assert len(mo_c_de.pareto_front[0]) >= 1
+
+        mo_m_de = MixedGA(
+            [[0, 1], (0.0, 1.0), (0.0, 1.0)],
+            MixedConfig(
+                n_pop=16, n_gen=6, n_breed=8, n_mutate=4, crossover="de", seed=2
+            ),
+        ).fit_multi(
+            objectives_expr=[genes[0] + genes[1], 1.0 - genes[2]], algorithm=alg
+        )
+        assert len(mo_m_de.pareto_front[0]) >= 1
+
+    # 16. MixedGA 2-choice discrete mutation never no-ops (even with duplicate choice entries)
+    ms_flip = MixedGA(
+        [[10, 10, 20]], MixedConfig(n_pop=1, n_mutate=20, seed=5)
+    ).session(fitness_expr=genes[0], initial_population=[[10]])
+    ms_flip.mutate()
+    mutated_vals = [row[0] for row in ms_flip.population[1:]]
+    assert all(v == 20 for v in mutated_vals)
+
+
+def test_adversarial_cmaes_multiobjective_patience_and_nan():
+    # 9. Ragged and empty multi-objective returns + compute_hypervolume validation
+    with pytest.raises(ValueError, match="at least 1 objective"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=4, n_gen=1)).fit_multi(
+            objectives=lambda _ind: []
+        )
+    with pytest.raises(ValueError, match="row 1 has length 1, expected 2"):
+        ContinuousGA([(0.0, 1.0)], ContinuousConfig(n_pop=4, n_gen=1)).fit_multi(
+            objectives_batch=lambda pop: [[1.0, 2.0]] + [[1.0]] * (len(pop) - 1)
+        )
+    gen_step = 0
+
+    def changing_dim(pop):
+        nonlocal gen_step
+        gen_step += 1
+        return [[1.0, 2.0] if gen_step == 1 else [1.0, 2.0, 3.0] for _ in pop]
+
+    with pytest.raises(ValueError, match="expected 2"):
+        MixedGA([[0, 1], (0.0, 1.0)], MixedConfig(n_pop=4, n_gen=2)).fit_multi(
+            objectives_batch=changing_dim
+        )
+
+    from gars._core import compute_hypervolume
+
+    with pytest.raises(ValueError, match="at least 1 objective"):
+        compute_hypervolume([[]], [], False)
+    with pytest.raises(ValueError, match="must be finite"):
+        compute_hypervolume([[1.0, 2.0]], [float("nan"), 0.0], False)
+    with pytest.raises(ValueError, match="row 1 has length 1, expected 2"):
+        compute_hypervolume([[1.0, 2.0], [1.0]], [0.0, 0.0], False)
+
+    # 10. CMA-ES zero-gen in-bounds evaluation, warm-start retention, and constrained IPOP
+    res_cma0 = ContinuousGA(
+        [(5.0, 10.0), (5.0, 10.0)],
+        ContinuousConfig(
+            n_pop=6, n_gen=0, n_compound=1, algorithm="cmaes", minimize=True, seed=1
+        ),
+    ).fit(fitness_expr=genes[0] + genes[1])
+    assert all(5.0 <= x <= 10.0 for ind in res_cma0.population for x in ind)
+    assert 10.0 <= res_cma0.best_score <= 20.0
+
+    res_cma_warm = ContinuousGA(
+        [(5.0, 10.0), (5.0, 10.0)],
+        ContinuousConfig(
+            n_pop=6, n_gen=0, n_compound=0, algorithm="cmaes", minimize=True, seed=1
+        ),
+    ).fit(fitness_expr=genes[0] + genes[1], initial_population=[[5.0, 5.0]])
+    assert res_cma_warm.best_individual == [5.0, 5.0]
+    assert res_cma_warm.best_score == pytest.approx(10.0)
+
+    res_cma_ipop = ContinuousGA(
+        uniform_bounds(2, -3.0, 3.0),
+        ContinuousConfig(
+            n_pop=8,
+            n_gen=60,
+            n_compound=3,
+            patience=5,
+            algorithm="cmaes",
+            minimize=True,
+            seed=4,
+        ),
+    ).fit(
+        fitness_expr=(genes[0] - 1.0) ** 2 + (genes[1] - 1.0) ** 2,
+        constraints_expr=[1.5 - (genes[0] + genes[1])],
+    )
+    assert res_cma_ipop.is_feasible
+    assert all(
+        res_cma_ipop.history[i + 1] <= res_cma_ipop.history[i] + 1e-12
+        for i in range(len(res_cma_ipop.history) - 1)
+    )
+
+    # 12. Patience stops current round and still runs remaining n_compound restarts
+    rounds_seen: list[int] = []
+    DiscreteGA(
+        [[1, 1]],
+        DiscreteConfig(
+            n_pop=6, n_gen=20, n_breed=2, n_mutate=2, n_compound=3, patience=2, seed=1
+        ),
+    ).fit(
+        fitness_expr=genes[0],
+        on_generation=lambda g, _b: rounds_seen.append(g) is None or True,
+    )
+    # Each of the 3 rounds runs gens 0, 1, 2 before patience=2 ends that round -> 9 total gens
+    assert rounds_seen == [0, 1, 2, 0, 1, 2, 0, 1, 2]
+
+    # 13 & 14. NaN fitness/objective poisoning, Log(x<=0), lookup_genes on continuous/mixed
+    res_nan = ContinuousGA(
+        [(-2.0, 2.0)],
+        ContinuousConfig(
+            n_pop=10, n_gen=5, n_breed=4, n_mutate=4, n_compound=1, seed=1
+        ),
+    ).fit(
+        fitness=lambda ind: float("nan") if ind[0] < 0.0 else ind[0],
+        initial_population=[[-1.0], [0.5]],
+    )
+    assert not np.isnan(res_nan.best_score)
+    assert res_nan.best_score >= 0.5
+
+    res_nan_c = ContinuousResult(
+        population=[[0.0], [1.0], [2.0]],
+        scores=[float("nan"), 5.0, 3.0],
+        constraint_violations=[0.0, float("nan"), 0.0],
+        minimize=True,
+    )
+    assert res_nan_c.is_feasible is True
+    assert res_nan_c.best_individual == [2.0]
+    assert res_nan_c.best_score == 3.0
+
+    all_nan_cv = ContinuousResult(
+        population=[[0.0]],
+        scores=[1.0],
+        constraint_violations=[float("nan")],
+    )
+    assert all_nan_cv.is_feasible is False
+
+    # Log(x) on [0.0, 0.5] must maximize near 0.5 (not alias x<=0 to 0.0!)
+    res_log = ContinuousGA(
+        [(0.0, 0.5)],
+        ContinuousConfig(
+            n_pop=30, n_gen=15, n_breed=12, n_mutate=12, n_compound=1, seed=1
+        ),
+    ).fit(fitness_expr=Log(genes[0]), initial_population=[[0.0], [0.4]])
+    assert res_log.best_individual[0] >= 0.4
+    assert res_log.best_score < 0.0
+
+    with pytest.raises(ValueError, match="lookup_genes"):
+        ContinuousGA([(0.0, 1.0), (0.0, 1.0)]).fit(
+            fitness_expr=pair.lookup_genes([[1.0, 2.0], [3.0, 4.0]]).pairwise_sum()
+        )
+    with pytest.raises(ValueError, match="lookup_genes"):
+        MixedGA([[0, 1], (0.0, 1.0)]).fit(
+            fitness_expr=pair.lookup_genes([[1.0, 2.0], [3.0, 4.0]]).pairwise_sum()
+        )
+
+    # Multi-objective NaN handling + ParetoResult NaN guards
+    mo_nan = ContinuousGA(
+        [(-1.0, 1.0), (0.0, 1.0)],
+        ContinuousConfig(n_pop=12, n_gen=4, n_breed=6, n_mutate=6, seed=1),
+    ).fit_multi(
+        objectives=lambda ind: (
+            [float("nan"), 0.0] if ind[0] < 0.0 else [ind[0], ind[1]]
+        ),
+        initial_population=[[-0.5, 0.5], [0.5, 0.5]],
+    )
+    pf_inds, pf_objs = mo_nan.pareto_front
+    assert len(pf_inds) >= 1
+    assert not any(np.isnan(v) for row in pf_objs for v in row)
+
+    pr_w = ParetoResult(population=[[1]], objectives=[[1.0, 2.0]], ranks=[0])
+    with pytest.raises(ValueError, match="non-negative with positive sum"):
+        pr_w.pseudo_weights([float("nan"), 1.0])
+
+    # 19. Constrained NSGA-III with extreme infeasible outlier & MOEA/D eliminate_duplicates
+    mo_n3_c = ContinuousGA(
+        uniform_bounds(3, 0.0, 2.0),
+        ContinuousConfig(
+            n_pop=20, n_gen=6, n_breed=10, n_mutate=10, minimize=True, seed=3
+        ),
+    ).fit_multi(
+        objectives=lambda ind: (
+            [-1e12, -1e12, -1e12]
+            if ind[0] > 1.0
+            else [ind[0], ind[1], (1.0 - ind[0] * 0.5) + ind[2]]
+        ),
+        constraints=lambda ind: [ind[0] - 1.0],
+        algorithm="nsga3",
+        n_partitions=3,
+    )
+    assert all(ind[0] <= 1.0 + 1e-9 for ind in mo_n3_c.pareto_front[0])
+
+    mo_moead_dedup = DiscreteGA(
+        uniform_slots(3, 0, 3),
+        DiscreteConfig(n_pop=12, n_gen=6, eliminate_duplicates=True, seed=2),
+    ).fit_multi(
+        objectives_expr=[genes[0] + genes[1], genes[2]],
+        initial_population=[[0, 0, 0]] * 6,
+        algorithm="moead",
+    )
+    assert len({tuple(r) for r in mo_moead_dedup.population}) == len(
+        mo_moead_dedup.population
+    )
+
+
+def test_adversarial_python_api_contracts():
+    # 11. DiscreteResult.top_n on permutations, binary vectors, and by_set=True
+    from gars.solver import DiscreteResult
+
+    perm_res = DiscreteResult(
+        population=[[0, 1, 2, 3], [0, 1, 2, 3], [0, 2, 1, 3], [3, 2, 1, 0]],
+        scores=[10.0, 10.0, 9.0, 8.0],
+    )
+    p_inds, p_scores = perm_res.top_n(3, min_diff=1)
+    assert p_inds == [[0, 1, 2, 3], [0, 2, 1, 3], [3, 2, 1, 0]]
+    assert p_scores == [10.0, 9.0, 8.0]
+
+    bin_res = DiscreteResult(
+        population=[[1, 0, 1, 0], [0, 1, 0, 1], [1, 1, 0, 0]],
+        scores=[5.0, 4.0, 3.0],
+    )
+    b_inds, _ = bin_res.top_n(3, min_diff=2)
+    assert len(b_inds) == 3
+
+    sub_res = DiscreteResult(
+        population=[[1, 2, 4], [2, 1, 4], [1, 3, 4]],
+        scores=[10.0, 9.5, 9.0],
+    )
+    s_inds, _ = sub_res.top_n(2, min_diff=1, by_set=True)
+    assert s_inds == [[1, 2, 4], [1, 3, 4]]
+
+    # 14a. Expr.__bool__ rejects ambiguous truthiness / chained comparisons
+    with pytest.raises(TypeError, match="Truth value of an Expr is ambiguous"):
+        bool(genes[0] == 1)
+    with pytest.raises(TypeError, match="Truth value of an Expr is ambiguous"):
+        _ = 0 < genes[0] < 1
+
+    # 15. session.population setter clears stale scores/cvs and guards breed()
+    for sess, new_pop in [
+        (
+            DiscreteGA([[0, 1], [0, 1]], DiscreteConfig(n_pop=4, seed=1)).session(
+                fitness_expr=genes.sum(), constraints_expr=[genes.sum() - 1.0]
+            ),
+            [[0, 0], [1, 0]],
+        ),
+        (
+            ContinuousGA(
+                [(0.0, 1.0), (0.0, 1.0)], ContinuousConfig(n_pop=4, seed=1)
+            ).session(fitness_expr=genes.sum(), constraints_expr=[genes.sum() - 1.0]),
+            [[0.1, 0.2], [0.3, 0.4]],
+        ),
+        (
+            MixedGA([[0, 1], (0.0, 1.0)], MixedConfig(n_pop=4, seed=1)).session(
+                fitness_expr=genes.sum(), constraints_expr=[genes.sum() - 1.0]
+            ),
+            [[0, 0.2], [1, 0.4]],
+        ),
+    ]:
+        sess.population = new_pop
+        assert sess.scores == []
+        assert sess.best_score is None
+        assert sess.best_individual is None
+        assert sess.constraint_violations is None
+        with pytest.raises(ValueError, match="call evaluate\\(\\) before breed\\(\\)"):
+            sess.breed()
+        sess.step()
+        assert sess.best_score is not None
+        assert sess.best_individual is not None
+        assert sess.constraint_violations is not None
+
+    # 17. _adapt_evaluate_args defensive copy on in-place mutation + generator materialization
+    batch_calls = 0
+
+    def mutating_gen_batch(pop):
+        nonlocal batch_calls
+        batch_calls += 1
+        scores = (float(sum(r)) for r in list(pop))
+        g = ((float(sum(r) - 2),) for r in list(pop))
+        h = ((0.0,) for _ in list(pop))
+        pop.clear()
+        return scores, g, h
+
+    res_eb = DiscreteGA(
+        [[0, 1], [0, 1]],
+        DiscreteConfig(n_pop=6, n_gen=2, n_breed=2, n_mutate=2, n_compound=1, seed=1),
+    ).fit(evaluate_batch=mutating_gen_batch)
+    assert res_eb.is_feasible
+    assert batch_calls == 3
+
+    res_es = DiscreteGA(
+        [[0, 1], [0, 1]],
+        DiscreteConfig(n_pop=6, n_gen=2, n_breed=2, n_mutate=2, n_compound=1, seed=1),
+    ).fit(evaluate=lambda ind: (float(sum(ind)), (float(sum(ind) - 1),), (0.0,)))
+    assert res_es.is_feasible
+    assert res_es.best_score == 1.0
+
+    # 18. Config validation against NaN / Inf floats and negative integers
+    for bad_kwargs, pat in [
+        ({"n_gen": -1}, "n_gen must be >= 0"),
+        ({"n_breed": -1}, "n_breed must be >= 0"),
+        ({"n_mutate": -1}, "n_mutate must be >= 0"),
+        ({"n_compound": -1}, "n_compound must be >= 0"),
+        ({"tournament_k": 0}, "tournament_k must be >= 1"),
+        ({"parallel_threshold": -1}, "parallel_threshold must be >= 0"),
+        ({"seed": -1}, "seed must be in"),
+        ({"seed": 1 << 64}, "seed must be in"),
+        ({"tol": float("nan")}, "tol must be >= 0"),
+        ({"eq_tol": float("nan")}, "eq_tol must be >= 0"),
+        ({"target_score": float("nan")}, "target_score cannot be NaN"),
+        ({"max_time": float("nan")}, "max_time must be > 0"),
+        ({"max_time": float("inf")}, "max_time must be > 0"),
+    ]:
+        with pytest.raises(ValueError, match=pat):
+            DiscreteConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="mutation_sigma must be > 0"):
+        ContinuousConfig(mutation_sigma=float("nan"))
+    with pytest.raises(ValueError, match="low must be strictly less than high"):
+        uniform_bounds(2, float("nan"), 1.0)

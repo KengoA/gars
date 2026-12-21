@@ -1,7 +1,7 @@
 """High-level Python interface for the gars Rust genetic algorithm solver."""
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -53,7 +53,9 @@ class ParetoResult(Generic[T]):
         idx = [
             i
             for i, r in enumerate(self.ranks)
-            if r == 0 and (cvs is None or cvs[i] <= 0.0)
+            if r == 0
+            and (cvs is None or (not math.isnan(cvs[i]) and cvs[i] <= 0.0))
+            and not any(math.isnan(v) for v in self.objectives[i])
         ]
         return [self.population[i] for i in idx], [self.objectives[i] for i in idx]
 
@@ -89,7 +91,7 @@ class ParetoResult(Generic[T]):
             raise ValueError(
                 f"weights length ({len(weights)}) must match objective count ({m})"
             )
-        if any(w < 0.0 for w in weights) or sum(weights) <= 0.0:
+        if any(not math.isfinite(w) or w < 0.0 for w in weights) or sum(weights) <= 0.0:
             raise ValueError("weights must be non-negative with positive sum")
         w_sum = float(sum(weights))
         norm_w = [float(w) / w_sum for w in weights]
@@ -140,15 +142,26 @@ def _adapt_evaluate_args(
 
         def ensure_batch(pop: list[list[Any]]) -> None:
             if last.get("pop") != pop:
-                res = evaluate_batch(pop)
+                snap = [list(r) for r in pop]
+                res = evaluate_batch([list(r) for r in snap])
                 if not isinstance(res, tuple) or len(res) not in (2, 3):
                     raise ValueError(
                         "evaluate_batch must return (scores, g_constraints) or (scores, g_constraints, h_constraints)"
                     )
-                last["pop"] = [list(r) for r in pop]
-                last["primary"] = res[0]
-                last["g"] = res[1]
-                last["h"] = res[2] if len(res) == 3 else None
+                raw_p = list(res[0])
+                last["pop"] = snap
+                last["primary"] = [
+                    list(r)
+                    if isinstance(r, Iterable) and not isinstance(r, str | bytes)
+                    else r
+                    for r in raw_p
+                ]
+                last["g"] = [list(r) for r in res[1]]
+                last["h"] = (
+                    [list(r) for r in res[2]]
+                    if len(res) == 3 and res[2] is not None
+                    else None
+                )
 
         def primary_batch(pop: list[list[Any]]) -> Any:
             ensure_batch(pop)
@@ -178,8 +191,14 @@ def _adapt_evaluate_args(
                 raise ValueError(
                     "evaluate must return (score, g_constraints) or (score, g_constraints, h_constraints)"
                 )
-            h = res[2] if len(res) == 3 else None
-            cache[key] = (res[0], res[1], h)
+            p0 = (
+                list(res[0])
+                if isinstance(res[0], Iterable) and not isinstance(res[0], str | bytes)
+                else res[0]
+            )
+            g1 = list(res[1])
+            h = list(res[2]) if len(res) == 3 and res[2] is not None else None
+            cache[key] = (p0, g1, h)
         return cache[key]
 
     def primary_single(ind: list[Any]) -> Any:
@@ -260,14 +279,21 @@ def _ranked_indices(
     constraint_violations: list[float] | None,
     minimize: bool = False,
 ) -> list[int]:
+    def score_key(s: float) -> tuple[bool, float]:
+        if math.isnan(s):
+            return (True, 0.0)
+        return (False, s if minimize else -s)
+
     if constraint_violations is None:
-        return sorted(range(len(scores)), key=lambda i: scores[i], reverse=not minimize)
+        return sorted(range(len(scores)), key=lambda i: score_key(scores[i]))
     return sorted(
         range(len(scores)),
         key=lambda i: (
-            constraint_violations[i] > 0.0,
-            constraint_violations[i],
-            scores[i] if minimize else -scores[i],
+            math.isnan(constraint_violations[i]) or constraint_violations[i] > 0.0,
+            float("inf")
+            if math.isnan(constraint_violations[i])
+            else constraint_violations[i],
+            score_key(scores[i]),
         ),
     )
 
@@ -276,8 +302,8 @@ def uniform_bounds(n_genes: int, low: float, high: float) -> list[tuple[float, f
     """Build ``n_genes`` identical ``(low, high)`` continuous intervals."""
     if n_genes <= 0:
         raise ValueError("n_genes must be positive")
-    if low >= high:
-        raise ValueError("low must be strictly less than high")
+    if not (math.isfinite(low) and math.isfinite(high)) or low >= high:
+        raise ValueError("low must be strictly less than high and finite")
     return [(float(low), float(high)) for _ in range(n_genes)]
 
 
@@ -308,7 +334,9 @@ class _BaseConfig:
     """Shared solver configuration inherited by all GA config classes.
 
     Attributes:
-        n_pop: Population size (and per-round restart size).
+        n_pop: Initial population size (and per-round compound restart burst size).
+            Each generation retains ``min(len(pop), max(2, n_breed // 4))`` elites
+            plus ``n_breed`` crossover children and ``n_mutate`` mutants.
         n_gen: Generations per compound round.
         n_breed: Children generated by crossover per generation.
         n_mutate: Mutated individuals added per generation.
@@ -348,16 +376,34 @@ class _BaseConfig:
     def __post_init__(self) -> None:
         if self.n_pop < 1:
             raise ValueError("n_pop must be >= 1")
+        if self.n_gen < 0:
+            raise ValueError("n_gen must be >= 0")
+        if self.n_breed < 0:
+            raise ValueError("n_breed must be >= 0")
+        if self.n_mutate < 0:
+            raise ValueError("n_mutate must be >= 0")
+        if self.n_compound < 0:
+            raise ValueError("n_compound must be >= 0")
         if self.selection not in ("elitism", "tournament"):
             raise ValueError(f"Unsupported selection: {self.selection!r}")
+        if self.tournament_k < 1:
+            raise ValueError("tournament_k must be >= 1")
+        if self.parallel_threshold < 0:
+            raise ValueError("parallel_threshold must be >= 0")
+        if self.seed is not None and (self.seed < 0 or self.seed >= (1 << 64)):
+            raise ValueError("seed must be in [0, 2**64)")
         if self.patience is not None and self.patience < 1:
             raise ValueError("patience must be >= 1")
-        if self.tol < 0.0:
-            raise ValueError("tol must be >= 0")
-        if self.eq_tol < 0.0:
-            raise ValueError("eq_tol must be >= 0")
-        if self.max_time is not None and self.max_time <= 0.0:
-            raise ValueError("max_time must be > 0")
+        if not math.isfinite(self.tol) or self.tol < 0.0:
+            raise ValueError("tol must be >= 0 and finite")
+        if not math.isfinite(self.eq_tol) or self.eq_tol < 0.0:
+            raise ValueError("eq_tol must be >= 0 and finite")
+        if self.target_score is not None and math.isnan(self.target_score):
+            raise ValueError("target_score cannot be NaN")
+        if self.max_time is not None and (
+            not math.isfinite(self.max_time) or self.max_time <= 0.0
+        ):
+            raise ValueError("max_time must be > 0 and finite")
         if self.max_evals is not None and self.max_evals < 1:
             raise ValueError("max_evals must be >= 1")
 
@@ -410,7 +456,7 @@ class _BaseResult(Generic[T]):
     def is_feasible(self) -> bool:
         """True if no constraints were set or at least one individual is feasible."""
         return self.constraint_violations is None or any(
-            cv <= 0.0 for cv in self.constraint_violations
+            not math.isnan(cv) and cv <= 0.0 for cv in self.constraint_violations
         )
 
     @property
@@ -450,14 +496,19 @@ class DiscreteResult(_BaseResult[int]):
         """Highest fitness score in ``scores``."""
         return self.top_n(1, min_diff=0)[1][0]
 
-    def top_n(self, n: int, min_diff: int = 1) -> tuple[list[list[int]], list[float]]:
+    def top_n(
+        self, n: int, min_diff: int = 1, *, by_set: bool = False
+    ) -> tuple[list[list[int]], list[float]]:
         """Return up to ``n`` diverse top-scoring individuals sorted descending.
 
         Args:
             n: Maximum number of individuals to return.
-            min_diff: Minimum number of differing gene values required between
-                each selected individual and previously selected ones. Set to ``0``
+            min_diff: Minimum number of differing gene positions (Hamming distance)
+                required between each selected individual and previously selected
+                ones, or differing set elements when ``by_set=True``. Set to ``0``
                 to disable diversity filtering.
+            by_set: If True, measure diversity by set difference ``len(set(a) - set(b))``
+                (order-invariant subset selection) instead of positional Hamming distance.
 
         Returns:
             A ``(individuals, scores)`` tuple ordered from highest to lowest score.
@@ -467,7 +518,7 @@ class DiscreteResult(_BaseResult[int]):
         )
         if min_diff <= 0:
             selected = sorted_idx[:n]
-        else:
+        elif by_set:
             selected = []
             selected_sets: list[frozenset[int]] = []
             for idx in sorted_idx:
@@ -475,6 +526,17 @@ class DiscreteResult(_BaseResult[int]):
                 if all(len(gene_set - s) >= min_diff for s in selected_sets):
                     selected.append(idx)
                     selected_sets.append(gene_set)
+                    if len(selected) == n:
+                        break
+        else:
+            selected = []
+            for idx in sorted_idx:
+                cand = self.population[idx]
+                if all(
+                    sum(a != b for a, b in zip(cand, self.population[prev])) >= min_diff
+                    for prev in selected
+                ):
+                    selected.append(idx)
                     if len(selected) == n:
                         break
         return (
@@ -880,8 +942,8 @@ class ContinuousConfig(_BaseConfig):
             raise ValueError(f"Unsupported crossover: {self.crossover!r}")
         if self.mutation not in ("gaussian", "polynomial"):
             raise ValueError(f"Unsupported mutation: {self.mutation!r}")
-        if self.mutation_sigma <= 0.0:
-            raise ValueError("mutation_sigma must be > 0")
+        if not math.isfinite(self.mutation_sigma) or self.mutation_sigma <= 0.0:
+            raise ValueError("mutation_sigma must be > 0 and finite")
         if self.algorithm not in ("ga", "pso", "cmaes", "sep-cmaes"):
             raise ValueError(f"Unsupported continuous algorithm: {self.algorithm!r}")
         if self.pso_topology not in ("gbest", "lbest"):

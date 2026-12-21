@@ -10,6 +10,11 @@ pub(crate) fn das_dennis(n_obj: usize, n_partitions: usize) -> Vec<Vec<f64>> {
     if n_obj == 1 {
         return vec![vec![1.0]];
     }
+    if n_obj > 15 {
+        let mut pts = das_dennis_single(n_obj, 1);
+        pts.push(vec![1.0 / n_obj as f64; n_obj]);
+        return pts;
+    }
     if n_obj > 5 && n_partitions >= 6 {
         let outer = das_dennis_single(n_obj, 3);
         let inner = das_dennis_single(n_obj, 2);
@@ -101,7 +106,12 @@ fn perp_distance(point: &[f64], dir: &[f64], dir_norm_sq: f64) -> f64 {
             d * d
         })
         .sum();
-    sq.sqrt()
+    let d = sq.sqrt();
+    if d.is_nan() {
+        f64::INFINITY
+    } else {
+        d
+    }
 }
 
 pub(crate) fn nsga3_select_survivors(
@@ -152,12 +162,45 @@ pub(crate) fn nsga3_select_survivors(
         .map(|&idx| objs_max[idx].iter().map(|&v| -v).collect())
         .collect();
 
+    // Determine normalization subset: prefer feasible & finite members so infeasible
+    // outliers do not distort the ideal point or hyperplane intercepts.
+    let feas_finite: Vec<usize> = pool
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &idx)| {
+            let is_feas = cvs.is_none_or(|cv| cv[idx] <= 0.0 && !cv[idx].is_nan());
+            let is_fin = z[pos].iter().all(|v| v.is_finite());
+            if is_feas && is_fin {
+                Some(pos)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let norm_indices: Vec<usize> = if !feas_finite.is_empty() {
+        feas_finite
+    } else {
+        let fin: Vec<usize> = (0..z.len())
+            .filter(|&pos| z[pos].iter().all(|v| v.is_finite()))
+            .collect();
+        if !fin.is_empty() {
+            fin
+        } else {
+            (0..z.len()).collect()
+        }
+    };
+
     let mut ideal = vec![f64::INFINITY; n_obj];
-    for row in &z {
-        for (m, &val) in row.iter().enumerate() {
-            if val < ideal[m] {
+    for &pos in &norm_indices {
+        for (m, &val) in z[pos].iter().enumerate() {
+            if val.is_finite() && val < ideal[m] {
                 ideal[m] = val;
             }
+        }
+    }
+    for v in &mut ideal {
+        if !v.is_finite() {
+            *v = 0.0;
         }
     }
     for row in &mut z {
@@ -166,13 +209,14 @@ pub(crate) fn nsga3_select_survivors(
         }
     }
 
-    // Find extreme points for hyperplane intercepts.
+    // Find extreme points for hyperplane intercepts using norm_indices.
     let mut extreme_rows = vec![vec![0.0f64; n_obj]; n_obj];
     #[allow(clippy::needless_range_loop)]
     for m in 0..n_obj {
         let mut best_asf = f64::INFINITY;
-        let mut best_i = 0usize;
-        for (i, row) in z.iter().enumerate() {
+        let mut best_i = norm_indices[0];
+        for &pos in &norm_indices {
+            let row = &z[pos];
             let mut max_ratio = f64::NEG_INFINITY;
             for (k, &val) in row.iter().enumerate() {
                 let w = if k == m { 1.0 } else { 1e-6 };
@@ -183,7 +227,7 @@ pub(crate) fn nsga3_select_survivors(
             }
             if max_ratio < best_asf {
                 best_asf = max_ratio;
-                best_i = i;
+                best_i = pos;
             }
         }
         extreme_rows[m] = z[best_i].clone();
@@ -201,7 +245,11 @@ pub(crate) fn nsga3_select_survivors(
     }
     if use_fallback {
         for m in 0..n_obj {
-            let mx = z.iter().map(|r| r[m]).fold(0.0f64, f64::max);
+            let mx = norm_indices
+                .iter()
+                .map(|&pos| z[pos][m])
+                .filter(|v| v.is_finite())
+                .fold(0.0f64, f64::max);
             intercepts[m] = if mx > 1e-12 { mx } else { 1.0 };
         }
     }
