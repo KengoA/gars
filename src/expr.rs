@@ -577,10 +577,8 @@ impl CompiledPairExpr {
         let mut is_target = vec![false; n + 1];
         for ins in &code {
             match *ins {
-                PairInstr::JumpIfZero(t) | PairInstr::Jump(t) => {
-                    if t <= n {
-                        is_target[t] = true;
-                    }
+                PairInstr::JumpIfZero(t) | PairInstr::Jump(t) if t <= n => {
+                    is_target[t] = true;
                 }
                 _ => {}
             }
@@ -663,11 +661,8 @@ impl CompiledPairExpr {
         }
         old_to_new[n] = out.len();
         for ins in &mut out {
-            match ins {
-                PairInstr::JumpIfZero(t) | PairInstr::Jump(t) => {
-                    *t = old_to_new[*t];
-                }
-                _ => {}
+            if let PairInstr::JumpIfZero(t) | PairInstr::Jump(t) = ins {
+                *t = old_to_new[*t];
             }
         }
         out
