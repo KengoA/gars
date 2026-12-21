@@ -129,9 +129,7 @@ impl MultiScorer {
         if unique {
             for (idx, chunk) in pop.chunks_exact(n_genes).enumerate() {
                 if crate::has_duplicates(chunk) {
-                    for v in &mut objs[idx] {
-                        *v = f64::NEG_INFINITY;
-                    }
+                    objs[idx].fill(f64::NEG_INFINITY);
                 }
             }
         }
