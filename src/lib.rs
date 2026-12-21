@@ -37,10 +37,116 @@ unsafe extern "C" fn default_sum_scorer(
         });
 }
 
+struct KnapsackData {
+    weights: Vec<f64>,
+    values: Vec<f64>,
+    capacity: f64,
+}
+
+#[repr(C)]
+struct OwnedKnapsackCapsule {
+    scorer: CapsuleScorer,
+    _data: Box<KnapsackData>,
+}
+
+unsafe impl Send for OwnedKnapsackCapsule {}
+
+unsafe extern "C" fn knapsack_scorer(
+    rows: *const i64,
+    n_pop: usize,
+    n_genes: usize,
+    out_scores: *mut f64,
+    user_data: *const c_void,
+) {
+    let data = &*(user_data as *const KnapsackData);
+    let flat = std::slice::from_raw_parts(rows, n_pop * n_genes);
+    let out = std::slice::from_raw_parts_mut(out_scores, n_pop);
+    out.par_iter_mut()
+        .zip(flat.par_chunks_exact(n_genes))
+        .for_each(|(score, ind)| {
+            let mut wt = 0.0;
+            let mut val = 0.0;
+            for (j, &g) in ind.iter().enumerate() {
+                if g != 0 {
+                    wt += data.weights[j];
+                    val += data.values[j];
+                }
+            }
+            *score = if wt <= data.capacity {
+                val
+            } else {
+                data.capacity - wt
+            };
+        });
+}
+
+unsafe extern "C" fn nqueens_scorer(
+    rows: *const i64,
+    n_pop: usize,
+    n_genes: usize,
+    out_scores: *mut f64,
+    _user_data: *const c_void,
+) {
+    let flat = std::slice::from_raw_parts(rows, n_pop * n_genes);
+    let out = std::slice::from_raw_parts_mut(out_scores, n_pop);
+    out.par_iter_mut()
+        .zip(flat.par_chunks_exact(n_genes))
+        .for_each(|(score, ind)| {
+            let mut conflicts = 0usize;
+            for i in 0..n_genes {
+                for j in (i + 1)..n_genes {
+                    if (ind[i] - ind[j]).abs() == (j - i) as i64 {
+                        conflicts += 1;
+                    }
+                }
+            }
+            *score = -(conflicts as f64);
+        });
+}
+
 #[pyfunction]
 fn make_sum_scorer_capsule(py: Python<'_>) -> PyResult<Py<PyCapsule>> {
     let scorer = CapsuleScorer {
         func: default_sum_scorer,
+        user_data: 0,
+    };
+    let cap = PyCapsule::new_with_value(py, scorer, c"gars.batch_scorer")?;
+    Ok(cap.unbind())
+}
+
+#[pyfunction]
+fn make_knapsack_scorer_capsule(
+    py: Python<'_>,
+    weights: Vec<f64>,
+    values: Vec<f64>,
+    capacity: f64,
+) -> PyResult<Py<PyCapsule>> {
+    if weights.len() != values.len() {
+        return Err(PyValueError::new_err(
+            "weights and values must have same length",
+        ));
+    }
+    let data = Box::new(KnapsackData {
+        weights,
+        values,
+        capacity,
+    });
+    let user_data = (&*data as *const KnapsackData) as usize;
+    let owned = OwnedKnapsackCapsule {
+        scorer: CapsuleScorer {
+            func: knapsack_scorer,
+            user_data,
+        },
+        _data: data,
+    };
+    let cap = PyCapsule::new_with_value(py, owned, c"gars.batch_scorer")?;
+    Ok(cap.unbind())
+}
+
+#[pyfunction]
+fn make_nqueens_scorer_capsule(py: Python<'_>) -> PyResult<Py<PyCapsule>> {
+    let scorer = CapsuleScorer {
+        func: nqueens_scorer,
         user_data: 0,
     };
     let cap = PyCapsule::new_with_value(py, scorer, c"gars.batch_scorer")?;
@@ -384,5 +490,7 @@ fn run_ga(
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_ga, m)?)?;
     m.add_function(wrap_pyfunction!(make_sum_scorer_capsule, m)?)?;
+    m.add_function(wrap_pyfunction!(make_knapsack_scorer_capsule, m)?)?;
+    m.add_function(wrap_pyfunction!(make_nqueens_scorer_capsule, m)?)?;
     Ok(())
 }

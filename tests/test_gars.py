@@ -1,6 +1,13 @@
 import numpy as np
 import pytest
-from gars import GA, GAConfig, make_sum_scorer_capsule, uniform_slots
+from gars import (
+    GA,
+    GAConfig,
+    make_knapsack_scorer_capsule,
+    make_nqueens_scorer_capsule,
+    make_sum_scorer_capsule,
+    uniform_slots,
+)
 
 
 def test_single_python_fitness_with_heterogeneous_slots():
@@ -73,6 +80,18 @@ def test_rust_pycapsule_zero_ffi_and_parallel():
     res = ga.fit(fitness_capsule=make_sum_scorer_capsule())
     assert res.best_score == 54.0
     assert res.best_individual == [9, 9, 9, 9, 9, 9]
+
+    kp_cap = make_knapsack_scorer_capsule([2.0, 3.0], [10.0, 20.0], 3.0)
+    kp_res = GA(uniform_slots(2, 0, 2), GAConfig(n_pop=20, n_gen=5, seed=1)).fit(
+        fitness_capsule=kp_cap
+    )
+    assert kp_res.best_score == 20.0
+
+    nq_cap = make_nqueens_scorer_capsule()
+    nq_res = GA(
+        uniform_slots(4, 0, 4), GAConfig(n_pop=30, n_gen=10, unique=True, seed=1)
+    ).fit(fitness_capsule=nq_cap)
+    assert nq_res.best_score == 0.0
 
 
 def test_validation_errors():

@@ -5,7 +5,14 @@ import random
 import time
 
 import numpy as np
-from gars import GA, GAConfig, make_sum_scorer_capsule, uniform_slots
+from gars import (
+    GA,
+    GAConfig,
+    make_knapsack_scorer_capsule,
+    make_nqueens_scorer_capsule,
+    make_sum_scorer_capsule,
+    uniform_slots,
+)
 
 # Problem 1: Integer Sum
 SUM_GENES = 16
@@ -216,6 +223,14 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
         vals = arr @ KP_VALUES
         return np.where(wts <= KP_CAP, vals, KP_CAP - wts).tolist()
 
+    def _gars_cap():
+        cap = make_knapsack_scorer_capsule(w_list, v_list, KP_CAP)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
+            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
+
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_kp_batch),
@@ -337,6 +352,7 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
     _print_table(
         f"0/1 Knapsack ({KP_ITEMS} items, cap={int(KP_CAP)} | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
+            ("gars (capsule)", _gars_cap),
             ("gars (batch)", _gars_batch),
             ("gars (python)", _gars_py),
             ("radiate", _radiate),
@@ -380,6 +396,14 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
             c = (NQ_N - len(np.unique(d1[r]))) + (NQ_N - len(np.unique(d2[r])))
             scores.append(float(-c))
         return scores
+
+    def _gars_cap():
+        cap = make_nqueens_scorer_capsule()
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
+            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            runs,
+        )
 
     def _gars_py():
         return _bench_loop(
@@ -476,6 +500,7 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
     _print_table(
         f"N-Queens (N={NQ_N}, unique=True, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
+            ("gars (capsule)", _gars_cap),
             ("gars (python)", _gars_py),
             ("gars (batch)", _gars_batch),
             ("radiate", _radiate),
