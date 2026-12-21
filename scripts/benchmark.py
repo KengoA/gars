@@ -459,11 +459,26 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
 
         return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
 
+    def _radiate():
+        import radiate as rd
+
+        def _once(pn, gn):
+            eng = (
+                rd.Engine.permutation(list(range(NQ_N)))
+                .fitness(_nq_single)
+                .size(pn)
+                .limit(rd.Limit.generations(gn))
+            )
+            return float(eng.run().score[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
     _print_table(
         f"N-Queens (N={NQ_N}, unique=True, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (python)", _gars_py),
             ("gars (batch)", _gars_batch),
+            ("radiate", _radiate),
             ("deap", _deap),
             ("pymoo", _pymoo),
         ],
