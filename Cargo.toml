@@ -3,6 +3,9 @@ name = "gars"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+members = [".", "crates/gars-capsule", "scripts/bench_capsules"]
+
 [lib]
 name = "_core"
 crate-type = ["cdylib"]

@@ -1,7 +1,6 @@
-"""Fantasy NBA lineup optimization example using gars."""
+"""Fantasy NBA lineup optimization example using gars Expression IR (no NumPy needed)."""
 
-import numpy as np
-from gars import GA, GAConfig
+from gars import GA, GAConfig, genes, when
 
 # Sample player pool: (name, eligible_positions, salary, projected_fpts)
 PLAYERS = [
@@ -32,8 +31,8 @@ SALARY_CAP = 50000.0
 
 
 def main() -> None:
-    salaries = np.array([p[2] for p in PLAYERS], dtype=float)
-    fpts = np.array([p[3] for p in PLAYERS], dtype=float)
+    salaries = [float(p[2]) for p in PLAYERS]
+    fpts = [float(p[3]) for p in PLAYERS]
 
     # Each roster slot only allows player IDs eligible for that position.
     slots = [
@@ -41,11 +40,9 @@ def main() -> None:
         for role in ROSTER_SLOTS
     ]
 
-    def score_batch(pop: list[list[int]]) -> list[float]:
-        arr = np.asarray(pop, dtype=int)
-        sal = salaries[arr].sum(axis=1)
-        pts = fpts[arr].sum(axis=1)
-        return np.where(sal <= SALARY_CAP, pts, SALARY_CAP - sal).tolist()
+    sal = genes.sum_lookup(salaries)
+    pts = genes.sum_lookup(fpts)
+    expr = when(sal <= SALARY_CAP).then(pts).otherwise(SALARY_CAP - sal)
 
     ga = GA(
         slots,
@@ -59,15 +56,15 @@ def main() -> None:
             seed=42,
         ),
     )
-    res = ga.fit(fitness_batch=score_batch)
+    res = ga.fit(fitness_expr=expr)
 
     top_lineups, top_scores = res.top_n(3, min_diff=2)
     for rank, (lineup, score) in enumerate(zip(top_lineups, top_scores), start=1):
-        total_sal = int(salaries[lineup].sum())
+        total_sal = int(sum(salaries[pid] for pid in lineup))
         print(f"=== Lineup #{rank} | FPTS: {score:.1f} | Salary: ${total_sal:,} ===")
         for role, pid in zip(ROSTER_SLOTS, lineup):
-            name, _, sal, pts = PLAYERS[pid]
-            print(f"  {role:<4} {name:<25} ${sal:>5,}  {pts:>4.1f}")
+            name, _, s, fp = PLAYERS[pid]
+            print(f"  {role:<4} {name:<25} ${s:>5,}  {fp:>4.1f}")
 
 
 if __name__ == "__main__":

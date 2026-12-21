@@ -15,10 +15,15 @@ jobs:
           enable-cache: true
       - run: uv python install 3.13
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - run: uv sync --locked --python 3.13
       - run: |
           uv run ruff check .
           uv run ruff format --check .
+          uv run mypy python/
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     runs-on: ubuntu-latest

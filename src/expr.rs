@@ -33,6 +33,7 @@ pub enum Expr {
     Sum,
     Dot(Vec<f64>),
     DotNz(Vec<f64>),
+    SumLookup(Vec<f64>),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
@@ -92,7 +93,11 @@ impl PairExpr {
             "neg" | "abs" => {
                 check_len(t, 2, &op)?;
                 let a = Box::new(Self::from_py(&t.get_item(1)?)?);
-                Ok(if op == "neg" { Self::Neg(a) } else { Self::Abs(a) })
+                Ok(if op == "neg" {
+                    Self::Neg(a)
+                } else {
+                    Self::Abs(a)
+                })
             }
             "add" | "sub" | "mul" | "div" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq"
             | "ne" => {
@@ -121,7 +126,9 @@ impl PairExpr {
                 let b = Box::new(Self::from_py(&t.get_item(3)?)?);
                 Ok(Self::Where(c, a, b))
             }
-            _ => Err(PyValueError::new_err(format!("Unknown PairExpr op: {op:?}"))),
+            _ => Err(PyValueError::new_err(format!(
+                "Unknown PairExpr op: {op:?}"
+            ))),
         }
     }
 
@@ -166,7 +173,8 @@ impl PairExpr {
 }
 
 impl Expr {
-    pub fn from_py(obj: &Bound<'_, PyAny>, n_genes: usize) -> PyResult<Self> {
+    pub fn from_py(obj: &Bound<'_, PyAny>, slots: &[Vec<i64>]) -> PyResult<Self> {
+        let n_genes = slots.len();
         let t = obj.cast::<PyTuple>()?;
         if t.is_empty() {
             return Err(PyValueError::new_err("Empty Expr tuple"));
@@ -206,16 +214,35 @@ impl Expr {
                     Self::DotNz(weights)
                 })
             }
+            "sum_lookup" => {
+                check_len(t, 2, &op)?;
+                let table: Vec<f64> = t.get_item(1)?.extract()?;
+                for (j, slot) in slots.iter().enumerate() {
+                    for &v in slot {
+                        if v < 0 || (v as usize) >= table.len() {
+                            return Err(PyValueError::new_err(format!(
+                                "sum_lookup index {v} in slot {j} out of bounds for table length {}",
+                                table.len()
+                            )));
+                        }
+                    }
+                }
+                Ok(Self::SumLookup(table))
+            }
             "neg" | "abs" => {
                 check_len(t, 2, &op)?;
-                let a = Box::new(Self::from_py(&t.get_item(1)?, n_genes)?);
-                Ok(if op == "neg" { Self::Neg(a) } else { Self::Abs(a) })
+                let a = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
+                Ok(if op == "neg" {
+                    Self::Neg(a)
+                } else {
+                    Self::Abs(a)
+                })
             }
             "add" | "sub" | "mul" | "div" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq"
             | "ne" => {
                 check_len(t, 3, &op)?;
-                let a = Box::new(Self::from_py(&t.get_item(1)?, n_genes)?);
-                let b = Box::new(Self::from_py(&t.get_item(2)?, n_genes)?);
+                let a = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
+                let b = Box::new(Self::from_py(&t.get_item(2)?, slots)?);
                 Ok(match op.as_str() {
                     "add" => Self::Add(a, b),
                     "sub" => Self::Sub(a, b),
@@ -233,9 +260,9 @@ impl Expr {
             }
             "where" => {
                 check_len(t, 4, &op)?;
-                let c = Box::new(Self::from_py(&t.get_item(1)?, n_genes)?);
-                let a = Box::new(Self::from_py(&t.get_item(2)?, n_genes)?);
-                let b = Box::new(Self::from_py(&t.get_item(3)?, n_genes)?);
+                let c = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
+                let a = Box::new(Self::from_py(&t.get_item(2)?, slots)?);
+                let b = Box::new(Self::from_py(&t.get_item(3)?, slots)?);
                 Ok(Self::Where(c, a, b))
             }
             "pairwise_sum" => {
@@ -259,6 +286,7 @@ impl Expr {
                 .zip(w)
                 .filter_map(|(&g, &wi)| if g != 0 { Some(wi) } else { None })
                 .sum(),
+            Self::SumLookup(table) => ind.iter().map(|&g| table[g as usize]).sum(),
             Self::Neg(a) => -a.eval(ind),
             Self::Abs(a) => a.eval(ind).abs(),
             Self::Add(a, b) => a.eval(ind) + b.eval(ind),
@@ -288,12 +316,10 @@ impl Expr {
                 }
             }
             Self::PairwiseSum(p) => {
-                let n = ind.len();
                 let mut total = 0.0;
-                for i in 0..n {
-                    let gi = ind[i];
-                    for j in (i + 1)..n {
-                        total += p.eval(i, j, gi, ind[j]);
+                for (i, &gi) in ind.iter().enumerate() {
+                    for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
+                        total += p.eval(i, j, gi, gj);
                     }
                 }
                 total

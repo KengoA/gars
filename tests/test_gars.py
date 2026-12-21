@@ -163,6 +163,14 @@ def test_validation_errors():
         )
     with pytest.raises(ValueError, match="Cannot satisfy unique=True"):
         GA([[1], [1]], GAConfig(n_pop=4, n_gen=1, unique=True)).fit(fitness=sum)
+    with pytest.raises(ValueError, match="sum_lookup index 2 in slot 1 out of bounds"):
+        GA([[0, 1], [1, 2]], GAConfig(n_pop=4, n_gen=1)).fit(
+            fitness_expr=genes.sum_lookup([10.0, 20.0])
+        )
+    with pytest.raises(ValueError, match="sum_lookup index -1 in slot 0 out of bounds"):
+        GA([[-1, 0], [0, 1]], GAConfig(n_pop=4, n_gen=1)).fit(
+            fitness_expr=genes.sum_lookup([10.0, 20.0])
+        )
 
 
 def test_fitness_expr_dsl_and_parallel():
@@ -285,3 +293,16 @@ def test_polars_style_expr_syntax():
         fitness_expr=div0
     )
     assert all(s == 0.0 for s in res_div0.scores)
+
+    # sum_lookup with unique=True + salary-cap style constraint
+    salaries = [100.0, 200.0, 300.0]
+    points = [10.0, 25.0, 40.0]
+    sal = genes.sum_lookup(salaries)
+    pts = genes.sum_lookup(points)
+    lu_expr = when(sal <= 400.0).then(pts).otherwise(400.0 - sal)
+    res_lu = GA(
+        [[0, 1], [1, 2]],
+        GAConfig(n_pop=20, n_gen=5, n_breed=10, n_mutate=10, unique=True, seed=1),
+    ).fit(fitness_expr=lu_expr)
+    assert res_lu.best_score == 50.0
+    assert res_lu.best_individual == [0, 2]

@@ -2,9 +2,15 @@
 
 Generic genetic algorithm solver for Python with a Rust (PyO3 + Rayon) backend.
 
-Supports heterogeneous per-slot integer domains (`slots`), optional uniqueness constraints (`unique=True`), and three fitness callback interfaces: per-individual Python, batched Python/NumPy, and zero-FFI Rust (`PyCapsule`).
+Supports heterogeneous per-slot integer domains (`slots`), optional uniqueness constraints (`unique=True`), and four fitness interfaces: per-individual Python, batched Python (NumPy/PyTorch/JAX), Polars-style Expression IR, and zero-FFI Rust (`PyCapsule`).
 
 ## Installation
+
+```bash
+uv add gars
+```
+
+Or with `pip`:
 
 ```bash
 pip install gars

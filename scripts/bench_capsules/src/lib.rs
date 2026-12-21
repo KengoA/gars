@@ -64,35 +64,31 @@ fn make_mkp_scorer_capsule(
             "weights and capacities must have same length",
         ));
     }
-    gars_capsule::stateful(
-        py,
-        (weights, values, capacities),
-        |(ws, vs, caps), ind| {
-            let mut val = 0.0;
+    gars_capsule::stateful(py, (weights, values, capacities), |(ws, vs, caps), ind| {
+        let mut val = 0.0;
+        for (j, &g) in ind.iter().enumerate() {
+            if g != 0 {
+                val += vs[j];
+            }
+        }
+        let mut excess = 0.0;
+        for (w_row, &cap) in ws.iter().zip(caps.iter()) {
+            let mut wt = 0.0;
             for (j, &g) in ind.iter().enumerate() {
                 if g != 0 {
-                    val += vs[j];
+                    wt += w_row[j];
                 }
             }
-            let mut excess = 0.0;
-            for (w_row, &cap) in ws.iter().zip(caps.iter()) {
-                let mut wt = 0.0;
-                for (j, &g) in ind.iter().enumerate() {
-                    if g != 0 {
-                        wt += w_row[j];
-                    }
-                }
-                if wt > cap {
-                    excess += wt - cap;
-                }
+            if wt > cap {
+                excess += wt - cap;
             }
-            if excess == 0.0 {
-                val
-            } else {
-                -excess
-            }
-        },
-    )
+        }
+        if excess == 0.0 {
+            val
+        } else {
+            -excess
+        }
+    })
 }
 
 #[pyfunction]

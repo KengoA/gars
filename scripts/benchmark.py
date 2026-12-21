@@ -958,6 +958,16 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
             runs,
         )
 
+    def _gars_expr():
+        sal = genes.sum_lookup(sal_list)
+        pts = genes.sum_lookup(fpts_list)
+        expr = when(sal <= FAN_CAP).then(pts).otherwise(FAN_CAP - sal)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_expr=expr),
+            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            runs,
+        )
+
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_fan_batch),
@@ -1078,6 +1088,7 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
         f"Fantasy NBA Lineup (60 players, 8 slots, unique=True | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (capsule)", _gars_cap),
+            ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
             ("gars (python)", _gars_py),
             ("deap", _deap),

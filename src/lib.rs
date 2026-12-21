@@ -269,6 +269,7 @@ fn order_crossover(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn breed_pop(
     rng: &mut fastrand::Rng,
     pop: &[i64],
@@ -416,7 +417,7 @@ fn run_ga(
         }
     } else if let Some(expr_obj) = fitness_expr {
         Scorer::Expr {
-            expr: expr::Expr::from_py(&expr_obj, slots.len())?,
+            expr: expr::Expr::from_py(&expr_obj, &slots)?,
             par_threshold: parallel_threshold,
         }
     } else if let Some(batch_cb) = fitness_batch {

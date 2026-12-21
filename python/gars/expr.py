@@ -64,12 +64,12 @@ class Expr:
 
     def __eq__(self, other: object) -> Expr:  # type: ignore[override]
         if not isinstance(other, Expr | int | float):
-            return NotImplemented  # type: ignore[return-value]
+            return NotImplemented
         return Expr(("eq", self.node, _coerce(other)))
 
     def __ne__(self, other: object) -> Expr:  # type: ignore[override]
         if not isinstance(other, Expr | int | float):
-            return NotImplemented  # type: ignore[return-value]
+            return NotImplemented
         return Expr(("ne", self.node, _coerce(other)))
 
     def __and__(self, other: Expr | int | float) -> Expr:
@@ -134,6 +134,9 @@ class _GenesNamespace:
     def dot_nz(self, weights: Sequence[float]) -> Expr:
         return DotNz(weights)
 
+    def sum_lookup(self, table: Sequence[float]) -> Expr:
+        return SumLookup(table)
+
 
 class _PairNamespace:
     """Polars-style namespace for pairwise `(i, j)` gene expressions."""
@@ -169,6 +172,10 @@ def Dot(weights: Sequence[float]) -> Expr:
 
 def DotNz(weights: Sequence[float]) -> Expr:
     return Expr(("dot_nz", [float(w) for w in weights]))
+
+
+def SumLookup(table: Sequence[float]) -> Expr:
+    return Expr(("sum_lookup", [float(v) for v in table]))
 
 
 def Abs(value: Expr | int | float) -> Expr:
