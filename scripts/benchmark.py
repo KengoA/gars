@@ -14,6 +14,7 @@ from gars import (
     GAConfig,
     MixedConfig,
     MixedGA,
+    ParetoResult,
     Sin,
     genes,
     pair,
@@ -1344,12 +1345,10 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
         zdt1_expr = [-f1, -f2]
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit_multi(objectives_expr=zdt1_expr),
-            lambda: float(
-                len(
-                    ContinuousGA(bounds, rc)
-                    .fit_multi(objectives_expr=zdt1_expr)
-                    .pareto_front[0]
-                )
+            lambda: (
+                ContinuousGA(bounds, rc)
+                .fit_multi(objectives_expr=zdt1_expr)
+                .hypervolume([-1.1, -1.1])
             ),
             runs,
         )
@@ -1357,12 +1356,10 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
     def _gars_batch():
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit_multi(objectives_batch=_zdt1_batch),
-            lambda: float(
-                len(
-                    ContinuousGA(bounds, rc)
-                    .fit_multi(objectives_batch=_zdt1_batch)
-                    .pareto_front[0]
-                )
+            lambda: (
+                ContinuousGA(bounds, rc)
+                .fit_multi(objectives_batch=_zdt1_batch)
+                .hypervolume([-1.1, -1.1])
             ),
             runs,
         )
@@ -1409,7 +1406,12 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
                     if not i.fitness.valid:
                         i.fitness.values = tb.eval(i)
                 pop = tb.sel(pop + off, pn)
-            return float(len(tools.sortNondominated(pop, pn, first_front_only=True)[0]))
+            front = tools.sortNondominated(pop, pn, first_front_only=True)[0]
+            return ParetoResult(
+                population=[[0.0]] * len(front),
+                objectives=[list(i.fitness.values) for i in front],
+                ranks=[0] * len(front),
+            ).hypervolume([-1.1, -1.1])
 
         return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
 
@@ -1428,7 +1430,12 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
         def _once(pn, gn):
             algo = NSGA2(pop_size=pn, eliminate_duplicates=False)
             res = minimize(Zdt1Prob(), algo, ("n_gen", gn), verbose=False)
-            return float(len(res.F))
+            return ParetoResult(
+                population=res.X.tolist(),
+                objectives=res.F.tolist(),
+                ranks=[0] * len(res.F),
+                minimize=True,
+            ).hypervolume([1.1, 1.1])
 
         return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
 
@@ -1449,12 +1456,18 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 .size(pn)
                 .limit(rd.Limit.generations(gn))
             )
-            return float(len(eng.run().front))
+            front = eng.run().front
+            objs = [list(f.score) for f in front]
+            return ParetoResult(
+                population=[[0.0]] * len(objs),
+                objectives=objs,
+                ranks=[0] * len(objs),
+            ).hypervolume([-1.1, -1.1])
 
         return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
 
     _print_table(
-        f"10D ZDT1 NSGA-II (Avg Score = Pareto Front Size | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        f"10D ZDT1 NSGA-II (Avg Score = Hypervolume ref=[1.1, 1.1] | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
@@ -2303,12 +2316,10 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit_multi(
                 objectives_expr=objs, algorithm="nsga3", n_partitions=6
             ),
-            lambda: float(
-                len(
-                    ContinuousGA(bounds, rc)
-                    .fit_multi(objectives_expr=objs, algorithm="nsga3", n_partitions=6)
-                    .pareto_front[0]
-                )
+            lambda: (
+                ContinuousGA(bounds, rc)
+                .fit_multi(objectives_expr=objs, algorithm="nsga3", n_partitions=6)
+                .hypervolume([1.2, 1.2, 1.2, 1.2])
             ),
             runs,
         )
@@ -2318,16 +2329,14 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit_multi(
                 objectives_batch=_dtlz2_batch, algorithm="nsga3", n_partitions=6
             ),
-            lambda: float(
-                len(
-                    ContinuousGA(bounds, rc)
-                    .fit_multi(
-                        objectives_batch=_dtlz2_batch,
-                        algorithm="nsga3",
-                        n_partitions=6,
-                    )
-                    .pareto_front[0]
+            lambda: (
+                ContinuousGA(bounds, rc)
+                .fit_multi(
+                    objectives_batch=_dtlz2_batch,
+                    algorithm="nsga3",
+                    n_partitions=6,
                 )
+                .hypervolume([1.2, 1.2, 1.2, 1.2])
             ),
             runs,
         )
@@ -2344,18 +2353,171 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
         def _once(pn, gn):
             algo = NSGA3(ref_dirs=ref_dirs, pop_size=max(pn, len(ref_dirs)))
             res = minimize(prob, algo, ("n_gen", gn), verbose=False)
-            return float(len(res.F))
+            return ParetoResult(
+                population=res.X.tolist(),
+                objectives=res.F.tolist(),
+                ranks=[0] * len(res.F),
+                minimize=True,
+            ).hypervolume([1.2, 1.2, 1.2, 1.2])
 
         return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
 
     _print_table(
-        f"4-Obj DTLZ2 NSGA-III (Avg Score = Front Size | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        f"4-Obj DTLZ2 NSGA-III (Avg Score = Hypervolume ref=1.2 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
             ("pymoo", _pymoo),
         ],
     )
+
+
+def run_budget_suite(max_evals: int, runs: int) -> None:
+    """Compare quality & speed at a fixed evaluation budget (max_evals)."""
+    n_dim = 10
+    for prob_name, bounds, expr_fn, batch_fn, title in [
+        (
+            "rastrigin",
+            uniform_bounds(n_dim, -5.12, 5.12),
+            lambda: (
+                10.0 * n_dim
+                + sum(
+                    genes[i] ** 2 - 10.0 * Cos(2.0 * math.pi * genes[i])
+                    for i in range(n_dim)
+                )
+            ),
+            lambda x: (
+                10.0 * n_dim + np.sum(x**2 - 10.0 * np.cos(2.0 * np.pi * x), axis=1)
+            ),
+            f"10D Rastrigin Fixed Budget (min, opt=0 | max_evals={max_evals}, runs={runs})",
+        ),
+        (
+            "rosenbrock",
+            uniform_bounds(n_dim, -5.0, 10.0),
+            lambda: sum(
+                100.0 * (genes[i + 1] - genes[i] ** 2) ** 2 + (1.0 - genes[i]) ** 2
+                for i in range(n_dim - 1)
+            ),
+            lambda x: np.sum(
+                100.0 * (x[:, 1:] - x[:, :-1] ** 2) ** 2 + (1.0 - x[:, :-1]) ** 2,
+                axis=1,
+            ),
+            f"10D Rosenbrock Fixed Budget (min, opt=0 | max_evals={max_evals}, runs={runs})",
+        ),
+    ]:
+        _ = prob_name
+        obj_expr = expr_fn()
+
+        def _gars_ga(b=bounds, e=obj_expr):
+            cfg = ContinuousConfig(
+                n_pop=200,
+                n_gen=max(1, max_evals // 200),
+                n_breed=100,
+                n_mutate=100,
+                n_compound=1,
+                crossover="sbx",
+                mutation="polynomial",
+                minimize=True,
+                max_evals=max_evals,
+            )
+            w = ContinuousConfig(
+                n_pop=20, n_gen=2, n_breed=10, n_mutate=10, minimize=True
+            )
+            return _bench_loop(
+                lambda: ContinuousGA(b, w).fit(fitness_expr=e),
+                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                runs,
+            )
+
+        def _gars_pso(b=bounds, e=obj_expr):
+            cfg = ContinuousConfig(
+                n_pop=40,
+                n_gen=max(1, max_evals // 40),
+                n_compound=1,
+                algorithm="pso",
+                minimize=True,
+                max_evals=max_evals,
+            )
+            w = ContinuousConfig(n_pop=20, n_gen=2, algorithm="pso", minimize=True)
+            return _bench_loop(
+                lambda: ContinuousGA(b, w).fit(fitness_expr=e),
+                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                runs,
+            )
+
+        def _gars_ipop_cmaes(b=bounds, e=obj_expr):
+            cfg = ContinuousConfig(
+                n_pop=20,
+                n_gen=800,
+                n_compound=10,
+                mutation_sigma=0.3,
+                algorithm="cmaes",
+                minimize=True,
+                max_evals=max_evals,
+            )
+            w = ContinuousConfig(n_pop=10, n_gen=2, algorithm="cmaes", minimize=True)
+            return _bench_loop(
+                lambda: ContinuousGA(b, w).fit(fitness_expr=e),
+                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                runs,
+            )
+
+        def _pymoo_ga(b=bounds, fn=batch_fn):
+            from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
+            from pymoo.core.problem import Problem
+            from pymoo.optimize import minimize
+
+            lo = np.array([p[0] for p in b])
+            hi = np.array([p[1] for p in b])
+
+            class Prob(Problem):
+                def __init__(self):
+                    super().__init__(n_var=n_dim, n_obj=1, xl=lo, xu=hi)
+
+                def _evaluate(self, x, out, *args, **kwargs):
+                    out["F"] = fn(x)
+
+            def _once(pn, ev):
+                res = minimize(
+                    Prob(), PymooGA(pop_size=pn), ("n_eval", ev), verbose=False
+                )
+                return float(res.F[0])
+
+            return _bench_loop(
+                lambda: _once(20, 40), lambda: _once(200, max_evals), runs
+            )
+
+        def _pymoo_cmaes(b=bounds, fn=batch_fn):
+            from pymoo.algorithms.soo.nonconvex.cmaes import CMAES
+            from pymoo.core.problem import Problem
+            from pymoo.optimize import minimize
+
+            lo = np.array([p[0] for p in b])
+            hi = np.array([p[1] for p in b])
+
+            class Prob(Problem):
+                def __init__(self):
+                    super().__init__(n_var=n_dim, n_obj=1, xl=lo, xu=hi)
+
+                def _evaluate(self, x, out, *args, **kwargs):
+                    out["F"] = fn(x)
+
+            def _once(ev):
+                res = minimize(Prob(), CMAES(restarts=5), ("n_eval", ev), verbose=False)
+                return float(res.F[0])
+
+            return _bench_loop(lambda: _once(40), lambda: _once(max_evals), runs)
+
+        _print_table(
+            title,
+            [
+                ("gars (ga)", _gars_ga),
+                ("gars (pso)", _gars_pso),
+                ("gars (ipop-cmaes)", _gars_ipop_cmaes),
+                ("pymoo (ga)", _pymoo_ga),
+                ("pymoo (cmaes)", _pymoo_cmaes),
+            ],
+        )
 
 
 def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
@@ -2372,8 +2534,9 @@ def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
             continue
         avg_t = sum(times) / len(times)
         avg_s = sum(scores) / len(scores)
+        score_str = f"{avg_s:>11.3f}" if abs(avg_s) < 10.0 else f"{avg_s:>11.1f}"
         print(
-            f"{name:<18} {avg_t:>10.2f} {min(times):>10.2f} {max(times):>10.2f} {avg_s:>11.1f}"
+            f"{name:<18} {avg_t:>10.2f} {min(times):>10.2f} {max(times):>10.2f} {score_str}"
         )
 
 
@@ -2396,6 +2559,7 @@ def main() -> None:
             "spring",
             "pressure_vessel",
             "dtlz2",
+            "budget",
             "all",
         ],
         default="all",
@@ -2433,6 +2597,8 @@ def main() -> None:
         run_pressure_vessel_suite(args.n_pop, args.n_gen, args.runs)
     if args.problem in ("dtlz2", "all"):
         run_dtlz2_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("budget", "all"):
+        run_budget_suite(args.n_pop * args.n_gen, args.runs)
 
 
 if __name__ == "__main__":

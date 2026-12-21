@@ -27,14 +27,21 @@ uv run --no-sync --with deap --with pymoo --with radiate --with pygad python scr
 | **10D Rosenbrock** (opt `0.0`) | `44.87 ms` (`-32.4`) | `19.06 ms` (`-22.3`) | `51.60 ms` (`-262.9`) | `277.18 ms` (`-71.4`) | `513.41 ms` (`-109.8`) | `394.02 ms` (`-19.6`) |
 | **10D Unit-Ball Constrained** (opt `3.16`) | `18.35 ms` (`3.1`) | `38.97 ms` (`3.2`) | `26.33 ms` (`2.8`) | `197.66 ms` (`3.1`) | `457.08 ms` (`2.9`) | `436.60 ms` (`3.1`) |
 | **Tension/Compression Spring** (4 constr) | `17.50 ms` (`-0.0`) | `24.77 ms` (`-0.0`) | `267.82 ms` (`-0.0`) | — | `851.38 ms` (`-0.0`) | `434.25 ms` (`-0.0`) |
-| **10D ZDT1 NSGA-II** (front size) | `154.17 ms` (`500.0`) | `176.19 ms` (`465.7`) | `74.56 ms` (`11.3`) | `6510.21 ms` (`200.7`) | — | `386.14 ms` (`210.0`) |
-| **4-Obj DTLZ2 NSGA-III** (`n_pop=200`, front size) | `81.05 ms` (`200.0`) | `68.65 ms` (`200.0`) | — | — | — | `272.44 ms` (`84.0`) |
+| **10D ZDT1 NSGA-II** (Hypervolume `ref=[1.1, 1.1]`) | `153.11 ms` (`0.874`) | `176.87 ms` (`0.875`) | `75.39 ms` (`0.491`) | `6521.91 ms` (`0.843`) | — | `385.84 ms` (`0.853`) |
+| **4-Obj DTLZ2 NSGA-III** (`n_pop=200`, HV `ref=1.2`) | `234.17 ms` (`1.617`) | `231.52 ms` (`1.621`) | — | — | — | `284.44 ms` (`1.584`) |
 | **Mixed-Variable Constrained** | `4.64 ms` (`27.5`) | `15.07 ms` (`27.5`) | — | — | `371.26 ms` (`27.4`) | `6228.39 ms` (`27.5`) |
 | **Pressure Vessel** (Mixed 4D, 3 constr) | `13.53 ms` (`-6337.9`) | `27.56 ms` (`-6773.5`) | — | — | `517.18 ms` (`-6921.6`) | `5653.69 ms` (`-6580.0`) |
 
 ### Continuous Solvers (`ga`, `pso`, `cmaes` on `expr`)
 
-| Problem | `gars (ga)` | `gars (pso)` | `gars (cmaes)` |
+| Problem (`n_pop=500, n_gen=32`) | `gars (ga)` | `gars (pso)` | `gars (cmaes)` |
 | --- | ---: | ---: | ---: |
 | **10D Rastrigin** (opt `0.0`) | `30.43 ms` (`-0.0`) | `25.86 ms` (`-23.5`) | `34.01 ms` (`-4.7`) |
 | **10D Rosenbrock** (opt `0.0`) | `44.87 ms` (`-32.4`) | `36.95 ms` (`-25.5`) | `44.03 ms` (`-5.8`) |
+
+### Fixed Evaluation Budget (`max_evals=16,000`, `minimize=True`, opt `0.0`)
+
+| Problem | `gars (ga)` | `gars (pso)` | `gars (ipop-cmaes)` | `pymoo (ga)` | `pymoo (cmaes)` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **10D Rastrigin** | `24.27 ms` (`0.013`) | `23.43 ms` (`4.311`) | `51.66 ms` (`8.955`) | `559.07 ms` (`0.008`) | `931.47 ms` (`4.975`) |
+| **10D Rosenbrock** | `36.47 ms` (`5.130`) | `34.69 ms` (`3.884`) | `60.85 ms` (`0.000`) | `555.57 ms` (`6.413`) | `1109.92 ms` (`0.000`) |

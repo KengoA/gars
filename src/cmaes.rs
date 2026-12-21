@@ -95,23 +95,8 @@ pub(crate) fn run_cmaes(
     initial_population: Option<Vec<Vec<f64>>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let n = bounds.len();
-    let lambda = n_pop.max(4);
-    let mu = (lambda / 2).max(1);
-
-    // Log-linear recombination weights.
-    let raw_w: Vec<f64> = (0..mu)
-        .map(|i| ((mu as f64 + 0.5).ln() - ((i + 1) as f64).ln()).max(0.0))
-        .collect();
-    let w_sum: f64 = raw_w.iter().sum();
-    let weights: Vec<f64> = raw_w.iter().map(|&w| w / w_sum).collect();
-    let mu_eff = 1.0 / weights.iter().map(|&w| w * w).sum::<f64>();
-
+    let base_lambda = n_pop.max(4);
     let nf = n as f64;
-    let c_sigma = (mu_eff + 2.0) / (nf + mu_eff + 5.0);
-    let d_sigma = 1.0 + 2.0 * (((mu_eff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + c_sigma;
-    let c_c = (4.0 + mu_eff / nf) / (nf + 4.0 + 2.0 * mu_eff / nf);
-    let c_1 = 2.0 / ((nf + 1.3).powi(2) + mu_eff);
-    let c_mu = (2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0).powi(2) + mu_eff)).min(1.0 - c_1);
     let chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
 
     let mut rng = crate::make_rng(seed);
@@ -147,14 +132,34 @@ pub(crate) fn run_cmaes(
     let mut best_overall_score = f64::NEG_INFINITY;
     let mut best_overall_cv = 0.0f64;
 
-    let mut last_pop = vec![0.0f64; lambda * n];
-    let mut last_scores = vec![0.0f64; lambda];
-    let mut last_cvs = vec![0.0f64; lambda];
+    let mut last_pop = vec![0.0f64; base_lambda * n];
+    let mut last_scores = vec![0.0f64; base_lambda];
+    let mut last_cvs = vec![0.0f64; base_lambda];
 
     let total_gens = n_compound * n_gen;
     let mut g_total = 0usize;
 
-    'outer: for _round in 0..n_compound {
+    'outer: for round in 0..n_compound {
+        let lambda = base_lambda.saturating_mul(1usize << round.min(6)).min(1024);
+        let mu = (lambda / 2).max(1);
+        let raw_w: Vec<f64> = (0..mu)
+            .map(|i| ((mu as f64 + 0.5).ln() - ((i + 1) as f64).ln()).max(0.0))
+            .collect();
+        let w_sum: f64 = raw_w.iter().sum();
+        let weights: Vec<f64> = raw_w.iter().map(|&w| w / w_sum).collect();
+        let mu_eff = 1.0 / weights.iter().map(|&w| w * w).sum::<f64>();
+        let c_sigma = (mu_eff + 2.0) / (nf + mu_eff + 5.0);
+        let d_sigma = 1.0 + 2.0 * (((mu_eff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + c_sigma;
+        let c_c = (4.0 + mu_eff / nf) / (nf + 4.0 + 2.0 * mu_eff / nf);
+        let c_1 = 2.0 / ((nf + 1.3).powi(2) + mu_eff);
+        let c_mu =
+            (2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0).powi(2) + mu_eff)).min(1.0 - c_1);
+
+        if round > 0 {
+            for (j, &(lo, hi)) in bounds.iter().enumerate() {
+                mean[j] = lo + rng.f64() * (hi - lo);
+            }
+        }
         let mut sigma = init_sigma;
         let mut p_sigma = vec![0.0f64; n];
         let mut p_c = vec![0.0f64; n];
@@ -299,6 +304,9 @@ pub(crate) fn run_cmaes(
             // Update step-size sigma.
             sigma =
                 (sigma * ((c_sigma / d_sigma) * (ps_norm / chi_n - 1.0)).exp()).clamp(1e-12, 1e6);
+            if sigma <= 1e-12 {
+                break;
+            }
 
             // Eigendecompose C periodically (every max(1, n/10) gens).
             let eigen_freq = (n / 10).max(1);
@@ -318,11 +326,7 @@ pub(crate) fn run_cmaes(
                 }
             }
         }
-        // Re-center next restart on best_overall_ind if restarting, else done.
-        if total_gens > 0 {
-            mean = best_overall_ind.clone();
-        }
-        let _ = parallel_threshold;
+        let _ = (total_gens, parallel_threshold);
     }
 
     // Ensure best_overall_ind is present in final population.
