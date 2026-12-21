@@ -136,6 +136,45 @@ fn make_rng(seed: Option<u64>) -> fastrand::Rng {
     }
 }
 
+fn fill_random_individual(
+    rng: &mut fastrand::Rng,
+    slots: &[Vec<i64>],
+    unique: bool,
+    slot: &mut [i64],
+) {
+    if !unique {
+        for (j, cands) in slots.iter().enumerate() {
+            slot[j] = cands[rng.usize(..cands.len())];
+        }
+        return;
+    }
+
+    let mut avail = Vec::new();
+    loop {
+        let mut ok = true;
+        for (j, cands) in slots.iter().enumerate() {
+            let mut picked = cands[rng.usize(..cands.len())];
+            if slot[..j].contains(&picked) {
+                avail.clear();
+                for &v in cands {
+                    if !slot[..j].contains(&v) {
+                        avail.push(v);
+                    }
+                }
+                if avail.is_empty() {
+                    ok = false;
+                    break;
+                }
+                picked = avail[rng.usize(..avail.len())];
+            }
+            slot[j] = picked;
+        }
+        if ok {
+            break;
+        }
+    }
+}
+
 fn create_random_pop(
     rng: &mut fastrand::Rng,
     slots: &[Vec<i64>],
@@ -147,38 +186,14 @@ fn create_random_pop(
     let mut pop = vec![0i64; n_pop * n_genes];
     if n_pop >= par_threshold {
         pop.par_chunks_exact_mut(n_genes)
-            .for_each_init(fastrand::Rng::new, |trng, slot| loop {
-                let mut ok = true;
-                for (j, cands) in slots.iter().enumerate() {
-                    let picked = cands[trng.usize(..cands.len())];
-                    if unique && slot[..j].contains(&picked) {
-                        ok = false;
-                        break;
-                    }
-                    slot[j] = picked;
-                }
-                if ok {
-                    break;
-                }
+            .for_each_init(fastrand::Rng::new, |trng, slot| {
+                fill_random_individual(trng, slots, unique, slot);
             });
         return pop;
     }
 
     for slot in pop.chunks_exact_mut(n_genes) {
-        loop {
-            let mut ok = true;
-            for (j, cands) in slots.iter().enumerate() {
-                let picked = cands[rng.usize(..cands.len())];
-                if unique && slot[..j].contains(&picked) {
-                    ok = false;
-                    break;
-                }
-                slot[j] = picked;
-            }
-            if ok {
-                break;
-            }
-        }
+        fill_random_individual(rng, slots, unique, slot);
     }
     pop
 }
