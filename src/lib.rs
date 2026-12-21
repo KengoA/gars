@@ -35,7 +35,7 @@ enum Scorer<'py> {
         user_data: usize,
     },
     Expr {
-        expr: expr::Expr,
+        expr: expr::CompiledExpr,
         par_threshold: usize,
     },
     Batch(Bound<'py, PyAny>),
@@ -417,7 +417,7 @@ fn run_ga(
         }
     } else if let Some(expr_obj) = fitness_expr {
         Scorer::Expr {
-            expr: expr::Expr::from_py(&expr_obj, &slots)?,
+            expr: expr::CompiledExpr::from_py(&expr_obj, &slots)?,
             par_threshold: parallel_threshold,
         }
     } else if let Some(batch_cb) = fitness_batch {

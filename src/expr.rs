@@ -26,14 +26,19 @@ pub enum PairExpr {
     Where(Box<PairExpr>, Box<PairExpr>, Box<PairExpr>),
 }
 
-#[derive(Clone, Debug)]
-pub enum Expr {
-    Const(f64),
-    Gene(usize),
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reduction {
     Sum,
     Dot(Vec<f64>),
     DotNz(Vec<f64>),
     SumLookup(Vec<f64>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Const(f64),
+    Gene(usize),
+    Reduction(usize),
     Neg(Box<Expr>),
     Abs(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
@@ -172,8 +177,98 @@ impl PairExpr {
     }
 }
 
-impl Expr {
+#[derive(Clone, Debug)]
+pub struct CompiledExpr {
+    reductions: Vec<Reduction>,
+    root: Expr,
+}
+
+impl CompiledExpr {
+    fn intern_reduction(reductions: &mut Vec<Reduction>, red: Reduction) -> usize {
+        if let Some(pos) = reductions.iter().position(|r| *r == red) {
+            pos
+        } else {
+            reductions.push(red);
+            reductions.len() - 1
+        }
+    }
+
     pub fn from_py(obj: &Bound<'_, PyAny>, slots: &[Vec<i64>]) -> PyResult<Self> {
+        let mut reductions = Vec::new();
+        let root = Expr::from_py(obj, slots, &mut reductions)?;
+        Ok(Self { reductions, root })
+    }
+
+    #[inline]
+    pub fn eval(&self, ind: &[i64]) -> f64 {
+        if self.reductions.is_empty() {
+            return self.root.eval(ind, &[]);
+        }
+        let mut stack_regs = [0.0f64; 16];
+        let mut heap_regs;
+        let regs: &mut [f64] = if self.reductions.len() <= stack_regs.len() {
+            &mut stack_regs[..self.reductions.len()]
+        } else {
+            heap_regs = vec![0.0f64; self.reductions.len()];
+            &mut heap_regs
+        };
+
+        match self.reductions.as_slice() {
+            [Reduction::SumLookup(t0), Reduction::SumLookup(t1)] => {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                for &g in ind {
+                    let idx = g as usize;
+                    s0 += unsafe { *t0.get_unchecked(idx) };
+                    s1 += unsafe { *t1.get_unchecked(idx) };
+                }
+                regs[0] = s0;
+                regs[1] = s1;
+            }
+            [Reduction::DotNz(w0), Reduction::DotNz(w1)] => {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                for (j, &g) in ind.iter().enumerate() {
+                    if g != 0 {
+                        s0 += w0[j];
+                        s1 += w1[j];
+                    }
+                }
+                regs[0] = s0;
+                regs[1] = s1;
+            }
+            _ => {
+                for (j, &g) in ind.iter().enumerate() {
+                    let gf = g as f64;
+                    let gu = g as usize;
+                    for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
+                        match r {
+                            Reduction::Sum => *reg += gf,
+                            Reduction::Dot(w) => *reg += gf * w[j],
+                            Reduction::DotNz(w) => {
+                                if g != 0 {
+                                    *reg += w[j];
+                                }
+                            }
+                            Reduction::SumLookup(t) => {
+                                *reg += unsafe { *t.get_unchecked(gu) };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.root.eval(ind, regs)
+    }
+}
+
+impl Expr {
+    fn from_py(
+        obj: &Bound<'_, PyAny>,
+        slots: &[Vec<i64>],
+        reductions: &mut Vec<Reduction>,
+    ) -> PyResult<Self> {
         let n_genes = slots.len();
         let t = obj.cast::<PyTuple>()?;
         if t.is_empty() {
@@ -197,7 +292,8 @@ impl Expr {
             }
             "sum" => {
                 check_len(t, 1, &op)?;
-                Ok(Self::Sum)
+                let idx = CompiledExpr::intern_reduction(reductions, Reduction::Sum);
+                Ok(Self::Reduction(idx))
             }
             "dot" | "dot_nz" => {
                 check_len(t, 2, &op)?;
@@ -208,11 +304,13 @@ impl Expr {
                         weights.len()
                     )));
                 }
-                Ok(if op == "dot" {
-                    Self::Dot(weights)
+                let red = if op == "dot" {
+                    Reduction::Dot(weights)
                 } else {
-                    Self::DotNz(weights)
-                })
+                    Reduction::DotNz(weights)
+                };
+                let idx = CompiledExpr::intern_reduction(reductions, red);
+                Ok(Self::Reduction(idx))
             }
             "sum_lookup" => {
                 check_len(t, 2, &op)?;
@@ -227,11 +325,12 @@ impl Expr {
                         }
                     }
                 }
-                Ok(Self::SumLookup(table))
+                let idx = CompiledExpr::intern_reduction(reductions, Reduction::SumLookup(table));
+                Ok(Self::Reduction(idx))
             }
             "neg" | "abs" => {
                 check_len(t, 2, &op)?;
-                let a = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
+                let a = Box::new(Self::from_py(&t.get_item(1)?, slots, reductions)?);
                 Ok(if op == "neg" {
                     Self::Neg(a)
                 } else {
@@ -241,8 +340,8 @@ impl Expr {
             "add" | "sub" | "mul" | "div" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq"
             | "ne" => {
                 check_len(t, 3, &op)?;
-                let a = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
-                let b = Box::new(Self::from_py(&t.get_item(2)?, slots)?);
+                let a = Box::new(Self::from_py(&t.get_item(1)?, slots, reductions)?);
+                let b = Box::new(Self::from_py(&t.get_item(2)?, slots, reductions)?);
                 Ok(match op.as_str() {
                     "add" => Self::Add(a, b),
                     "sub" => Self::Sub(a, b),
@@ -260,9 +359,9 @@ impl Expr {
             }
             "where" => {
                 check_len(t, 4, &op)?;
-                let c = Box::new(Self::from_py(&t.get_item(1)?, slots)?);
-                let a = Box::new(Self::from_py(&t.get_item(2)?, slots)?);
-                let b = Box::new(Self::from_py(&t.get_item(3)?, slots)?);
+                let c = Box::new(Self::from_py(&t.get_item(1)?, slots, reductions)?);
+                let a = Box::new(Self::from_py(&t.get_item(2)?, slots, reductions)?);
+                let b = Box::new(Self::from_py(&t.get_item(3)?, slots, reductions)?);
                 Ok(Self::Where(c, a, b))
             }
             "pairwise_sum" => {
@@ -275,44 +374,37 @@ impl Expr {
     }
 
     #[inline]
-    pub fn eval(&self, ind: &[i64]) -> f64 {
+    fn eval(&self, ind: &[i64], regs: &[f64]) -> f64 {
         match self {
             Self::Const(v) => *v,
             Self::Gene(idx) => ind[*idx] as f64,
-            Self::Sum => ind.iter().map(|&g| g as f64).sum(),
-            Self::Dot(w) => ind.iter().zip(w).map(|(&g, &wi)| (g as f64) * wi).sum(),
-            Self::DotNz(w) => ind
-                .iter()
-                .zip(w)
-                .filter_map(|(&g, &wi)| if g != 0 { Some(wi) } else { None })
-                .sum(),
-            Self::SumLookup(table) => ind.iter().map(|&g| table[g as usize]).sum(),
-            Self::Neg(a) => -a.eval(ind),
-            Self::Abs(a) => a.eval(ind).abs(),
-            Self::Add(a, b) => a.eval(ind) + b.eval(ind),
-            Self::Sub(a, b) => a.eval(ind) - b.eval(ind),
-            Self::Mul(a, b) => a.eval(ind) * b.eval(ind),
+            Self::Reduction(idx) => regs[*idx],
+            Self::Neg(a) => -a.eval(ind, regs),
+            Self::Abs(a) => a.eval(ind, regs).abs(),
+            Self::Add(a, b) => a.eval(ind, regs) + b.eval(ind, regs),
+            Self::Sub(a, b) => a.eval(ind, regs) - b.eval(ind, regs),
+            Self::Mul(a, b) => a.eval(ind, regs) * b.eval(ind, regs),
             Self::Div(a, b) => {
-                let d = b.eval(ind);
+                let d = b.eval(ind, regs);
                 if d == 0.0 {
                     0.0
                 } else {
-                    a.eval(ind) / d
+                    a.eval(ind, regs) / d
                 }
             }
-            Self::Min(a, b) => a.eval(ind).min(b.eval(ind)),
-            Self::Max(a, b) => a.eval(ind).max(b.eval(ind)),
-            Self::Lt(a, b) => f64::from(a.eval(ind) < b.eval(ind)),
-            Self::Le(a, b) => f64::from(a.eval(ind) <= b.eval(ind)),
-            Self::Gt(a, b) => f64::from(a.eval(ind) > b.eval(ind)),
-            Self::Ge(a, b) => f64::from(a.eval(ind) >= b.eval(ind)),
-            Self::Eq(a, b) => f64::from(a.eval(ind) == b.eval(ind)),
-            Self::Ne(a, b) => f64::from(a.eval(ind) != b.eval(ind)),
+            Self::Min(a, b) => a.eval(ind, regs).min(b.eval(ind, regs)),
+            Self::Max(a, b) => a.eval(ind, regs).max(b.eval(ind, regs)),
+            Self::Lt(a, b) => f64::from(a.eval(ind, regs) < b.eval(ind, regs)),
+            Self::Le(a, b) => f64::from(a.eval(ind, regs) <= b.eval(ind, regs)),
+            Self::Gt(a, b) => f64::from(a.eval(ind, regs) > b.eval(ind, regs)),
+            Self::Ge(a, b) => f64::from(a.eval(ind, regs) >= b.eval(ind, regs)),
+            Self::Eq(a, b) => f64::from(a.eval(ind, regs) == b.eval(ind, regs)),
+            Self::Ne(a, b) => f64::from(a.eval(ind, regs) != b.eval(ind, regs)),
             Self::Where(c, a, b) => {
-                if c.eval(ind) != 0.0 {
-                    a.eval(ind)
+                if c.eval(ind, regs) != 0.0 {
+                    a.eval(ind, regs)
                 } else {
-                    b.eval(ind)
+                    b.eval(ind, regs)
                 }
             }
             Self::PairwiseSum(p) => {
