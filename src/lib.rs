@@ -1165,5 +1165,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nsga2::run_discrete_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(nsga2::run_continuous_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(mixed::run_mixed_nsga2, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::compute_hypervolume, m)?)?;
     Ok(())
 }

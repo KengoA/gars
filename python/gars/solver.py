@@ -9,6 +9,7 @@ from gars._core import (
     ContinuousSession,
     GASession,
     MixedSession,
+    compute_hypervolume,
     run_continuous_nsga2,
     run_discrete_nsga2,
     run_ga,
@@ -66,15 +67,7 @@ class ParetoResult(Generic[T]):
             raise ValueError(
                 f"ref_point length ({len(ref_point)}) must match objective count ({m})"
             )
-        ref = [-float(r) if self.minimize else float(r) for r in ref_point]
-        pts: list[list[float]] = []
-        for row in objs:
-            shifted = [
-                (-row[k] if self.minimize else row[k]) - ref[k] for k in range(m)
-            ]
-            if all(v > 0.0 for v in shifted):
-                pts.append(shifted)
-        return _hv_recursive(pts, m)
+        return compute_hypervolume(objs, list(map(float, ref_point)), self.minimize)
 
     def igd(self, reference_front: Sequence[Sequence[float]]) -> float:
         """Compute Inverted Generational Distance to ``reference_front``."""
@@ -119,32 +112,6 @@ class ParetoResult(Generic[T]):
                 best_util = util
                 best_idx = i
         return inds[best_idx], objs[best_idx]
-
-
-def _hv_recursive(pts: list[list[float]], m: int) -> float:
-    if not pts:
-        return 0.0
-    if m == 1:
-        return max(p[0] for p in pts)
-    if m == 2:
-        pts_sorted = sorted(pts, key=lambda p: p[0], reverse=True)
-        hv = 0.0
-        max_y = 0.0
-        for p in pts_sorted:
-            x, y = p[0], p[1]
-            if y > max_y:
-                hv += x * (y - max_y)
-                max_y = y
-        return hv
-    pts_sorted = sorted(pts, key=lambda p: p[m - 1])
-    hv = 0.0
-    prev_z = 0.0
-    for i, p in enumerate(pts_sorted):
-        dz = p[m - 1] - prev_z
-        if dz > 0.0:
-            hv += dz * _hv_recursive(pts_sorted[i:], m - 1)
-            prev_z = p[m - 1]
-    return hv
 
 
 def _adapt_evaluate_args(

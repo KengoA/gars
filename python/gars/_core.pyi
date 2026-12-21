@@ -370,3 +370,8 @@ def run_mixed_nsga2(
 ) -> tuple[
     list[list[int | float]], list[list[float]], list[int], list[float] | None
 ]: ...
+def compute_hypervolume(
+    objs: list[list[float]],
+    ref_point: list[float],
+    minimize: bool = False,
+) -> float: ...

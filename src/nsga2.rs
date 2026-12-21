@@ -823,3 +823,76 @@ pub fn run_continuous_nsga2(
     let individuals: Vec<Vec<f64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
     Ok((individuals, objs, ranks, constraint_scorer.map(|_| cvs)))
 }
+
+fn hv_recursive(pts: &mut [&[f64]], m: usize) -> f64 {
+    if pts.is_empty() {
+        return 0.0;
+    }
+    if m == 1 {
+        return pts.iter().map(|p| p[0]).fold(0.0_f64, f64::max);
+    }
+    if m == 2 {
+        pts.sort_unstable_by(|a, b| b[0].total_cmp(&a[0]));
+        let mut hv = 0.0;
+        let mut max_y = 0.0;
+        for p in pts.iter() {
+            if p[1] > max_y {
+                hv += p[0] * (p[1] - max_y);
+                max_y = p[1];
+            }
+        }
+        return hv;
+    }
+    pts.sort_unstable_by(|a, b| a[m - 1].total_cmp(&b[m - 1]));
+    let mut hv = 0.0;
+    let mut prev_z = 0.0;
+    for i in 0..pts.len() {
+        let z = pts[i][m - 1];
+        let dz = z - prev_z;
+        if dz > 0.0 {
+            let mut sub: Vec<&[f64]> = pts[i..].to_vec();
+            hv += dz * hv_recursive(&mut sub, m - 1);
+            prev_z = z;
+        }
+    }
+    hv
+}
+
+#[pyfunction]
+pub fn compute_hypervolume(
+    objs: Vec<Vec<f64>>,
+    ref_point: Vec<f64>,
+    minimize: bool,
+) -> PyResult<f64> {
+    if objs.is_empty() {
+        return Ok(0.0);
+    }
+    let m = objs[0].len();
+    if ref_point.len() != m {
+        return Err(PyValueError::new_err(format!(
+            "ref_point length ({}) must match objective count ({m})",
+            ref_point.len()
+        )));
+    }
+    let r: Vec<f64> = ref_point
+        .iter()
+        .map(|&v| if minimize { -v } else { v })
+        .collect();
+    let shifted: Vec<Vec<f64>> = objs
+        .iter()
+        .filter_map(|row| {
+            let s: Vec<f64> = row
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| (if minimize { -v } else { v }) - r[k])
+                .collect();
+            if s.iter().all(|&v| v > 0.0) {
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut refs: Vec<&[f64]> = shifted.iter().map(|v| v.as_slice()).collect();
+    Ok(hv_recursive(&mut refs, m))
+}
