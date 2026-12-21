@@ -17,22 +17,44 @@ from gars.expr import (
     PairwiseSum,
     Sum,
     SumLookup,
+    TourLookup,
     Where,
     genes,
     lit,
     pair,
     when,
 )
-from gars.solver import GA, GAConfig, GAResult, uniform_slots
+from gars.solver import (
+    GA,
+    ContinuousConfig,
+    ContinuousGA,
+    ContinuousResult,
+    DiscreteConfig,
+    DiscreteGA,
+    DiscreteResult,
+    GAConfig,
+    GAResult,
+    ParetoResult,
+    uniform_bounds,
+    uniform_slots,
+)
 
 __version__ = "0.4.0"
 
 __all__ = [
+    "ContinuousConfig",
+    "ContinuousGA",
+    "ContinuousResult",
+    "DiscreteConfig",
+    "DiscreteGA",
+    "DiscreteResult",
     "GA",
     "GAConfig",
     "GAResult",
     "GASession",
+    "ParetoResult",
     "__version__",
+    "uniform_bounds",
     "uniform_slots",
     "Expr",
     "Abs",
@@ -49,6 +71,7 @@ __all__ = [
     "PairwiseSum",
     "Sum",
     "SumLookup",
+    "TourLookup",
     "Where",
     "genes",
     "lit",

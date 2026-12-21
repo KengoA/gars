@@ -7,9 +7,12 @@ import time
 import numpy as np
 from gars import (
     GA,
+    ContinuousConfig,
+    ContinuousGA,
     GAConfig,
     genes,
     pair,
+    uniform_bounds,
     uniform_slots,
     when,
 )
@@ -810,6 +813,14 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
             runs,
         )
 
+    def _gars_expr():
+        expr = -genes.tour_lookup(dist_list)
+        return _bench_loop(
+            lambda: GA(slots, w_mc).fit(fitness_expr=expr),
+            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            runs,
+        )
+
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_tsp_batch),
@@ -906,6 +917,7 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
         f"TSP (N={TSP_N} cities, unique=True | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (capsule)", _gars_cap),
+            ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
             ("gars (python)", _gars_py),
             ("radiate", _radiate),
@@ -1098,6 +1110,209 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
     )
 
 
+def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
+    n_dim = 10
+    bounds = uniform_bounds(n_dim, -5.12, 5.12)
+    rc = ContinuousConfig(
+        n_pop=n_pop,
+        n_gen=n_gen,
+        n_breed=n_pop // 2,
+        n_mutate=n_pop // 2,
+        n_compound=1,
+        crossover="sbx",
+        mutation_sigma=0.05,
+    )
+    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+
+    def _rastrigin_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        vals = 10.0 * n_dim + np.sum(arr**2 - 10.0 * np.cos(2.0 * np.pi * arr), axis=1)
+        return (-vals).tolist()
+
+    def _gars_batch():
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_rc).fit(fitness_batch=_rastrigin_batch),
+            lambda: (
+                ContinuousGA(bounds, rc).fit(fitness_batch=_rastrigin_batch).best_score
+            ),
+            runs,
+        )
+
+    def _deap():
+        from deap import base, creator, tools
+
+        if not hasattr(creator, "RastFit"):
+            creator.create("RastFit", base.Fitness, weights=(1.0,))
+            creator.create("RastInd", list, fitness=creator.RastFit)
+        tb = base.Toolbox()
+        tb.register("attr", random.uniform, -5.12, 5.12)
+        tb.register("ind", tools.initRepeat, creator.RastInd, tb.attr, n_dim)
+        tb.register("pop", tools.initRepeat, list, tb.ind)
+        tb.register("eval", lambda ind: (float(_rastrigin_batch([ind])[0]),))
+        tb.register(
+            "mate", tools.cxSimulatedBinaryBounded, low=-5.12, up=5.12, eta=15.0
+        )
+        tb.register("mut", tools.mutGaussian, mu=0.0, sigma=0.512, indpb=1 / n_dim)
+        tb.register("sel", tools.selTournament, tournsize=3)
+
+        def _once(pn, gn):
+            pop = tb.pop(n=pn)
+            for i in pop:
+                i.fitness.values = tb.eval(i)
+            for _ in range(gn):
+                off = [tb.clone(i) for i in tb.sel(pop, len(pop))]
+                for c1, c2 in zip(off[::2], off[1::2]):
+                    if random.random() < 0.7:
+                        tb.mate(c1, c2)
+                        del c1.fitness.values, c2.fitness.values
+                for m in off:
+                    if random.random() < 0.3:
+                        tb.mut(m)
+                        del m.fitness.values
+                for i in off:
+                    if not i.fitness.valid:
+                        i.fitness.values = tb.eval(i)
+                pop = off
+            return max(i.fitness.values[0] for i in pop)
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pymoo():
+        from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
+        from pymoo.core.problem import Problem
+        from pymoo.optimize import minimize
+
+        class RastProb(Problem):
+            def __init__(self):
+                super().__init__(n_var=n_dim, n_obj=1, xl=-5.12, xu=5.12)
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = -np.asarray(_rastrigin_batch(x), dtype=float)
+
+        def _once(pn, gn):
+            algo = PymooGA(pop_size=pn, eliminate_duplicates=False)
+            return float(-minimize(RastProb(), algo, ("n_gen", gn), verbose=False).F[0])
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    _print_table(
+        f"10D Rastrigin (continuous, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        [
+            ("gars (batch)", _gars_batch),
+            ("deap", _deap),
+            ("pymoo", _pymoo),
+        ],
+    )
+
+
+def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
+    n_dim = 10
+    bounds = uniform_bounds(n_dim, 0.0, 1.0)
+    rc = ContinuousConfig(
+        n_pop=n_pop,
+        n_gen=n_gen,
+        n_breed=n_pop // 2,
+        n_mutate=n_pop // 2,
+        crossover="sbx",
+        mutation_sigma=0.05,
+    )
+    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10)
+
+    def _zdt1_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        f1 = arr[:, 0]
+        g = 1.0 + 9.0 * np.mean(arr[:, 1:], axis=1)
+        f2 = g * (1.0 - np.sqrt(f1 / g))
+        return np.column_stack([-f1, -f2]).tolist()
+
+    def _gars_batch():
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_rc).fit_multi(objectives_batch=_zdt1_batch),
+            lambda: float(
+                len(
+                    ContinuousGA(bounds, rc)
+                    .fit_multi(objectives_batch=_zdt1_batch)
+                    .pareto_front[0]
+                )
+            ),
+            runs,
+        )
+
+    def _deap():
+        from deap import base, creator, tools
+
+        if not hasattr(creator, "ZdtFit"):
+            creator.create("ZdtFit", base.Fitness, weights=(1.0, 1.0))
+            creator.create("ZdtInd", list, fitness=creator.ZdtFit)
+        tb = base.Toolbox()
+        tb.register("attr", random.uniform, 0.0, 1.0)
+        tb.register("ind", tools.initRepeat, creator.ZdtInd, tb.attr, n_dim)
+        tb.register("pop", tools.initRepeat, list, tb.ind)
+        tb.register("eval", lambda ind: tuple(_zdt1_batch([ind])[0]))
+        tb.register("mate", tools.cxSimulatedBinaryBounded, low=0.0, up=1.0, eta=15.0)
+        tb.register(
+            "mut",
+            tools.mutPolynomialBounded,
+            low=0.0,
+            up=1.0,
+            eta=20.0,
+            indpb=1 / n_dim,
+        )
+        tb.register("sel", tools.selNSGA2)
+
+        def _once(pn, gn):
+            pop = tb.pop(n=pn)
+            for i in pop:
+                i.fitness.values = tb.eval(i)
+            pop = tb.sel(pop, pn)
+            for _ in range(gn):
+                off = tools.selTournamentDCD(pop, len(pop))
+                off = [tb.clone(i) for i in off]
+                for c1, c2 in zip(off[::2], off[1::2]):
+                    if random.random() < 0.7:
+                        tb.mate(c1, c2)
+                        del c1.fitness.values, c2.fitness.values
+                for m in off:
+                    if random.random() < 0.3:
+                        tb.mut(m)
+                        del m.fitness.values
+                for i in off:
+                    if not i.fitness.valid:
+                        i.fitness.values = tb.eval(i)
+                pop = tb.sel(pop + off, pn)
+            return float(len(tools.sortNondominated(pop, pn, first_front_only=True)[0]))
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    def _pymoo():
+        from pymoo.algorithms.moo.nsga2 import NSGA2
+        from pymoo.core.problem import Problem
+        from pymoo.optimize import minimize
+
+        class Zdt1Prob(Problem):
+            def __init__(self):
+                super().__init__(n_var=n_dim, n_obj=2, xl=0.0, xu=1.0)
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = -np.asarray(_zdt1_batch(x), dtype=float)
+
+        def _once(pn, gn):
+            algo = NSGA2(pop_size=pn, eliminate_duplicates=False)
+            res = minimize(Zdt1Prob(), algo, ("n_gen", gn), verbose=False)
+            return float(len(res.F))
+
+        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+
+    _print_table(
+        f"10D ZDT1 NSGA-II (Avg Score = Pareto Front Size | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
+        [
+            ("gars (batch)", _gars_batch),
+            ("deap", _deap),
+            ("pymoo", _pymoo),
+        ],
+    )
+
+
 def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
     print(f"\n=== {title} ===")
     print(
@@ -1121,7 +1336,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark gars vs Python GA solvers")
     parser.add_argument(
         "--problem",
-        choices=["sum", "knapsack", "nqueens", "mkp", "tsp", "fantasy", "all"],
+        choices=[
+            "sum",
+            "knapsack",
+            "nqueens",
+            "mkp",
+            "tsp",
+            "fantasy",
+            "rastrigin",
+            "zdt1",
+            "all",
+        ],
         default="all",
     )
     parser.add_argument("--n-pop", type=int, default=1000)
@@ -1141,6 +1366,10 @@ def main() -> None:
         run_tsp_suite(args.n_pop, args.n_gen, args.runs)
     if args.problem in ("fantasy", "all"):
         run_fantasy_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("rastrigin", "all"):
+        run_rastrigin_suite(args.n_pop, args.n_gen, args.runs)
+    if args.problem in ("zdt1", "all"):
+        run_zdt1_suite(args.n_pop, args.n_gen, args.runs)
 
 
 if __name__ == "__main__":

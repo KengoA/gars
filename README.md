@@ -2,7 +2,7 @@
 
 Generic genetic algorithm solver for Python with a Rust (PyO3 + Rayon) backend.
 
-Supports heterogeneous per-slot integer domains (`slots`), optional uniqueness constraints (`unique=True`), and four fitness interfaces: per-individual Python, batched Python (NumPy/PyTorch/JAX), Polars-style Expression IR, and zero-FFI Rust (`PyCapsule`).
+Supports discrete integer (`DiscreteGA` / `GA`) and continuous floating-point (`ContinuousGA`) genomes, heterogeneous per-slot domains (`slots`), uniqueness constraints (`unique=True`), multi-objective NSGA-II (`fit_multi`), and four fitness interfaces: per-individual Python, batched Python (NumPy/PyTorch/JAX), Polars-style Expression IR, and zero-FFI Rust (`PyCapsule`).
 
 ## Installation
 
@@ -68,17 +68,51 @@ res = ga.fit(fitness_batch=lambda pop: score_batch(jnp.asarray(pop)).tolist())
 Evaluates generic math and constraint expressions natively in Rust + Rayon without writing any Rust code, with a Polars-style chained DSL:
 
 ```python
-from gars import GA, GAConfig, genes, pair, uniform_slots, when
+from gars import (
+    ContinuousConfig,
+    ContinuousGA,
+    DiscreteGA,
+    DiscreteConfig,
+    genes,
+    pair,
+    uniform_bounds,
+    uniform_slots,
+    when,
+)
 
 # 0/1 Knapsack
 wt = genes.dot_nz(weights)
 val = genes.dot_nz(values)
 expr = when(wt <= capacity).then(val).otherwise(capacity - wt)
-res = GA(uniform_slots(50, 0, 2), GAConfig(n_pop=1000, n_gen=32)).fit(fitness_expr=expr)
+res = DiscreteGA(uniform_slots(50, 0, 2), DiscreteConfig(n_pop=1000, n_gen=32)).fit(
+    fitness_expr=expr
+)
 
 # N-Queens
 nq = -((pair.gi - pair.gj).abs() == (pair.j - pair.i)).pairwise_sum()
-res = GA(uniform_slots(16, 0, 16), GAConfig(unique=True)).fit(fitness_expr=nq)
+res = DiscreteGA(uniform_slots(16, 0, 16), DiscreteConfig(unique=True)).fit(
+    fitness_expr=nq
+)
+
+# TSP (2D distance matrix)
+tsp = -genes.tour_lookup(dist_matrix)
+res = DiscreteGA(uniform_slots(20, 0, 20), DiscreteConfig(unique=True)).fit(
+    fitness_expr=tsp
+)
+
+# Continuous 10D optimization + early stopping
+res_real = ContinuousGA(
+    uniform_bounds(10, -5.12, 5.12), ContinuousConfig(crossover="sbx")
+).fit(
+    fitness_batch=rastrigin_batch,
+    on_generation=lambda gen, best: best < -1e-6,
+)
+
+# Multi-objective NSGA-II (Pareto front)
+pareto = ContinuousGA(uniform_bounds(10, 0.0, 1.0)).fit_multi(
+    objectives_batch=zdt1_batch
+)
+front_pop, front_objs = pareto.pareto_front
 ```
 
 ### Rust `PyCapsule` callback

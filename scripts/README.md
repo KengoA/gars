@@ -1,6 +1,6 @@
 # Benchmarks
 
-Run all six benchmark suites (`sum`, `knapsack`, `nqueens`, `mkp`, `tsp`, `fantasy`) against `deap`, `pygad`, `pymoo`, and `radiate`:
+Run all eight benchmark suites (`sum`, `knapsack`, `nqueens`, `mkp`, `tsp`, `fantasy`, `rastrigin`, `zdt1`) against `deap`, `pygad`, `pymoo`, and `radiate`:
 
 ```bash
 uv run maturin develop --release -m scripts/bench_capsules/Cargo.toml
@@ -95,3 +95,19 @@ Measured with `n_pop=1000, n_gen=32`, 5 runs with warmup:
 | `deap` (`1.4.4`) | 281.82 | 278.93 | 283.38 | 331.1 |
 | `pygad` (`3.9.2`) | 730.52 | 719.28 | 762.73 | 329.5 |
 | `pymoo` (`0.6.2`) | 945.16 | 872.82 | 1094.33 | 331.2 |
+
+### 7. 10D Rastrigin (continuous, optimal `0.0`, 3 runs)
+
+| Solver | Avg (ms) | Min (ms) | Max (ms) | Avg Score |
+|---|---:|---:|---:|---:|
+| `gars` (`batch`) | **38.72** | 38.32 | 39.03 | **-0.0** |
+| `deap` (`1.4.4`) | 542.56 | 540.37 | 544.40 | -0.4 |
+| `pymoo` (`0.6.2`) | 794.30 | 782.28 | 808.00 | -1.0 |
+
+### 8. 10D ZDT1 NSGA-II (multi-objective, Avg Score = Pareto Front Size, 3 runs)
+
+| Solver | Avg (ms) | Min (ms) | Max (ms) | Avg Score |
+|---|---:|---:|---:|---:|
+| `gars` (`batch`) | **716.01** | 601.87 | 859.43 | **998.7** |
+| `pymoo` (`0.6.2`) | 770.97 | 766.86 | 777.88 | 292.0 |
+| `deap` (`1.4.4`) | 26262.52 | 25741.86 | 27023.62 | 264.0 |

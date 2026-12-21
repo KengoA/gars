@@ -1,27 +1,18 @@
-"""Traveling Salesman Problem (TSP) example using a batched NumPy callback."""
+"""Traveling Salesman Problem (TSP) example using gars Expression IR (no NumPy needed)."""
 
 import random
 
-import numpy as np
-from gars import GA, GAConfig, uniform_slots
+from gars import GA, GAConfig, genes, uniform_slots
 
 
 def main() -> None:
     rng = random.Random(99)
     n_cities = 20
     coords = [(rng.uniform(0, 100), rng.uniform(0, 100)) for _ in range(n_cities)]
-    dist = np.array(
-        [
-            [((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5 for x2, y2 in coords]
-            for x1, y1 in coords
-        ],
-        dtype=float,
-    )
-
-    def score_batch(pop: list[list[int]]) -> list[float]:
-        arr = np.asarray(pop, dtype=int)
-        nxt = np.roll(arr, -1, axis=1)
-        return (-dist[arr, nxt].sum(axis=1)).tolist()
+    dist = [
+        [((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5 for x2, y2 in coords]
+        for x1, y1 in coords
+    ]
 
     ga = GA(
         uniform_slots(n_cities, 0, n_cities),
@@ -35,7 +26,7 @@ def main() -> None:
             seed=42,
         ),
     )
-    res = ga.fit(fitness_batch=score_batch)
+    res = ga.fit(fitness_expr=-genes.tour_lookup(dist))
     print(f"Best tour length ({n_cities} cities): {-res.best_score:.2f}")
     print(f"Tour: {res.best_individual}")
 

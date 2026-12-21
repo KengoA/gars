@@ -1,4 +1,6 @@
 mod expr;
+mod nsga2;
+mod real;
 
 use std::ffi::c_void;
 
@@ -159,7 +161,7 @@ impl OwnedScorer {
     }
 }
 
-fn has_duplicates(slice: &[i64]) -> bool {
+pub(crate) fn has_duplicates(slice: &[i64]) -> bool {
     for (i, &v) in slice.iter().enumerate() {
         if slice[..i].contains(&v) {
             return true;
@@ -168,7 +170,7 @@ fn has_duplicates(slice: &[i64]) -> bool {
     false
 }
 
-fn make_rng(seed: Option<u64>) -> fastrand::Rng {
+pub(crate) fn make_rng(seed: Option<u64>) -> fastrand::Rng {
     match seed {
         Some(s) => fastrand::Rng::with_seed(s),
         None => fastrand::Rng::new(),
@@ -215,7 +217,7 @@ fn fill_random_individual(
     false
 }
 
-fn create_random_pop(
+pub(crate) fn create_random_pop(
     rng: &mut fastrand::Rng,
     slots: &[Vec<i64>],
     n_pop: usize,
@@ -242,7 +244,7 @@ fn create_random_pop(
     Ok(pop)
 }
 
-fn select_parent(
+pub(crate) fn select_parent(
     rng: &mut fastrand::Rng,
     scores: &[f64],
     elite_indices: &[usize],
@@ -264,7 +266,7 @@ fn select_parent(
     }
 }
 
-fn order_crossover(
+pub(crate) fn order_crossover(
     rng: &mut fastrand::Rng,
     p1: &[i64],
     p2: &[i64],
@@ -364,7 +366,7 @@ fn breed_pop(
     out
 }
 
-fn mutate_pop(
+pub(crate) fn mutate_pop(
     rng: &mut fastrand::Rng,
     pop: &mut Vec<i64>,
     slots: &[Vec<i64>],
@@ -552,7 +554,7 @@ impl GASession {
         Ok(session)
     }
 
-    fn create_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn create_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
         self.pop = create_random_pop(
             &mut self.rng,
             &self.slots,
@@ -669,6 +671,7 @@ fn run_ga(
     fitness_expr: Option<Bound<'_, PyAny>>,
     fitness_batch: Option<Bound<'_, PyAny>>,
     fitness_fn: Option<Bound<'_, PyAny>>,
+    on_generation: Option<Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<Vec<i64>>, Vec<f64>)> {
     let mut session = GASession::build(
         slots,
@@ -691,8 +694,20 @@ fn run_ga(
 
     for _ in 0..n_compound {
         session.evaluate(py)?;
-        for _ in 0..n_gen {
+        let mut stopped = false;
+        for g in 0..n_gen {
             session.step(py)?;
+            if let Some(ref cb) = on_generation {
+                if let Some(best) = session.best_score() {
+                    if cb.call1((g, best))?.is_truthy().ok() == Some(false) {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if stopped {
+            break;
         }
         let extra = create_random_pop(
             &mut session.rng,
@@ -712,5 +727,8 @@ fn run_ga(
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GASession>()?;
     m.add_function(wrap_pyfunction!(run_ga, m)?)?;
+    m.add_function(wrap_pyfunction!(real::run_real_ga, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::run_discrete_nsga2, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::run_continuous_nsga2, m)?)?;
     Ok(())
 }

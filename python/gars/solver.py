@@ -2,10 +2,48 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
-from gars._core import GASession, run_ga
+from gars._core import (
+    GASession,
+    run_continuous_nsga2,
+    run_discrete_nsga2,
+    run_ga,
+    run_real_ga,
+)
 from gars.expr import Expr
+
+T = TypeVar("T", int, float)
+
+
+@dataclass
+class ParetoResult(Generic[T]):
+    """Multi-objective NSGA-II result returned by ``fit_multi()``.
+
+    Attributes:
+        population: Final population of individuals.
+        objectives: Objective vectors aligned with ``population``.
+        ranks: Non-dominated Pareto rank for each individual (``0`` = Pareto front).
+    """
+
+    population: list[list[T]]
+    objectives: list[list[float]]
+    ranks: list[int]
+
+    @property
+    def pareto_front(self) -> tuple[list[list[T]], list[list[float]]]:
+        """Return ``(individuals, objectives)`` on the rank-0 Pareto front."""
+        idx = [i for i, r in enumerate(self.ranks) if r == 0]
+        return [self.population[i] for i in idx], [self.objectives[i] for i in idx]
+
+
+def uniform_bounds(n_genes: int, low: float, high: float) -> list[tuple[float, float]]:
+    """Build ``n_genes`` identical ``(low, high)`` continuous intervals."""
+    if n_genes <= 0:
+        raise ValueError("n_genes must be positive")
+    if low >= high:
+        raise ValueError("low must be strictly less than high")
+    return [(float(low), float(high)) for _ in range(n_genes)]
 
 
 def uniform_slots(n_genes: int, low: int, high: int) -> list[list[int]]:
@@ -31,8 +69,8 @@ def uniform_slots(n_genes: int, low: int, high: int) -> list[list[int]]:
 
 
 @dataclass
-class GAConfig:
-    """Configuration for the genetic algorithm run.
+class DiscreteConfig:
+    """Configuration for discrete integer GA runs (:class:`DiscreteGA`).
 
     Attributes:
         n_pop: Initial population size (and per-round restart size).
@@ -78,8 +116,8 @@ class GAConfig:
 
 
 @dataclass
-class GAResult:
-    """Result returned by :meth:`GA.fit`.
+class DiscreteResult:
+    """Result returned by :meth:`DiscreteGA.fit`.
 
     Attributes:
         population: Final population of individuals (each a ``list[int]``).
@@ -132,24 +170,24 @@ class GAResult:
         )
 
 
-class GA:
-    """Generic genetic algorithm solver backed by PyO3 + Rayon Rust."""
+class DiscreteGA:
+    """Discrete integer genetic algorithm solver backed by PyO3 + Rayon Rust."""
 
     def __init__(
         self,
         slots: Sequence[Sequence[int]],
-        config: GAConfig | None = None,
+        config: DiscreteConfig | None = None,
     ) -> None:
         """Initialize the solver with per-gene candidate domains and config.
 
         Args:
             slots: Candidate integer values for each gene position. Each inner
                 sequence defines the allowed values at that index.
-            config: Optional :class:`GAConfig` controlling population, operators,
-                restarts, and parallelism. Uses ``GAConfig()`` defaults if omitted.
+            config: Optional :class:`DiscreteConfig` controlling population, operators,
+                restarts, and parallelism. Uses ``DiscreteConfig()`` defaults if omitted.
         """
         self.slots: list[list[int]] = [list(s) for s in slots]
-        self.config: GAConfig = config or GAConfig()
+        self.config: DiscreteConfig = config or DiscreteConfig()
 
     def _validate_fitness_args(
         self,
@@ -214,7 +252,8 @@ class GA:
         fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None = None,
         fitness_expr: Expr | None = None,
         fitness_capsule: Any | None = None,
-    ) -> GAResult:
+        on_generation: Callable[[int, float], bool | None] | None = None,
+    ) -> DiscreteResult:
         """Run the genetic algorithm and return the final population and scores.
 
         Exactly one fitness evaluation mode must be provided:
@@ -229,7 +268,7 @@ class GA:
                 a native C/Rust ``CapsuleScorer`` (e.g. via ``gars-capsule``).
 
         Returns:
-            A :class:`GAResult` containing the final population and scores.
+            A :class:`DiscreteResult` containing the final population and scores.
 
         Raises:
             ValueError: If zero or more than one fitness mode is provided, or if
@@ -256,5 +295,202 @@ class GA:
             expr_node,
             fitness_batch,
             fitness,
+            on_generation,
         )
-        return GAResult(population=pop, scores=scores)
+        return DiscreteResult(population=pop, scores=scores)
+
+    def fit_multi(
+        self,
+        *,
+        objectives: Callable[[list[int]], Sequence[float]] | None = None,
+        objectives_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        | None = None,
+        objectives_expr: Sequence[Expr] | None = None,
+        on_generation: Callable[[int, int], bool | None] | None = None,
+    ) -> ParetoResult[int]:
+        """Run multi-objective NSGA-II and return a :class:`ParetoResult`."""
+        provided = sum(
+            x is not None for x in (objectives, objectives_batch, objectives_expr)
+        )
+        if provided != 1:
+            raise ValueError(
+                "Provide exactly one of objectives, objectives_batch, or objectives_expr"
+            )
+        expr_nodes = (
+            [e.node for e in objectives_expr] if objectives_expr is not None else None
+        )
+        pop, objs, ranks = run_discrete_nsga2(
+            self.slots,
+            self.config.n_pop,
+            self.config.n_gen,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.unique,
+            self.config.crossover,
+            self.config.max_swaps,
+            self.config.seed,
+            self.config.parallel_threshold,
+            expr_nodes,
+            objectives_batch,
+            objectives,
+            on_generation,
+        )
+        return ParetoResult(population=pop, objectives=objs, ranks=ranks)
+
+
+GA = DiscreteGA
+GAConfig = DiscreteConfig
+GAResult = DiscreteResult
+
+
+@dataclass
+class ContinuousConfig:
+    """Configuration for continuous floating-point GA runs (:class:`ContinuousGA`).
+
+    Attributes:
+        n_pop: Initial population size (and per-round restart size).
+        n_gen: Number of generations per compound round.
+        n_breed: Number of children generated by crossover per generation.
+        n_mutate: Number of Gaussian-mutated individuals added per generation.
+        n_compound: Number of compound restart rounds.
+        crossover: Crossover operator (``"sbx"``, ``"blend"``, or ``"uniform"``).
+        selection: Parent selection strategy (``"elitism"`` or ``"tournament"``).
+        tournament_k: Tournament size when ``selection="tournament"``.
+        mutation_sigma: Gaussian mutation std dev as a fraction of ``(high - low)``.
+        seed: Optional RNG seed for reproducible runs.
+        parallel_threshold: Population size threshold for ``rayon`` parallelism.
+    """
+
+    n_pop: int = 1000
+    n_gen: int = 32
+    n_breed: int = 100
+    n_mutate: int = 100
+    n_compound: int = 5
+    crossover: str = "sbx"
+    selection: str = "elitism"
+    tournament_k: int = 3
+    mutation_sigma: float = 0.1
+    seed: int | None = None
+    parallel_threshold: int = 4096
+
+    def __post_init__(self) -> None:
+        if self.crossover not in ("sbx", "blend", "uniform"):
+            raise ValueError(f"Unsupported crossover: {self.crossover!r}")
+        if self.selection not in ("elitism", "tournament"):
+            raise ValueError(f"Unsupported selection: {self.selection!r}")
+        if self.mutation_sigma <= 0.0:
+            raise ValueError("mutation_sigma must be > 0")
+
+
+@dataclass
+class ContinuousResult:
+    """Result returned by :meth:`ContinuousGA.fit`."""
+
+    population: list[list[float]]
+    scores: list[float]
+
+    @property
+    def best_individual(self) -> list[float]:
+        """Highest-scoring individual in ``population``."""
+        return self.top_n(1)[0][0]
+
+    @property
+    def best_score(self) -> float:
+        """Highest fitness score in ``scores``."""
+        return self.top_n(1)[1][0]
+
+    def top_n(self, n: int) -> tuple[list[list[float]], list[float]]:
+        """Return the top ``n`` individuals sorted by score descending."""
+        sorted_idx = sorted(
+            range(len(self.scores)), key=lambda i: self.scores[i], reverse=True
+        )[:n]
+        return (
+            [self.population[i] for i in sorted_idx],
+            [self.scores[i] for i in sorted_idx],
+        )
+
+
+class ContinuousGA:
+    """Continuous (floating-point) genetic algorithm solver backed by Rust."""
+
+    def __init__(
+        self,
+        bounds: Sequence[tuple[float, float]],
+        config: ContinuousConfig | None = None,
+    ) -> None:
+        self.bounds: list[tuple[float, float]] = [
+            (float(lo), float(hi)) for lo, hi in bounds
+        ]
+        self.config: ContinuousConfig = config or ContinuousConfig()
+
+    def fit(
+        self,
+        *,
+        fitness: Callable[[list[float]], float] | None = None,
+        fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None = None,
+        fitness_expr: Expr | None = None,
+        on_generation: Callable[[int, float], bool | None] | None = None,
+    ) -> ContinuousResult:
+        """Run the continuous GA and return the final population and scores."""
+        provided = sum(x is not None for x in (fitness, fitness_batch, fitness_expr))
+        if provided != 1:
+            raise ValueError(
+                "Provide exactly one of fitness, fitness_batch, or fitness_expr"
+            )
+        expr_node = fitness_expr.node if fitness_expr is not None else None
+        pop, scores = run_real_ga(
+            self.bounds,
+            self.config.n_pop,
+            self.config.n_gen,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.n_compound,
+            self.config.crossover,
+            self.config.selection,
+            self.config.tournament_k,
+            self.config.mutation_sigma,
+            self.config.seed,
+            self.config.parallel_threshold,
+            expr_node,
+            fitness_batch,
+            fitness,
+            on_generation,
+        )
+        return ContinuousResult(population=pop, scores=scores)
+
+    def fit_multi(
+        self,
+        *,
+        objectives: Callable[[list[float]], Sequence[float]] | None = None,
+        objectives_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        | None = None,
+        objectives_expr: Sequence[Expr] | None = None,
+        on_generation: Callable[[int, int], bool | None] | None = None,
+    ) -> ParetoResult[float]:
+        """Run multi-objective NSGA-II and return a :class:`ParetoResult`."""
+        provided = sum(
+            x is not None for x in (objectives, objectives_batch, objectives_expr)
+        )
+        if provided != 1:
+            raise ValueError(
+                "Provide exactly one of objectives, objectives_batch, or objectives_expr"
+            )
+        expr_nodes = (
+            [e.node for e in objectives_expr] if objectives_expr is not None else None
+        )
+        pop, objs, ranks = run_continuous_nsga2(
+            self.bounds,
+            self.config.n_pop,
+            self.config.n_gen,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.crossover,
+            self.config.mutation_sigma,
+            self.config.seed,
+            self.config.parallel_threshold,
+            expr_nodes,
+            objectives_batch,
+            objectives,
+            on_generation,
+        )
+        return ParetoResult(population=pop, objectives=objs, ranks=ranks)

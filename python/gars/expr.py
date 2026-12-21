@@ -137,6 +137,9 @@ class _GenesNamespace:
     def sum_lookup(self, table: Sequence[float]) -> Expr:
         return SumLookup(table)
 
+    def tour_lookup(self, matrix: Sequence[Sequence[float]]) -> Expr:
+        return TourLookup(matrix)
+
 
 class _PairNamespace:
     """Polars-style namespace for pairwise `(i, j)` gene expressions."""
@@ -145,6 +148,12 @@ class _PairNamespace:
     j = Expr(("idx_j",))
     gi = Expr(("gene_i",))
     gj = Expr(("gene_j",))
+
+    def lookup_pos(self, matrix: Sequence[Sequence[float]]) -> Expr:
+        return Expr(("lookup_pos", [[float(x) for x in row] for row in matrix]))
+
+    def lookup_genes(self, matrix: Sequence[Sequence[float]]) -> Expr:
+        return Expr(("lookup_genes", [[float(x) for x in row] for row in matrix]))
 
 
 genes = _GenesNamespace()
@@ -176,6 +185,10 @@ def DotNz(weights: Sequence[float]) -> Expr:
 
 def SumLookup(table: Sequence[float]) -> Expr:
     return Expr(("sum_lookup", [float(v) for v in table]))
+
+
+def TourLookup(matrix: Sequence[Sequence[float]]) -> Expr:
+    return Expr(("tour_lookup", [[float(x) for x in row] for row in matrix]))
 
 
 def Abs(value: Expr | int | float) -> Expr:
