@@ -166,6 +166,7 @@ def run_real_ga(
     eq_constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
     repair: Callable[[list[float]], Sequence[float]] | None = None,
+    algorithm: str = "ga",
 ) -> tuple[list[list[float]], list[float], list[float] | None, list[float]]: ...
 def run_discrete_nsga2(
     slots: list[list[int]],

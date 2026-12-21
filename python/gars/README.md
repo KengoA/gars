@@ -40,9 +40,10 @@ Solver-specific fields:
   - `crossover` (`"uniform"`): `"uniform"`, `"one_point"`, or `"two_point"`
   - `max_swaps` (`2`): `1` or `2` gene swaps per mutation
 - **`ContinuousConfig`**:
-  - `crossover` (`"sbx"`): `"sbx"`, `"blend"`, or `"uniform"`
+  - `algorithm` (`"ga"`): `"ga"`, `"pso"` (Particle Swarm Optimization), or `"cmaes"` (CMA-ES)
+  - `crossover` (`"sbx"`): `"sbx"`, `"blend"`, `"uniform"`, or `"de"` (Differential Evolution)
   - `mutation` (`"gaussian"`): `"gaussian"` or `"polynomial"`
-  - `mutation_sigma` (`0.1`): Gaussian std dev as a fraction of `(high - low)`
+  - `mutation_sigma` (`0.1`): Gaussian std dev as a fraction of `(high - low)` (also used as initial step-size fraction for `"cmaes"`)
 - **`MixedConfig`** (inherits `ContinuousConfig`):
   - `crossover`, `mutation`, and `mutation_sigma` apply to continuous `(low, high)` genes; discrete genes automatically use uniform crossover and random-choice mutation.
 

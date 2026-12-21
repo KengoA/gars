@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::expr::CompiledExpr;
 
-enum RealScorer {
+pub(crate) enum RealScorer {
     Expr {
         expr: CompiledExpr,
         par_threshold: usize,
@@ -14,7 +14,7 @@ enum RealScorer {
 }
 
 impl RealScorer {
-    fn from_py(
+    pub(crate) fn from_py(
         n_genes: usize,
         parallel_threshold: usize,
         fitness_expr: Option<Bound<'_, PyAny>>,
@@ -38,7 +38,12 @@ impl RealScorer {
         }
     }
 
-    fn evaluate(&self, py: Python<'_>, pop: &[f64], n_genes: usize) -> PyResult<Vec<f64>> {
+    pub(crate) fn evaluate(
+        &self,
+        py: Python<'_>,
+        pop: &[f64],
+        n_genes: usize,
+    ) -> PyResult<Vec<f64>> {
         if pop.is_empty() || n_genes == 0 {
             return Ok(vec![]);
         }
@@ -720,6 +725,7 @@ impl ContinuousSession {
     eq_constraints_fn=None,
     eq_tol=1e-6,
     repair=None,
+    algorithm="ga".to_string(),
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
@@ -754,7 +760,99 @@ pub fn run_real_ga(
     eq_constraints_fn: Option<Bound<'_, PyAny>>,
     eq_tol: f64,
     repair: Option<Bound<'_, PyAny>>,
+    algorithm: String,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
+    if algorithm == "cmaes" {
+        if n_pop == 0 {
+            return Err(PyValueError::new_err("n_pop must be >= 1"));
+        }
+        if bounds.is_empty() {
+            return Err(PyValueError::new_err("bounds cannot be empty"));
+        }
+        for (j, &(lo, hi)) in bounds.iter().enumerate() {
+            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                return Err(PyValueError::new_err(format!(
+                    "invalid bounds at index {j}: ({lo}, {hi})"
+                )));
+            }
+        }
+        let n_genes = bounds.len();
+        let scorer = RealScorer::from_py(
+            n_genes,
+            parallel_threshold,
+            fitness_expr,
+            fitness_batch,
+            fitness_fn,
+        )?;
+        let constraint_scorer = crate::constraints::ConstraintScorer::from_py_real(
+            n_genes,
+            parallel_threshold,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
+        )?;
+        return crate::cmaes::run_cmaes(
+            py,
+            bounds,
+            n_pop,
+            n_gen,
+            n_compound,
+            mutation_sigma,
+            seed,
+            parallel_threshold,
+            minimize,
+            scorer,
+            constraint_scorer,
+            repair.map(|r| r.unbind()),
+            on_generation,
+            patience,
+            tol,
+            target_score,
+            initial_population,
+        );
+    }
+    if algorithm == "pso" {
+        let mut session = ContinuousSession::build(
+            bounds,
+            n_pop,
+            n_breed,
+            n_mutate,
+            crossover,
+            selection,
+            tournament_k,
+            mutation,
+            mutation_sigma,
+            seed,
+            parallel_threshold,
+            minimize,
+            fitness_expr,
+            fitness_batch,
+            fitness_fn,
+            constraints_expr,
+            constraints_batch,
+            constraints_fn,
+            eq_constraints_expr,
+            eq_constraints_batch,
+            eq_constraints_fn,
+            eq_tol,
+            repair,
+        )?;
+        return run_pso(
+            py,
+            &mut session,
+            n_gen,
+            n_compound,
+            on_generation,
+            patience,
+            tol,
+            target_score,
+            initial_population,
+        );
+    }
     let mut session = ContinuousSession::build(
         bounds,
         n_pop,
@@ -830,6 +928,151 @@ pub fn run_real_ga(
         session.evaluate(py)?;
     }
 
+    Ok((
+        session.population(),
+        session.scores(),
+        session.constraint_violations(),
+        history,
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_pso(
+    py: Python<'_>,
+    session: &mut ContinuousSession,
+    n_gen: usize,
+    n_compound: usize,
+    on_generation: Option<Bound<'_, PyAny>>,
+    patience: Option<usize>,
+    tol: f64,
+    target_score: Option<f64>,
+    initial_population: Option<Vec<Vec<f64>>>,
+) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
+    if initial_population.is_some() {
+        session.pop = seed_real_pop(
+            &mut session.rng,
+            &session.bounds,
+            session.n_pop,
+            session.parallel_threshold,
+            initial_population,
+        )?;
+        crate::repair_real_pop(
+            py,
+            session.repair.as_ref(),
+            &mut session.pop,
+            &session.bounds,
+        )?;
+        session.evaluate(py)?;
+    } else {
+        session.create_random_pop(py)?;
+    }
+
+    let n_genes = session.n_genes;
+    let n_particles = session.pop.len() / n_genes;
+    let mut vel = vec![0.0f64; n_particles * n_genes];
+    for (j, &(lo, hi)) in session.bounds.iter().enumerate() {
+        let span = 0.2 * (hi - lo);
+        for p in 0..n_particles {
+            vel[p * n_genes + j] = (2.0 * session.rng.f64() - 1.0) * span;
+        }
+    }
+
+    let mut pbest_pos = session.pop.clone();
+    let mut pbest_scores = session.scores.clone();
+    let mut pbest_cvs = session.cvs.clone();
+
+    let has_c = session.constraint_scorer.is_some();
+    let cvs_ref = if has_c {
+        Some(pbest_cvs.as_slice())
+    } else {
+        None
+    };
+    let gbest_idx = crate::constraints::best_index(&pbest_scores, cvs_ref).unwrap_or(0);
+    let mut gbest_pos = pbest_pos[gbest_idx * n_genes..(gbest_idx + 1) * n_genes].to_vec();
+    let mut gbest_score = pbest_scores[gbest_idx];
+    let mut gbest_cv = if has_c { pbest_cvs[gbest_idx] } else { 0.0 };
+
+    let w = 0.729;
+    let c1 = 1.49445;
+    let c2 = 1.49445;
+    let internal_target = target_score.map(|t| if session.minimize { -t } else { t });
+    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target);
+    let mut history = Vec::with_capacity(n_compound * n_gen);
+
+    let total_gens = n_compound * n_gen;
+    for g in 0..total_gens {
+        for p in 0..n_particles {
+            let base = p * n_genes;
+            for j in 0..n_genes {
+                let (lo, hi) = session.bounds[j];
+                let r1 = session.rng.f64();
+                let r2 = session.rng.f64();
+                let v_new = w * vel[base + j]
+                    + c1 * r1 * (pbest_pos[base + j] - session.pop[base + j])
+                    + c2 * r2 * (gbest_pos[j] - session.pop[base + j]);
+                let v_max = 0.5 * (hi - lo);
+                let v_clamped = v_new.clamp(-v_max, v_max);
+                vel[base + j] = v_clamped;
+                session.pop[base + j] = (session.pop[base + j] + v_clamped).clamp(lo, hi);
+            }
+        }
+        crate::repair_real_pop(
+            py,
+            session.repair.as_ref(),
+            &mut session.pop,
+            &session.bounds,
+        )?;
+        session.evaluate(py)?;
+
+        for p in 0..n_particles {
+            let sc = session.scores[p];
+            let cv = if has_c { session.cvs[p] } else { 0.0 };
+            let pb_cv = if has_c { pbest_cvs[p] } else { 0.0 };
+            if crate::constraints::deb_better(sc, cv, pbest_scores[p], pb_cv) {
+                let base = p * n_genes;
+                pbest_pos[base..base + n_genes].copy_from_slice(&session.pop[base..base + n_genes]);
+                pbest_scores[p] = sc;
+                if has_c {
+                    pbest_cvs[p] = cv;
+                }
+                if crate::constraints::deb_better(sc, cv, gbest_score, gbest_cv) {
+                    gbest_score = sc;
+                    gbest_cv = cv;
+                    gbest_pos.copy_from_slice(&session.pop[base..base + n_genes]);
+                }
+            }
+        }
+
+        let rep_score = if session.minimize {
+            -gbest_score
+        } else {
+            gbest_score
+        };
+        history.push(rep_score);
+        if let Some(ref cb) = on_generation {
+            if cb.call1((g, rep_score))?.is_truthy().ok() == Some(false) {
+                break;
+            }
+        }
+        let feas_best = if gbest_cv <= 0.0 {
+            Some(gbest_score)
+        } else {
+            None
+        };
+        if stopper.should_stop(feas_best) {
+            break;
+        }
+    }
+
+    // Ensure gbest is in slot 0 of final population.
+    if n_particles > 0 {
+        session.pop[..n_genes].copy_from_slice(&gbest_pos);
+        session.scores[0] = gbest_score;
+        if has_c {
+            session.cvs[0] = gbest_cv;
+        }
+    }
+    let _ = gbest_idx;
     Ok((
         session.population(),
         session.scores(),

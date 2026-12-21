@@ -1240,3 +1240,69 @@ def test_nsga3_many_objective():
         ContinuousGA(uniform_bounds(2, 0.0, 1.0)).fit_multi(
             objectives_expr=[genes[0], genes[1]], algorithm="nsga3", n_partitions=0
         )
+
+
+def test_pso_and_cmaes_continuous_solvers():
+    # PSO on 3D Sphere + inequality constraint + minimize=True
+    res_pso = ContinuousGA(
+        uniform_bounds(3, -3.0, 3.0),
+        ContinuousConfig(
+            n_pop=40,
+            n_gen=30,
+            n_compound=1,
+            algorithm="pso",
+            minimize=True,
+            seed=42,
+        ),
+    ).fit(
+        fitness_expr=genes[0] ** 2 + genes[1] ** 2 + genes[2] ** 2,
+        constraints_expr=[1.0 - (genes[0] + genes[1])],
+        initial_population=[[0.5, 0.5, 0.0]],
+    )
+    assert res_pso.is_feasible
+    assert res_pso.best_score < 0.55
+    assert len(res_pso.history) == 30
+
+    # CMA-ES on 5D Rosenbrock + minimize=True
+    rosen5 = sum(
+        100.0 * (genes[i + 1] - genes[i] ** 2) ** 2 + (1.0 - genes[i]) ** 2
+        for i in range(4)
+    )
+    res_cma = ContinuousGA(
+        uniform_bounds(5, -3.0, 3.0),
+        ContinuousConfig(
+            n_pop=30,
+            n_gen=80,
+            n_compound=1,
+            mutation_sigma=0.2,
+            algorithm="cmaes",
+            minimize=True,
+            seed=42,
+        ),
+    ).fit(
+        fitness_expr=rosen5,
+        initial_population=[[0.0] * 5],
+    )
+    assert res_cma.best_score < 1.0
+    assert len(res_cma.history) == 80
+
+    # Constrained CMA-ES + early stop
+    res_cma_c = ContinuousGA(
+        uniform_bounds(2, -2.0, 2.0),
+        ContinuousConfig(
+            n_pop=20,
+            n_gen=30,
+            n_compound=1,
+            algorithm="cmaes",
+            target_score=1.3,
+            seed=7,
+        ),
+    ).fit(
+        fitness_expr=genes[0] + genes[1],
+        constraints_expr=[genes[0] ** 2 + genes[1] ** 2 - 1.0],
+    )
+    assert res_cma_c.is_feasible
+    assert res_cma_c.best_score >= 1.3
+
+    with pytest.raises(ValueError, match="Unsupported continuous algorithm"):
+        ContinuousConfig(algorithm="bad")

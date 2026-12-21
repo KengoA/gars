@@ -611,6 +611,7 @@ class ContinuousConfig(_BaseConfig):
     crossover: str = "sbx"
     mutation: str = "gaussian"
     mutation_sigma: float = 0.1
+    algorithm: str = "ga"
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -620,6 +621,8 @@ class ContinuousConfig(_BaseConfig):
             raise ValueError(f"Unsupported mutation: {self.mutation!r}")
         if self.mutation_sigma <= 0.0:
             raise ValueError("mutation_sigma must be > 0")
+        if self.algorithm not in ("ga", "pso", "cmaes"):
+            raise ValueError(f"Unsupported continuous algorithm: {self.algorithm!r}")
 
 
 @dataclass
@@ -781,6 +784,7 @@ class ContinuousGA:
             eq_constraints,
             self.config.eq_tol,
             repair,
+            self.config.algorithm,
         )
         return ContinuousResult(
             population=pop,

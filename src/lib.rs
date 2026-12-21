@@ -1,3 +1,4 @@
+mod cmaes;
 mod constraints;
 mod expr;
 mod mixed;
