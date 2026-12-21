@@ -90,6 +90,8 @@ pub(crate) fn run_cmaes(
     patience: Option<usize>,
     tol: f64,
     target_score: Option<f64>,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
     initial_population: Option<Vec<Vec<f64>>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let n = bounds.len();
@@ -137,7 +139,8 @@ pub(crate) fn run_cmaes(
     let init_sigma = (mutation_sigma * spans.iter().sum::<f64>() / nf).max(1e-6);
 
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
-    let mut stopper = EarlyStopper::new(patience, tol, internal_target);
+    let mut stopper = EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
+    let mut eval_count = 0usize;
     let mut history = Vec::with_capacity(n_compound * n_gen);
 
     let mut best_overall_ind = mean.clone();
@@ -151,7 +154,7 @@ pub(crate) fn run_cmaes(
     let total_gens = n_compound * n_gen;
     let mut g_total = 0usize;
 
-    for _round in 0..n_compound {
+    'outer: for _round in 0..n_compound {
         let mut sigma = init_sigma;
         let mut p_sigma = vec![0.0f64; n];
         let mut p_c = vec![0.0f64; n];
@@ -225,7 +228,7 @@ pub(crate) fn run_cmaes(
 
             if let Some(ref cb) = on_generation {
                 if cb.call1((g, rep_score))?.is_truthy().ok() == Some(false) {
-                    break;
+                    break 'outer;
                 }
             }
             let feas_best = if best_cv <= 0.0 {
@@ -233,8 +236,9 @@ pub(crate) fn run_cmaes(
             } else {
                 None
             };
-            if stopper.should_stop(feas_best) {
-                break;
+            eval_count += lambda;
+            if stopper.should_stop(feas_best, eval_count) {
+                break 'outer;
             }
 
             // Update mean.

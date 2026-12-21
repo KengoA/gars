@@ -378,9 +378,11 @@ pub struct ContinuousSession {
     scorer: RealScorer,
     constraint_scorer: Option<crate::constraints::ConstraintScorer>,
     repair: Option<Py<PyAny>>,
+    eliminate_duplicates: bool,
     pop: Vec<f64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
+    eval_count: usize,
 }
 
 impl ContinuousSession {
@@ -409,6 +411,7 @@ impl ContinuousSession {
         eq_constraints_fn: Option<Bound<'_, PyAny>>,
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
+        eliminate_duplicates: bool,
     ) -> PyResult<Self> {
         if n_pop == 0 {
             return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -459,9 +462,11 @@ impl ContinuousSession {
             scorer,
             constraint_scorer,
             repair: repair.map(|r| r.unbind()),
+            eliminate_duplicates,
             pop: vec![],
             scores: vec![],
             cvs: vec![],
+            eval_count: 0,
         })
     }
 }
@@ -495,6 +500,7 @@ impl ContinuousSession {
         eq_constraints_fn=None,
         eq_tol=1e-6,
         repair=None,
+        eliminate_duplicates=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -524,6 +530,7 @@ impl ContinuousSession {
         eq_constraints_fn: Option<Bound<'_, PyAny>>,
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
+        eliminate_duplicates: bool,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             bounds,
@@ -549,6 +556,7 @@ impl ContinuousSession {
             eq_constraints_fn,
             eq_tol,
             repair,
+            eliminate_duplicates,
         )?;
         if let Some(init) = initial_population {
             session.pop = seed_real_pop(
@@ -583,7 +591,13 @@ impl ContinuousSession {
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.eliminate_duplicates {
+            crate::dedup_flat_slice(&mut self.pop, self.n_genes, |c| {
+                c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
+            });
+        }
         let mut scores = self.scorer.evaluate(py, &self.pop, self.n_genes)?;
+        self.eval_count += self.pop.len() / self.n_genes;
         if self.minimize {
             for s in &mut scores {
                 *s = -*s;
@@ -726,6 +740,9 @@ impl ContinuousSession {
     eq_tol=1e-6,
     repair=None,
     algorithm="ga".to_string(),
+    max_time=None,
+    max_evals=None,
+    eliminate_duplicates=false,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
@@ -761,6 +778,9 @@ pub fn run_real_ga(
     eq_tol: f64,
     repair: Option<Bound<'_, PyAny>>,
     algorithm: String,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    eliminate_duplicates: bool,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     if algorithm == "cmaes" {
         if n_pop == 0 {
@@ -812,6 +832,8 @@ pub fn run_real_ga(
             patience,
             tol,
             target_score,
+            max_time,
+            max_evals,
             initial_population,
         );
     }
@@ -840,6 +862,7 @@ pub fn run_real_ga(
             eq_constraints_fn,
             eq_tol,
             repair,
+            false,
         )?;
         return run_pso(
             py,
@@ -850,6 +873,8 @@ pub fn run_real_ga(
             patience,
             tol,
             target_score,
+            max_time,
+            max_evals,
             initial_population,
         );
     }
@@ -877,6 +902,7 @@ pub fn run_real_ga(
         eq_constraints_fn,
         eq_tol,
         repair,
+        eliminate_duplicates,
     )?;
     if initial_population.is_some() {
         session.pop = seed_real_pop(
@@ -898,9 +924,12 @@ pub fn run_real_ga(
     }
 
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
-    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target);
+    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
     for _ in 0..n_compound {
+        if stopper.budget_exhausted(session.eval_count) {
+            break;
+        }
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
@@ -913,7 +942,7 @@ pub fn run_real_ga(
                     }
                 }
             }
-            if stopper.should_stop(session.best_feasible_score()) {
+            if stopper.should_stop(session.best_feasible_score(), session.eval_count) {
                 stopped = true;
                 break;
             }
@@ -946,6 +975,8 @@ fn run_pso(
     patience: Option<usize>,
     tol: f64,
     target_score: Option<f64>,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
     initial_population: Option<Vec<Vec<f64>>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     if initial_population.is_some() {
@@ -996,7 +1027,7 @@ fn run_pso(
     let c1 = 1.49445;
     let c2 = 1.49445;
     let internal_target = target_score.map(|t| if session.minimize { -t } else { t });
-    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target);
+    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
 
     let total_gens = n_compound * n_gen;
@@ -1059,7 +1090,7 @@ fn run_pso(
         } else {
             None
         };
-        if stopper.should_stop(feas_best) {
+        if stopper.should_stop(feas_best, session.eval_count) {
             break;
         }
     }

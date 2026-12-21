@@ -434,6 +434,9 @@ pub(crate) fn negate_objs(objs: &mut [Vec<f64>]) {
     repair=None,
     algorithm="nsga2".to_string(),
     n_partitions=12,
+    max_time=None,
+    max_evals=None,
+    eliminate_duplicates=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_discrete_nsga2(
@@ -464,6 +467,9 @@ pub fn run_discrete_nsga2(
     repair: Option<Bound<'_, PyAny>>,
     algorithm: String,
     n_partitions: usize,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    eliminate_duplicates: bool,
 ) -> PyResult<Nsga2Result<i64>> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -516,11 +522,23 @@ pub fn run_discrete_nsga2(
         Some(cs) => cs.eval_discrete(py, &pop, n_genes)?,
         None => vec![],
     };
+    let start_time = std::time::Instant::now();
+    let mut eval_count = pop.len() / n_genes;
     let (mut ranks, mut crowd) =
         compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
 
     let mut child = vec![0i64; n_genes];
     for g in 0..n_gen {
+        if let Some(limit) = max_evals {
+            if eval_count >= limit {
+                break;
+            }
+        }
+        if let Some(limit) = max_time {
+            if start_time.elapsed().as_secs_f64() >= limit {
+                break;
+            }
+        }
         let cur_n = pop.len() / n_genes;
         let mut combined = Vec::with_capacity((cur_n + n_breed + n_mutate) * n_genes);
         combined.extend_from_slice(&pop);
@@ -543,6 +561,10 @@ pub fn run_discrete_nsga2(
         }
         crate::mutate_pop(&mut rng, &mut combined, &slots, n_mutate, max_swaps, unique);
         crate::repair_discrete_pop(py, repair_py.as_ref(), &mut combined, n_genes)?;
+        if eliminate_duplicates {
+            crate::dedup_flat_slice(&mut combined, n_genes, |c| c.to_vec());
+        }
+        eval_count += combined.len() / n_genes;
 
         let mut all_objs = scorer.eval_discrete(py, &combined, n_genes, unique)?;
         if minimize {
@@ -621,6 +643,9 @@ pub fn run_discrete_nsga2(
     repair=None,
     algorithm="nsga2".to_string(),
     n_partitions=12,
+    max_time=None,
+    max_evals=None,
+    eliminate_duplicates=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_continuous_nsga2(
@@ -651,6 +676,9 @@ pub fn run_continuous_nsga2(
     repair: Option<Bound<'_, PyAny>>,
     algorithm: String,
     n_partitions: usize,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    eliminate_duplicates: bool,
 ) -> PyResult<Nsga2Result<f64>> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -704,10 +732,22 @@ pub fn run_continuous_nsga2(
         Some(cs) => cs.eval_real(py, &pop, n_genes)?,
         None => vec![],
     };
+    let start_time = std::time::Instant::now();
+    let mut eval_count = pop.len() / n_genes;
     let (mut ranks, mut crowd) =
         compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
 
     for g in 0..n_gen {
+        if let Some(limit) = max_evals {
+            if eval_count >= limit {
+                break;
+            }
+        }
+        if let Some(limit) = max_time {
+            if start_time.elapsed().as_secs_f64() >= limit {
+                break;
+            }
+        }
         let cur_n = pop.len() / n_genes;
         let mut combined = Vec::with_capacity((cur_n + n_breed + n_mutate) * n_genes);
         combined.extend_from_slice(&pop);
@@ -728,6 +768,12 @@ pub fn run_continuous_nsga2(
             &mutation,
         );
         crate::repair_real_pop(py, repair_py.as_ref(), &mut combined, &bounds)?;
+        if eliminate_duplicates {
+            crate::dedup_flat_slice(&mut combined, n_genes, |c| {
+                c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
+            });
+        }
+        eval_count += combined.len() / n_genes;
 
         let mut all_objs = scorer.eval_real(py, &combined, n_genes)?;
         if minimize {

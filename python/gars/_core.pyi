@@ -32,6 +32,7 @@ class GASession:
         eq_constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
         eq_tol: float = 1e-6,
         repair: Callable[[list[int]], Sequence[int]] | None = None,
+        eliminate_duplicates: bool = False,
     ) -> None: ...
     def create_random_pop(self) -> None: ...
     def evaluate(self) -> None: ...
@@ -80,6 +81,7 @@ class ContinuousSession:
         eq_constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
         eq_tol: float = 1e-6,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
+        eliminate_duplicates: bool = False,
     ) -> None: ...
     def create_random_pop(self) -> None: ...
     def evaluate(self) -> None: ...
@@ -132,6 +134,9 @@ def run_ga(
     eq_constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
     repair: Callable[[list[int]], Sequence[int]] | None = None,
+    max_time: float | None = None,
+    max_evals: int | None = None,
+    eliminate_duplicates: bool = False,
 ) -> tuple[list[list[int]], list[float], list[float] | None, list[float]]: ...
 def run_real_ga(
     bounds: list[tuple[float, float]],
@@ -167,6 +172,9 @@ def run_real_ga(
     eq_tol: float = 1e-6,
     repair: Callable[[list[float]], Sequence[float]] | None = None,
     algorithm: str = "ga",
+    max_time: float | None = None,
+    max_evals: int | None = None,
+    eliminate_duplicates: bool = False,
 ) -> tuple[list[list[float]], list[float], list[float] | None, list[float]]: ...
 def run_discrete_nsga2(
     slots: list[list[int]],
@@ -197,6 +205,9 @@ def run_discrete_nsga2(
     repair: Callable[[list[int]], Sequence[int]] | None = None,
     algorithm: str = "nsga2",
     n_partitions: int = 12,
+    max_time: float | None = None,
+    max_evals: int | None = None,
+    eliminate_duplicates: bool = False,
 ) -> tuple[list[list[int]], list[list[float]], list[int], list[float] | None]: ...
 def run_continuous_nsga2(
     bounds: list[tuple[float, float]],
@@ -227,6 +238,9 @@ def run_continuous_nsga2(
     repair: Callable[[list[float]], Sequence[float]] | None = None,
     algorithm: str = "nsga2",
     n_partitions: int = 12,
+    max_time: float | None = None,
+    max_evals: int | None = None,
+    eliminate_duplicates: bool = False,
 ) -> tuple[list[list[float]], list[list[float]], list[int], list[float] | None]: ...
 
 class MixedSession:
@@ -264,6 +278,7 @@ class MixedSession:
         eq_constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
         eq_tol: float = 1e-6,
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
+        eliminate_duplicates: bool = False,
     ) -> None: ...
     def create_random_pop(self) -> None: ...
     def evaluate(self) -> None: ...
@@ -315,6 +330,9 @@ def run_mixed_ga(
     eq_constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
     repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
+    max_time: float | None = None,
+    max_evals: int | None = None,
+    eliminate_duplicates: bool = False,
 ) -> tuple[list[list[int | float]], list[float], list[float] | None, list[float]]: ...
 def run_mixed_nsga2(
     variables: list[tuple[float, float] | list[int]],
@@ -346,6 +364,9 @@ def run_mixed_nsga2(
     repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
     algorithm: str = "nsga2",
     n_partitions: int = 12,
+    max_time: float | None = None,
+    max_evals: int | None = None,
+    eliminate_duplicates: bool = False,
 ) -> tuple[
     list[list[int | float]], list[list[float]], list[int], list[float] | None
 ]: ...

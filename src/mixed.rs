@@ -490,9 +490,11 @@ pub struct MixedSession {
     scorer: MixedScorer,
     constraint_scorer: Option<ConstraintScorer>,
     repair: Option<Py<PyAny>>,
+    eliminate_duplicates: bool,
     pop: Vec<f64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
+    eval_count: usize,
 }
 
 impl MixedSession {
@@ -521,6 +523,7 @@ impl MixedSession {
         eq_constraints_fn: Option<Bound<'_, PyAny>>,
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
+        eliminate_duplicates: bool,
     ) -> PyResult<Self> {
         if n_pop == 0 {
             return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -562,9 +565,11 @@ impl MixedSession {
             scorer,
             constraint_scorer,
             repair: repair.map(|r| r.unbind()),
+            eliminate_duplicates,
             pop: vec![],
             scores: vec![],
             cvs: vec![],
+            eval_count: 0,
         })
     }
 
@@ -609,6 +614,7 @@ impl MixedSession {
         eq_constraints_fn=None,
         eq_tol=1e-6,
         repair=None,
+        eliminate_duplicates=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -638,6 +644,7 @@ impl MixedSession {
         eq_constraints_fn: Option<Bound<'_, PyAny>>,
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
+        eliminate_duplicates: bool,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             variables,
@@ -663,6 +670,7 @@ impl MixedSession {
             eq_constraints_fn,
             eq_tol,
             repair,
+            eliminate_duplicates,
         )?;
         if let Some(init) = initial_population {
             session.pop = seed_mixed_pop(
@@ -692,7 +700,13 @@ impl MixedSession {
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.eliminate_duplicates {
+            crate::dedup_flat_slice(&mut self.pop, self.n_genes, |c| {
+                c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
+            });
+        }
         let mut scores = self.scorer.evaluate(py, &self.pop, &self.vars)?;
+        self.eval_count += self.pop.len() / self.n_genes;
         if self.minimize {
             for s in &mut scores {
                 *s = -*s;
@@ -821,6 +835,9 @@ impl MixedSession {
     eq_constraints_fn=None,
     eq_tol=1e-6,
     repair=None,
+    max_time=None,
+    max_evals=None,
+    eliminate_duplicates=false,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_mixed_ga(
@@ -855,6 +872,9 @@ pub fn run_mixed_ga(
     eq_constraints_fn: Option<Bound<'_, PyAny>>,
     eq_tol: f64,
     repair: Option<Bound<'_, PyAny>>,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    eliminate_duplicates: bool,
 ) -> PyResult<(Vec<Py<PyList>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let mut session = MixedSession::build(
         variables,
@@ -880,6 +900,7 @@ pub fn run_mixed_ga(
         eq_constraints_fn,
         eq_tol,
         repair,
+        eliminate_duplicates,
     )?;
     if initial_population.is_some() {
         session.pop = seed_mixed_pop(
@@ -896,9 +917,12 @@ pub fn run_mixed_ga(
     }
 
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
-    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target);
+    let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
     for _ in 0..n_compound {
+        if stopper.budget_exhausted(session.eval_count) {
+            break;
+        }
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
@@ -911,7 +935,7 @@ pub fn run_mixed_ga(
                     }
                 }
             }
-            if stopper.should_stop(session.best_feasible_score()) {
+            if stopper.should_stop(session.best_feasible_score(), session.eval_count) {
                 stopped = true;
                 break;
             }
@@ -962,6 +986,9 @@ pub fn run_mixed_ga(
     repair=None,
     algorithm="nsga2".to_string(),
     n_partitions=12,
+    max_time=None,
+    max_evals=None,
+    eliminate_duplicates=false,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_mixed_nsga2(
@@ -992,6 +1019,9 @@ pub fn run_mixed_nsga2(
     repair: Option<Bound<'_, PyAny>>,
     algorithm: String,
     n_partitions: usize,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    eliminate_duplicates: bool,
 ) -> PyResult<(Vec<Py<PyList>>, Vec<Vec<f64>>, Vec<usize>, Option<Vec<f64>>)> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -1040,10 +1070,22 @@ pub fn run_mixed_nsga2(
         Some(cs) => cs.eval_mixed(py, &pop, &vars)?,
         None => vec![],
     };
+    let start_time = std::time::Instant::now();
+    let mut eval_count = pop.len() / n_genes;
     let (mut ranks, mut crowd) =
         compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
 
     for g in 0..n_gen {
+        if let Some(limit) = max_evals {
+            if eval_count >= limit {
+                break;
+            }
+        }
+        if let Some(limit) = max_time {
+            if start_time.elapsed().as_secs_f64() >= limit {
+                break;
+            }
+        }
         let cur_n = pop.len() / n_genes;
         let mut combined = Vec::with_capacity((cur_n + n_breed + n_mutate) * n_genes);
         combined.extend_from_slice(&pop);
@@ -1064,6 +1106,12 @@ pub fn run_mixed_nsga2(
             &mutation,
         );
         repair_mixed_pop(py, repair_py.as_ref(), &mut combined, &vars)?;
+        if eliminate_duplicates {
+            crate::dedup_flat_slice(&mut combined, n_genes, |c| {
+                c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
+            });
+        }
+        eval_count += combined.len() / n_genes;
 
         let mut all_objs = scorer.eval(py, &combined, &vars)?;
         if minimize {

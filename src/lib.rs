@@ -390,26 +390,73 @@ pub(crate) fn seed_discrete_pop(
     Ok(pop)
 }
 
+pub(crate) fn dedup_flat_slice<T: Copy, K: Eq + std::hash::Hash, F: Fn(&[T]) -> K>(
+    pop: &mut Vec<T>,
+    n_genes: usize,
+    key_fn: F,
+) {
+    if n_genes == 0 || pop.is_empty() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(pop.len() / n_genes);
+    let mut out = Vec::with_capacity(pop.len());
+    for chunk in pop.chunks_exact(n_genes) {
+        if seen.insert(key_fn(chunk)) {
+            out.extend_from_slice(chunk);
+        }
+    }
+    *pop = out;
+}
+
 pub(crate) struct EarlyStopper {
     patience: Option<usize>,
     tol: f64,
     target_score: Option<f64>,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    start_time: std::time::Instant,
     best: Option<f64>,
     stale: usize,
 }
 
 impl EarlyStopper {
-    pub(crate) fn new(patience: Option<usize>, tol: f64, target_score: Option<f64>) -> Self {
+    pub(crate) fn new(
+        patience: Option<usize>,
+        tol: f64,
+        target_score: Option<f64>,
+        max_time: Option<f64>,
+        max_evals: Option<usize>,
+    ) -> Self {
         Self {
             patience,
             tol,
             target_score,
+            max_time,
+            max_evals,
+            start_time: std::time::Instant::now(),
             best: None,
             stale: 0,
         }
     }
 
-    pub(crate) fn should_stop(&mut self, current_best: Option<f64>) -> bool {
+    pub(crate) fn budget_exhausted(&self, evals: usize) -> bool {
+        if let Some(limit) = self.max_evals {
+            if evals >= limit {
+                return true;
+            }
+        }
+        if let Some(limit) = self.max_time {
+            if self.start_time.elapsed().as_secs_f64() >= limit {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn should_stop(&mut self, current_best: Option<f64>, evals: usize) -> bool {
+        if self.budget_exhausted(evals) {
+            return true;
+        }
         let Some(score) = current_best else {
             return false;
         };
@@ -598,6 +645,7 @@ pub struct GASession {
     max_swaps: usize,
     parallel_threshold: usize,
     minimize: bool,
+    eliminate_duplicates: bool,
     rng: fastrand::Rng,
     scorer: OwnedScorer,
     constraint_scorer: Option<constraints::ConstraintScorer>,
@@ -605,6 +653,7 @@ pub struct GASession {
     pop: Vec<i64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
+    eval_count: usize,
 }
 
 impl GASession {
@@ -622,6 +671,7 @@ impl GASession {
         seed: Option<u64>,
         parallel_threshold: usize,
         minimize: bool,
+        eliminate_duplicates: bool,
         fitness_capsule: Option<Bound<'_, PyAny>>,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
@@ -679,6 +729,7 @@ impl GASession {
             max_swaps,
             parallel_threshold,
             minimize,
+            eliminate_duplicates,
             rng: make_rng(seed),
             scorer,
             constraint_scorer,
@@ -686,6 +737,7 @@ impl GASession {
             pop: vec![],
             scores: vec![],
             cvs: vec![],
+            eval_count: 0,
         })
     }
 }
@@ -720,6 +772,7 @@ impl GASession {
         eq_constraints_fn=None,
         eq_tol=1e-6,
         repair=None,
+        eliminate_duplicates=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -750,6 +803,7 @@ impl GASession {
         eq_constraints_fn: Option<Bound<'_, PyAny>>,
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
+        eliminate_duplicates: bool,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             slots,
@@ -764,6 +818,7 @@ impl GASession {
             seed,
             parallel_threshold,
             minimize,
+            eliminate_duplicates,
             fitness_capsule,
             fitness_expr,
             fitness_batch,
@@ -812,9 +867,13 @@ impl GASession {
     }
 
     fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.eliminate_duplicates {
+            dedup_flat_slice(&mut self.pop, self.n_genes, |c| c.to_vec());
+        }
         let mut scores = self
             .scorer
             .evaluate(py, &self.pop, self.n_genes, self.unique)?;
+        self.eval_count += self.pop.len() / self.n_genes;
         if self.minimize {
             for s in &mut scores {
                 *s = -*s;
@@ -959,6 +1018,9 @@ impl GASession {
     eq_constraints_fn=None,
     eq_tol=1e-6,
     repair=None,
+    max_time=None,
+    max_evals=None,
+    eliminate_duplicates=false,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_ga(
@@ -994,6 +1056,9 @@ fn run_ga(
     eq_constraints_fn: Option<Bound<'_, PyAny>>,
     eq_tol: f64,
     repair: Option<Bound<'_, PyAny>>,
+    max_time: Option<f64>,
+    max_evals: Option<usize>,
+    eliminate_duplicates: bool,
 ) -> PyResult<(Vec<Vec<i64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     let mut session = GASession::build(
         slots,
@@ -1008,6 +1073,7 @@ fn run_ga(
         seed,
         parallel_threshold,
         minimize,
+        eliminate_duplicates,
         fitness_capsule,
         fitness_expr,
         fitness_batch,
@@ -1042,9 +1108,12 @@ fn run_ga(
     }
 
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
-    let mut stopper = EarlyStopper::new(patience, tol, internal_target);
+    let mut stopper = EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);
     for _ in 0..n_compound {
+        if stopper.budget_exhausted(session.eval_count) {
+            break;
+        }
         let mut stopped = false;
         for g in 0..n_gen {
             session.step(py)?;
@@ -1057,7 +1126,7 @@ fn run_ga(
                     }
                 }
             }
-            if stopper.should_stop(session.best_feasible_score()) {
+            if stopper.should_stop(session.best_feasible_score(), session.eval_count) {
                 stopped = true;
                 break;
             }

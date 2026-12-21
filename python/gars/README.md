@@ -2,7 +2,7 @@
 
 Detailed reference for solvers, configuration, constraints, expression IR, stateful sessions, and native Rust capsules.
 
-> **Maximization convention:** All `gars` solvers maximize `fitness` and `objectives`. To minimize an expression `f(x)`, pass `-f(x)`.
+> Solvers maximize `fitness` and `objectives` by default. Set `minimize=True` on the config (or pass `-f(x)`) to minimize.
 
 ## 1. Solvers & Search Spaces
 
@@ -32,6 +32,11 @@ All configs inherit shared parameters:
 - `patience` (`None`): stop early if `best_score` improves by `<= tol` for `patience` generations
 - `tol` (`1e-9`): minimum improvement threshold for `patience`
 - `target_score` (`None`): stop immediately once a feasible individual reaches `target_score`
+- `max_time` (`None`): stop after elapsed wall-clock seconds
+- `max_evals` (`None`): stop after at least `max_evals` evaluations
+- `minimize` (`False`): minimize instead of maximize
+- `eq_tol` (`1e-6`): feasibility tolerance for equality constraints `|h(x)| <= eq_tol`
+- `eliminate_duplicates` (`False`): deduplicate identical individuals before evaluation
 
 Solver-specific fields:
 
@@ -47,19 +52,18 @@ Solver-specific fields:
 - **`MixedConfig`** (inherits `ContinuousConfig`):
   - `crossover`, `mutation`, and `mutation_sigma` apply to continuous `(low, high)` genes; discrete genes automatically use uniform crossover and random-choice mutation.
 
-## 3. First-Class Constraints (`g(x) <= 0`)
+## 3. Constraints (`g(x) <= 0`, `h(x) = 0`)
 
-Pass constraints to `.fit()`, `.fit_multi()`, or `.session()` via any of:
-- `constraints`: `(ind) -> [g1, ...]`
-- `constraints_batch`: `(pop) -> [[g1, ...], ...]`
-- `constraints_expr`: `[expr1, ...]` (compiled and evaluated natively in Rust)
+Pass inequality constraints (`g(x) <= 0`) via `constraints`, `constraints_batch`, or `constraints_expr`, and equality constraints (`|h(x)| <= eq_tol`) via `eq_constraints`, `eq_constraints_batch`, or `eq_constraints_expr`.
 
-Constraints use **Deb's feasibility rules** (`g(x) <= 0` is feasible):
-1. Feasible solutions always beat infeasible ones.
-2. Between two feasible solutions, higher fitness (or Pareto dominance) wins.
-3. Between two infeasible solutions, smaller total violation $\sum \max(0, g_k(x))$ wins.
+Or pass `evaluate` / `evaluate_batch`, returning `(score, g)` or `(score, g, h)` in one call.
 
-Results expose `result.constraint_violations` (`list[float] | None`) and `result.is_feasible` (`bool`). On `ParetoResult`, `result.pareto_front` returns feasible rank-0 solutions.
+Constraints use Deb's feasibility rules:
+1. Feasible solutions beat infeasible ones.
+2. Among feasible solutions, higher fitness (or Pareto dominance) wins.
+3. Among infeasible solutions, smaller total violation wins.
+
+Results expose `constraint_violations` and `is_feasible`. `ParetoResult` also provides `pareto_front`, `hypervolume(ref_point)`, `igd(reference_front)`, and `pseudo_weights(weights)`.
 
 ## 4. Warm-Starting & Callbacks
 

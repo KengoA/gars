@@ -1,14 +1,14 @@
 # gars
 
-Fast generic genetic algorithm solver for Python backed by Rust (PyO3 + Rayon).
+Genetic algorithm solver for Python with a Rust (PyO3 + Rayon) backend.
 
-- **Three solvers**: `DiscreteGA`, `ContinuousGA`, and `MixedGA` (combined discrete + continuous genomes)
-- **Single- & multi-objective**: `.fit()` and NSGA-II `.fit_multi()`
-- **First-class constraints (`g(x) <= 0`)**: Deb's feasibility rules across single- and multi-objective runs
-- **Four evaluation modes**: Python callbacks (`fitness`), batched NumPy/PyTorch/JAX (`fitness_batch`), native Rust Expression IR (`fitness_expr`), and zero-FFI Rust `PyCapsule` (`fitness_capsule`)
-- **Ergonomic controls**: `initial_population` warm-starting, `patience` / `target_score` early stopping, and zero-copy `.session()` loops
+- Solvers: `DiscreteGA`, `ContinuousGA` (`ga`, `pso`, `cmaes`, `de`), and `MixedGA`
+- Single- and multi-objective: `.fit()` and `.fit_multi()` (`nsga2`, `nsga3`)
+- Constraints: `g(x) <= 0` and `h(x) = 0` via Deb's feasibility rules
+- Evaluation: `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` (Rust IR), `fitness_capsule` (`PyCapsule`)
+- Controls: `minimize`, `initial_population`, `patience` / `target_score` / `max_time` / `max_evals`, `eliminate_duplicates`, `.session()`
 
-> All `gars` solvers **maximize** `fitness` and `objectives`. To minimize `f(x)`, pass `-f(x)`.
+> By default, solvers maximize `fitness` and `objectives`. Set `minimize=True` on the config (or pass `-f(x)`) to minimize.
 
 ## Installation
 

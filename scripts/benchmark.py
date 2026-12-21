@@ -1157,6 +1157,50 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
             runs,
         )
 
+    def _gars_pso():
+        pso_cfg = ContinuousConfig(
+            n_pop=n_pop, n_gen=n_gen, n_compound=1, algorithm="pso"
+        )
+        w_pso = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="pso")
+        rast_expr = (
+            -sum(
+                (genes[i] ** 2 - 10.0 * Cos(2.0 * math.pi * genes[i]))
+                for i in range(n_dim)
+            )
+            - 10.0 * n_dim
+        )
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_pso).fit(fitness_expr=rast_expr),
+            lambda: (
+                ContinuousGA(bounds, pso_cfg).fit(fitness_expr=rast_expr).best_score
+            ),
+            runs,
+        )
+
+    def _gars_cmaes():
+        cma_cfg = ContinuousConfig(
+            n_pop=n_pop,
+            n_gen=n_gen,
+            n_compound=1,
+            mutation_sigma=0.3,
+            algorithm="cmaes",
+        )
+        w_cma = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="cmaes")
+        rast_expr = (
+            -sum(
+                (genes[i] ** 2 - 10.0 * Cos(2.0 * math.pi * genes[i]))
+                for i in range(n_dim)
+            )
+            - 10.0 * n_dim
+        )
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_cma).fit(fitness_expr=rast_expr),
+            lambda: (
+                ContinuousGA(bounds, cma_cfg).fit(fitness_expr=rast_expr).best_score
+            ),
+            runs,
+        )
+
     def _deap():
         from deap import base, creator, tools
 
@@ -1263,6 +1307,8 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
         [
             ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
+            ("gars (pso)", _gars_pso),
+            ("gars (cmaes)", _gars_cmaes),
             ("radiate", _radiate),
             ("deap", _deap),
             ("pygad", _pygad),
@@ -1750,6 +1796,44 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
             runs,
         )
 
+    def _gars_pso():
+        pso_cfg = ContinuousConfig(
+            n_pop=n_pop, n_gen=n_gen, n_compound=1, algorithm="pso"
+        )
+        w_pso = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="pso")
+        rosen_expr = -sum(
+            100.0 * (genes[i + 1] - genes[i] ** 2) ** 2 + (1.0 - genes[i]) ** 2
+            for i in range(n_dim - 1)
+        )
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_pso).fit(fitness_expr=rosen_expr),
+            lambda: (
+                ContinuousGA(bounds, pso_cfg).fit(fitness_expr=rosen_expr).best_score
+            ),
+            runs,
+        )
+
+    def _gars_cmaes():
+        cma_cfg = ContinuousConfig(
+            n_pop=n_pop,
+            n_gen=n_gen,
+            n_compound=1,
+            mutation_sigma=0.2,
+            algorithm="cmaes",
+        )
+        w_cma = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="cmaes")
+        rosen_expr = -sum(
+            100.0 * (genes[i + 1] - genes[i] ** 2) ** 2 + (1.0 - genes[i]) ** 2
+            for i in range(n_dim - 1)
+        )
+        return _bench_loop(
+            lambda: ContinuousGA(bounds, w_cma).fit(fitness_expr=rosen_expr),
+            lambda: (
+                ContinuousGA(bounds, cma_cfg).fit(fitness_expr=rosen_expr).best_score
+            ),
+            runs,
+        )
+
     def _radiate():
         import radiate as rd
 
@@ -1864,6 +1948,8 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
         [
             ("gars (expr)", _gars_expr),
             ("gars (batch)", _gars_batch),
+            ("gars (pso)", _gars_pso),
+            ("gars (cmaes)", _gars_cmaes),
             ("radiate", _radiate),
             ("deap", _deap),
             ("pygad", _pygad),

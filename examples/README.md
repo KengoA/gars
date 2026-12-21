@@ -22,3 +22,4 @@ uv run python examples/<name>.py
 | [spring_design.py](spring_design.py) | `ContinuousGA` | Tension/Compression Spring (3D, 4 nonlinear constraints) |
 | [mixed_optimization.py](mixed_optimization.py) | `MixedGA` | Mixed discrete + continuous `variables` with `constraints_expr` |
 | [pressure_vessel.py](pressure_vessel.py) | `MixedGA` | Pressure Vessel engineering design (mixed 4D, 3 constraints) |
+| [cmaes_and_evaluate.py](cmaes_and_evaluate.py) | `ContinuousGA` | `CMA-ES`, `evaluate_batch`, `max_evals`, `eliminate_duplicates`, `hypervolume`, `pseudo_weights` |

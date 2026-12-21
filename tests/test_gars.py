@@ -31,6 +31,7 @@ from gars import (
     MixedResult,
     MixedSession,
     PairwiseSum,
+    ParetoResult,
     Sin,
     Sqrt,
     Sum,
@@ -1306,3 +1307,332 @@ def test_pso_and_cmaes_continuous_solvers():
 
     with pytest.raises(ValueError, match="Unsupported continuous algorithm"):
         ContinuousConfig(algorithm="bad")
+
+
+def test_combined_evaluate_and_evaluate_batch():
+    # DiscreteGA.fit with evaluate_batch (2-tuple) verifying single call per generation
+    calls = 0
+
+    def disc_eval_batch(pop):
+        nonlocal calls
+        calls += 1
+        scores = [float(sum(ind)) for ind in pop]
+        g = [[float(sum(ind) - 6)] for ind in pop]
+        return scores, g
+
+    res_d = DiscreteGA(
+        uniform_slots(3, 0, 5),
+        DiscreteConfig(
+            n_pop=20, n_gen=5, n_breed=10, n_mutate=10, n_compound=1, seed=1
+        ),
+    ).fit(evaluate_batch=disc_eval_batch)
+    assert res_d.is_feasible
+    assert res_d.best_score == 6.0
+    assert calls == 7  # init + 5 gens + 1 restart (not 14!)
+
+    # DiscreteGA.session + ContinuousGA.session + ContinuousGA.fit + MixedGA.session/fit with evaluate
+    sess_d = DiscreteGA(
+        uniform_slots(2, 0, 5),
+        DiscreteConfig(n_pop=10, n_breed=4, n_mutate=4, seed=1),
+    ).session(evaluate=lambda ind: (float(sum(ind)), [float(ind[0] - 3)]))
+    sess_d.step()
+    assert sess_d.constraint_violations is not None
+
+    res_cf = ContinuousGA(
+        uniform_bounds(2, -2.0, 2.0),
+        ContinuousConfig(
+            n_pop=20,
+            n_gen=6,
+            n_breed=10,
+            n_mutate=10,
+            n_compound=1,
+            minimize=True,
+            seed=2,
+        ),
+    ).fit(evaluate=lambda ind: (ind[0] ** 2 + ind[1] ** 2, [-ind[0]]))
+    assert res_cf.is_feasible
+
+    sess_m = MixedGA(
+        [(0.0, 2.0), [0, 1]],
+        MixedConfig(n_pop=10, n_breed=4, n_mutate=4, seed=3),
+    ).session(evaluate=lambda ind: (float(ind[0] + ind[1]), [float(ind[0] - 1.5)]))
+    sess_m.step()
+    assert sess_m.constraint_violations is not None
+
+    # ContinuousGA.session + MixedGA.fit with evaluate (3-tuple with eq constraint)
+    sess = ContinuousGA(
+        uniform_bounds(2, -2.0, 2.0),
+        ContinuousConfig(n_pop=10, n_breed=4, n_mutate=4, minimize=True, seed=2),
+    ).session(
+        evaluate=lambda ind: (
+            ind[0] ** 2 + ind[1] ** 2,
+            [-ind[0]],
+            [ind[0] + ind[1] - 1.0],
+        )
+    )
+    sess.step()
+    assert sess.constraint_violations is not None
+
+    res_m = MixedGA(
+        [(0.0, 2.0), [0, 1]],
+        MixedConfig(n_pop=20, n_gen=6, n_breed=10, n_mutate=10, n_compound=1, seed=3),
+    ).fit(
+        evaluate=lambda ind: (
+            ind[0] + ind[1],
+            [ind[0] - 1.5],
+            [ind[1] - 1.0],
+        )
+    )
+    assert res_m.is_feasible
+    assert res_m.best_score > 2.0
+
+    # fit_multi with evaluate_batch (3-tuple) and evaluate (2-tuple) on all solvers
+    res_dm = DiscreteGA(
+        uniform_slots(2, 0, 5),
+        DiscreteConfig(n_pop=20, n_gen=4, n_breed=10, n_mutate=10, seed=4),
+    ).fit_multi(
+        evaluate_batch=lambda pop: (
+            [[float(ind[0]), float(ind[1])] for ind in pop],
+            [[float(ind[0] + ind[1] - 5)] for ind in pop],
+            [[0.0] for _ in pop],
+        )
+    )
+    assert len(res_dm.pareto_front[0]) >= 1
+
+    res_cm = ContinuousGA(
+        uniform_bounds(2, 0.0, 2.0),
+        ContinuousConfig(n_pop=20, n_gen=4, n_breed=10, n_mutate=10, seed=5),
+    ).fit_multi(evaluate=lambda ind: ([ind[0], ind[1]], [ind[0] + ind[1] - 2.0]))
+    assert len(res_cm.pareto_front[0]) >= 1
+
+    res_mm = MixedGA(
+        [(0.0, 2.0), [0, 1]],
+        MixedConfig(n_pop=20, n_gen=4, n_breed=10, n_mutate=10, seed=6),
+    ).fit_multi(
+        evaluate_batch=lambda pop: (
+            [[float(ind[0]), float(ind[1])] for ind in pop],
+            [[float(ind[0]) - 1.5] for ind in pop],
+        )
+    )
+    assert len(res_mm.pareto_front[0]) >= 1
+
+    # Cache eviction branch (> 10000 items) & validation errors
+    big_pop = [[i, 0] for i in range(10005)]
+    _ = DiscreteGA(
+        uniform_slots(2, 0, 20000),
+        DiscreteConfig(n_pop=10005, n_gen=0, n_compound=1),
+    ).fit(
+        evaluate=lambda ind: (float(ind[0]), [0.0]),
+        initial_population=big_pop,
+    )
+
+    with pytest.raises(ValueError, match="at most one of evaluate"):
+        DiscreteGA([[0, 1]]).fit(
+            evaluate=lambda x: (0.0, []), evaluate_batch=lambda p: ([], [])
+        )
+    with pytest.raises(ValueError, match="Cannot combine evaluate"):
+        ContinuousGA([(0.0, 1.0)]).fit(
+            evaluate=lambda x: (0.0, []), fitness=lambda x: 0.0
+        )
+    with pytest.raises(ValueError, match="evaluate must return"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=2, n_gen=1, n_compound=1)).fit(
+            evaluate=lambda x: 1.0
+        )
+    with pytest.raises(ValueError, match="evaluate_batch must return"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=2, n_gen=1, n_compound=1)).fit(
+            evaluate_batch=lambda p: [1.0 for _ in p]
+        )
+
+
+def test_budget_limits_and_eliminate_duplicates():
+    # Config validation
+    with pytest.raises(ValueError, match="max_time must be > 0"):
+        DiscreteConfig(max_time=0.0)
+    with pytest.raises(ValueError, match="max_evals must be >= 1"):
+        DiscreteConfig(max_evals=0)
+
+    # max_evals stops early across GA, PSO, CMA-ES, Mixed, and NSGA-II
+    eval_calls = 0
+
+    def count_batch(pop):
+        nonlocal eval_calls
+        eval_calls += len(pop)
+        return [-sum(x * x for x in ind) for ind in pop]
+
+    ContinuousGA(
+        uniform_bounds(2, -1.0, 1.0),
+        ContinuousConfig(
+            n_pop=10, n_gen=50, n_breed=10, n_mutate=10, max_evals=35, seed=1
+        ),
+    ).fit(fitness_batch=count_batch)
+    assert eval_calls <= 60  # stopped far short of 50 gens * 20
+
+    res_pso = ContinuousGA(
+        uniform_bounds(2, -1.0, 1.0),
+        ContinuousConfig(n_pop=10, n_gen=50, algorithm="pso", max_evals=25, seed=1),
+    ).fit(fitness_expr=-(genes[0] ** 2 + genes[1] ** 2))
+    assert len(res_pso.history) <= 3
+
+    res_cma = ContinuousGA(
+        uniform_bounds(2, -1.0, 1.0),
+        ContinuousConfig(n_pop=10, n_gen=50, algorithm="cmaes", max_evals=25, seed=1),
+    ).fit(fitness_expr=-(genes[0] ** 2 + genes[1] ** 2))
+    assert len(res_cma.history) <= 3
+
+    # max_time stops before running all 10000 gens
+    res_t = DiscreteGA(
+        uniform_slots(2, 0, 10),
+        DiscreteConfig(n_pop=10, n_gen=10000, n_compound=5, max_time=0.005, seed=1),
+    ).fit(fitness_expr=genes[0] + genes[1])
+    assert len(res_t.history) < 10000
+
+    # Mixed + Multi max_evals / max_time + eliminate_duplicates=True
+    res_dup_d = DiscreteGA(
+        uniform_slots(2, 0, 2),
+        DiscreteConfig(
+            n_pop=10,
+            n_gen=3,
+            n_breed=10,
+            n_mutate=10,
+            n_compound=1,
+            eliminate_duplicates=True,
+            max_evals=15,
+            seed=1,
+        ),
+    ).fit(fitness_expr=genes[0] + genes[1])
+    assert len({tuple(r) for r in res_dup_d.population}) == len(res_dup_d.population)
+
+    res_dup_c = ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(
+            n_pop=10,
+            n_gen=3,
+            n_breed=10,
+            n_mutate=10,
+            n_compound=1,
+            eliminate_duplicates=True,
+            seed=1,
+        ),
+    ).fit(fitness_expr=genes[0] + genes[1], initial_population=[[0.5, 0.5]] * 5)
+    assert len({tuple(r) for r in res_dup_c.population}) == len(res_dup_c.population)
+
+    res_dup_m = MixedGA(
+        [(0.0, 1.0), [0, 1]],
+        MixedConfig(
+            n_pop=10,
+            n_gen=3,
+            n_breed=10,
+            n_mutate=10,
+            n_compound=1,
+            eliminate_duplicates=True,
+            max_time=0.5,
+            seed=1,
+        ),
+    ).fit(fitness_expr=genes[0] + genes[1], initial_population=[[0.5, 1.0]] * 5)
+    assert len({tuple(r) for r in res_dup_m.population}) == len(res_dup_m.population)
+
+    # NSGA-II max_evals + max_time + eliminate_duplicates
+    DiscreteGA(
+        uniform_slots(2, 0, 5),
+        DiscreteConfig(
+            n_pop=10,
+            n_gen=20,
+            n_breed=10,
+            n_mutate=10,
+            eliminate_duplicates=True,
+            max_evals=20,
+            seed=1,
+        ),
+    ).fit_multi(objectives_expr=[genes[0], genes[1]])
+
+    ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(
+            n_pop=10,
+            n_gen=100,
+            n_breed=10,
+            n_mutate=10,
+            eliminate_duplicates=True,
+            max_time=0.005,
+            seed=1,
+        ),
+    ).fit_multi(objectives_expr=[genes[0], genes[1]])
+
+    MixedGA(
+        [(0.0, 1.0), [0, 1]],
+        MixedConfig(
+            n_pop=10,
+            n_gen=100,
+            n_breed=10,
+            n_mutate=10,
+            eliminate_duplicates=True,
+            max_evals=20,
+            max_time=0.5,
+            seed=1,
+        ),
+    ).fit_multi(objectives_expr=[genes[0], genes[1]])
+
+
+def test_pareto_indicators_and_mcdm():
+    # 2D maximization front: (1, 3), (2, 2), (3, 1) with ref (0, 0) -> HV = 1*3 + 1*2 + 1*1 = 6.0
+    pr = ParetoResult(
+        population=[[1], [2], [3], [0]],
+        objectives=[[1.0, 3.0], [2.0, 2.0], [3.0, 1.0], [0.5, 0.5]],
+        ranks=[0, 0, 0, 1],
+    )
+    assert pr.hypervolume([0.0, 0.0]) == pytest.approx(6.0)
+    assert pr.igd([[1.0, 3.0], [3.0, 1.0]]) == pytest.approx(0.0)
+    ind, obj = pr.pseudo_weights([1.0, 0.0])
+    assert ind == [3] and obj == [3.0, 1.0]
+
+    # 1D and 3D hypervolume
+    pr1 = ParetoResult(population=[[1], [2]], objectives=[[2.0], [5.0]], ranks=[0, 0])
+    assert pr1.hypervolume([1.0]) == pytest.approx(4.0)
+    pr3 = ParetoResult(
+        population=[[1], [2]],
+        objectives=[[2.0, 2.0, 2.0], [3.0, 1.0, 3.0]],
+        ranks=[0, 0],
+    )
+    assert pr3.hypervolume([0.0, 0.0, 0.0]) == pytest.approx(13.0)
+
+    # Minimization mode
+    pr_min = ParetoResult(
+        population=[[1], [2]],
+        objectives=[[1.0, 2.0], [2.0, 1.0]],
+        ranks=[0, 0],
+        minimize=True,
+    )
+    assert pr_min.hypervolume([3.0, 3.0]) == pytest.approx(3.0)
+    ind_m, _ = pr_min.pseudo_weights([0.9, 0.1])
+    assert ind_m == [1]
+
+    # Degenerate identical span in pseudo_weights
+    pr_same = ParetoResult(
+        population=[[1], [2]],
+        objectives=[[1.0, 2.0], [1.0, 2.0]],
+        ranks=[0, 0],
+    )
+    assert pr_same.pseudo_weights([1.0, 1.0])[0] == [1]
+
+    # Empty front and validation errors
+    pr_empty: ParetoResult[int] = ParetoResult(
+        population=[[0]], objectives=[[1.0, 1.0]], ranks=[1]
+    )
+    assert pr_empty.hypervolume([0.0, 0.0]) == 0.0
+    assert (
+        ParetoResult(population=[[0]], objectives=[[0.0, 0.0]], ranks=[0]).hypervolume(
+            [1.0, 1.0]
+        )
+        == 0.0
+    )
+
+    with pytest.raises(ValueError, match="ref_point length"):
+        pr.hypervolume([0.0])
+    with pytest.raises(ValueError, match="must be non-empty"):
+        pr_empty.igd([[0.0, 0.0]])
+    with pytest.raises(ValueError, match="Pareto front is empty"):
+        pr_empty.pseudo_weights([1.0, 1.0])
+    with pytest.raises(ValueError, match="weights length"):
+        pr.pseudo_weights([1.0])
+    with pytest.raises(ValueError, match="non-negative with positive sum"):
+        pr.pseudo_weights([0.0, 0.0])

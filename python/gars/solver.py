@@ -1,5 +1,6 @@
 """High-level Python interface for the gars Rust genetic algorithm solver."""
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
@@ -22,18 +23,27 @@ T = TypeVar("T")
 
 @dataclass
 class ParetoResult(Generic[T]):
-    """Multi-objective NSGA-II result returned by ``fit_multi()``.
+    """Multi-objective NSGA-II / NSGA-III result returned by ``fit_multi()``.
 
     Attributes:
         population: Final population of individuals.
         objectives: Objective vectors aligned with ``population``.
         ranks: Non-dominated Pareto rank for each individual (``0`` = Pareto front).
+        constraint_violations: Total constraint violations when constraints were provided.
+        minimize: Whether objectives were minimized instead of maximized.
+
+    Methods:
+        pareto_front: Return feasible rank-0 ``(individuals, objectives)``.
+        hypervolume(ref_point): Exact hypervolume dominated by the feasible Pareto front.
+        igd(reference_front): Inverted Generational Distance to a reference front.
+        pseudo_weights(weights): Select best compromise ``(individual, objectives)``.
     """
 
     population: list[list[T]]
     objectives: list[list[float]]
     ranks: list[int]
     constraint_violations: list[float] | None = None
+    minimize: bool = False
 
     @property
     def pareto_front(self) -> tuple[list[list[T]], list[list[float]]]:
@@ -45,6 +55,177 @@ class ParetoResult(Generic[T]):
             if r == 0 and (cvs is None or cvs[i] <= 0.0)
         ]
         return [self.population[i] for i in idx], [self.objectives[i] for i in idx]
+
+    def hypervolume(self, ref_point: Sequence[float]) -> float:
+        """Compute the exact hypervolume dominated by the feasible Pareto front."""
+        _, objs = self.pareto_front
+        if not objs:
+            return 0.0
+        m = len(objs[0])
+        if len(ref_point) != m:
+            raise ValueError(
+                f"ref_point length ({len(ref_point)}) must match objective count ({m})"
+            )
+        ref = [-float(r) if self.minimize else float(r) for r in ref_point]
+        pts: list[list[float]] = []
+        for row in objs:
+            shifted = [
+                (-row[k] if self.minimize else row[k]) - ref[k] for k in range(m)
+            ]
+            if all(v > 0.0 for v in shifted):
+                pts.append(shifted)
+        return _hv_recursive(pts, m)
+
+    def igd(self, reference_front: Sequence[Sequence[float]]) -> float:
+        """Compute Inverted Generational Distance to ``reference_front``."""
+        _, objs = self.pareto_front
+        if not objs or not reference_front:
+            raise ValueError("Pareto front and reference_front must be non-empty")
+        total = 0.0
+        for ref_pt in reference_front:
+            total += min(math.dist(ref_pt, pt) for pt in objs)
+        return total / len(reference_front)
+
+    def pseudo_weights(self, weights: Sequence[float]) -> tuple[list[T], list[float]]:
+        """Select the best compromise ``(individual, objectives)`` for ``weights``."""
+        inds, objs = self.pareto_front
+        if not inds:
+            raise ValueError("Pareto front is empty")
+        m = len(objs[0])
+        if len(weights) != m:
+            raise ValueError(
+                f"weights length ({len(weights)}) must match objective count ({m})"
+            )
+        if any(w < 0.0 for w in weights) or sum(weights) <= 0.0:
+            raise ValueError("weights must be non-negative with positive sum")
+        w_sum = float(sum(weights))
+        norm_w = [float(w) / w_sum for w in weights]
+        mins = [min(row[k] for row in objs) for k in range(m)]
+        maxs = [max(row[k] for row in objs) for k in range(m)]
+        best_idx = 0
+        best_util = float("-inf")
+        for i, row in enumerate(objs):
+            util = 0.0
+            for k in range(m):
+                span = maxs[k] - mins[k]
+                if span == 0.0:
+                    norm_val = 1.0
+                elif self.minimize:
+                    norm_val = (maxs[k] - row[k]) / span
+                else:
+                    norm_val = (row[k] - mins[k]) / span
+                util += norm_w[k] * norm_val
+            if util > best_util:
+                best_util = util
+                best_idx = i
+        return inds[best_idx], objs[best_idx]
+
+
+def _hv_recursive(pts: list[list[float]], m: int) -> float:
+    if not pts:
+        return 0.0
+    if m == 1:
+        return max(p[0] for p in pts)
+    if m == 2:
+        pts_sorted = sorted(pts, key=lambda p: p[0], reverse=True)
+        hv = 0.0
+        max_y = 0.0
+        for p in pts_sorted:
+            x, y = p[0], p[1]
+            if y > max_y:
+                hv += x * (y - max_y)
+                max_y = y
+        return hv
+    pts_sorted = sorted(pts, key=lambda p: p[m - 1])
+    hv = 0.0
+    prev_z = 0.0
+    for i, p in enumerate(pts_sorted):
+        dz = p[m - 1] - prev_z
+        if dz > 0.0:
+            hv += dz * _hv_recursive(pts_sorted[i:], m - 1)
+            prev_z = p[m - 1]
+    return hv
+
+
+def _adapt_evaluate_args(
+    evaluate: Callable[[list[Any]], Any] | None,
+    evaluate_batch: Callable[[list[list[Any]]], Any] | None,
+    other_args: tuple[Any, ...],
+) -> tuple[
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+    Callable[..., Any] | None,
+]:
+    """Adapt combined ``evaluate`` / ``evaluate_batch`` into cached callbacks."""
+    if evaluate is not None and evaluate_batch is not None:
+        raise ValueError("Provide at most one of evaluate or evaluate_batch")
+    if (evaluate is not None or evaluate_batch is not None) and any(
+        x is not None for x in other_args
+    ):
+        raise ValueError(
+            "Cannot combine evaluate/evaluate_batch with separate fitness/objectives or constraint arguments"
+        )
+    if evaluate_batch is not None:
+        last: dict[str, Any] = {}
+
+        def ensure_batch(pop: list[list[Any]]) -> None:
+            if last.get("pop") != pop:
+                res = evaluate_batch(pop)
+                if not isinstance(res, tuple) or len(res) not in (2, 3):
+                    raise ValueError(
+                        "evaluate_batch must return (scores, g_constraints) or (scores, g_constraints, h_constraints)"
+                    )
+                last["pop"] = [list(r) for r in pop]
+                last["primary"] = res[0]
+                last["g"] = res[1]
+                last["h"] = res[2] if len(res) == 3 else None
+
+        def primary_batch(pop: list[list[Any]]) -> Any:
+            ensure_batch(pop)
+            return last["primary"]
+
+        def g_batch(pop: list[list[Any]]) -> Any:
+            ensure_batch(pop)
+            return last["g"]
+
+        def h_batch(pop: list[list[Any]]) -> Any:
+            ensure_batch(pop)
+            h = last["h"]
+            return h if h is not None else [[] for _ in pop]
+
+        return None, primary_batch, None, g_batch, None, h_batch
+
+    assert evaluate is not None
+    cache: dict[tuple[Any, ...], tuple[Any, Any, Any]] = {}
+
+    def eval_one(ind: list[Any]) -> tuple[Any, Any, Any]:
+        key = tuple(ind)
+        if key not in cache:
+            if len(cache) > 10000:
+                cache.clear()
+            res = evaluate(ind)
+            if not isinstance(res, tuple) or len(res) not in (2, 3):
+                raise ValueError(
+                    "evaluate must return (score, g_constraints) or (score, g_constraints, h_constraints)"
+                )
+            h = res[2] if len(res) == 3 else None
+            cache[key] = (res[0], res[1], h)
+        return cache[key]
+
+    def primary_single(ind: list[Any]) -> Any:
+        return eval_one(ind)[0]
+
+    def g_single(ind: list[Any]) -> Any:
+        return eval_one(ind)[1]
+
+    def h_single(ind: list[Any]) -> Any:
+        h = eval_one(ind)[2]
+        return h if h is not None else ()
+
+    return primary_single, None, g_single, None, h_single, None
 
 
 def _validate_constraint_args(
@@ -159,9 +340,24 @@ def uniform_slots(n_genes: int, low: int, high: int) -> list[list[int]]:
 class _BaseConfig:
     """Shared solver configuration inherited by all GA config classes.
 
-    Note:
-        All ``gars`` solvers maximize ``fitness`` / ``objectives``. To minimize
-        an expression ``f(x)``, pass ``-f(x)``.
+    Attributes:
+        n_pop: Population size (and per-round restart size).
+        n_gen: Generations per compound round.
+        n_breed: Children generated by crossover per generation.
+        n_mutate: Mutated individuals added per generation.
+        n_compound: Number of compound restart rounds.
+        selection: Parent selection strategy (``"elitism"`` or ``"tournament"``).
+        tournament_k: Tournament size when ``selection="tournament"``.
+        seed: Optional RNG seed for reproducibility.
+        parallel_threshold: Population size threshold for Rayon parallelism.
+        patience: Stop early if ``best_score`` improves by ``<= tol`` for ``patience`` gens.
+        tol: Minimum improvement threshold for ``patience``.
+        target_score: Stop immediately once a feasible solution reaches this score.
+        minimize: If True, minimize objectives/fitness instead of maximizing.
+        eq_tol: Feasibility tolerance for equality constraints ``|h(x)| <= eq_tol``.
+        max_time: Optional wall-clock time budget in seconds.
+        max_evals: Optional evaluation-count budget.
+        eliminate_duplicates: If True, deduplicate identical individuals before evaluation.
     """
 
     n_pop: int = 1000
@@ -178,6 +374,9 @@ class _BaseConfig:
     target_score: float | None = None
     minimize: bool = False
     eq_tol: float = 1e-6
+    max_time: float | None = None
+    max_evals: int | None = None
+    eliminate_duplicates: bool = False
 
     def __post_init__(self) -> None:
         if self.n_pop < 1:
@@ -190,6 +389,10 @@ class _BaseConfig:
             raise ValueError("tol must be >= 0")
         if self.eq_tol < 0.0:
             raise ValueError("eq_tol must be >= 0")
+        if self.max_time is not None and self.max_time <= 0.0:
+            raise ValueError("max_time must be > 0")
+        if self.max_evals is not None and self.max_evals < 1:
+            raise ValueError("max_evals must be >= 1")
 
 
 @dataclass
@@ -368,6 +571,8 @@ class DiscreteGA:
         | None = None,
         eq_constraints_expr: Sequence[Expr] | None = None,
         repair: Callable[[list[int]], Sequence[int]] | None = None,
+        evaluate: Callable[[list[int]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
     ) -> GASession:
         """Create a stateful Rust :class:`GASession` for step-by-step control.
 
@@ -376,6 +581,30 @@ class DiscreteGA:
         ``scores``, ``constraint_violations``, ``best_score``, and
         ``best_individual`` without copying the population across FFI between steps.
         """
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                fitness,
+                fitness_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    fitness,
+                    fitness_batch,
+                    fitness_expr,
+                    fitness_capsule,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_node = self._validate_fitness_args(
             fitness, fitness_batch, fitness_expr, fitness_capsule
         )
@@ -417,6 +646,7 @@ class DiscreteGA:
             eq_constraints,
             self.config.eq_tol,
             repair,
+            self.config.eliminate_duplicates,
         )
 
     def fit(
@@ -437,6 +667,8 @@ class DiscreteGA:
         | None = None,
         eq_constraints_expr: Sequence[Expr] | None = None,
         repair: Callable[[list[int]], Sequence[int]] | None = None,
+        evaluate: Callable[[list[int]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
     ) -> DiscreteResult:
         """Run the genetic algorithm and return the final population and scores.
 
@@ -460,11 +692,39 @@ class DiscreteGA:
             eq_constraints_expr: Sequence of :class:`~gars.expr.Expr` equality constraints.
             repair: Optional callback ``(ind) -> repaired_ind`` applied after
                 initialization and mutation.
+            evaluate: Combined per-individual callback returning ``(score, g)``
+                or ``(score, g, h)`` in a single pass.
+            evaluate_batch: Combined batched callback returning ``(scores, g)``
+                or ``(scores, g, h)`` in a single pass.
 
         Returns:
             A :class:`DiscreteResult` containing ``population``, ``scores``,
             ``history``, ``is_feasible``, and ``constraint_violations``.
         """
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                fitness,
+                fitness_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    fitness,
+                    fitness_batch,
+                    fitness_expr,
+                    fitness_capsule,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_node = self._validate_fitness_args(
             fitness, fitness_batch, fitness_expr, fitness_capsule
         )
@@ -511,6 +771,9 @@ class DiscreteGA:
             eq_constraints,
             self.config.eq_tol,
             repair,
+            self.config.max_time,
+            self.config.max_evals,
+            self.config.eliminate_duplicates,
         )
         return DiscreteResult(
             population=pop,
@@ -540,9 +803,34 @@ class DiscreteGA:
         repair: Callable[[list[int]], Sequence[int]] | None = None,
         algorithm: str = "nsga2",
         n_partitions: int = 12,
+        evaluate: Callable[[list[int]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
     ) -> ParetoResult[int]:
         """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                objectives,
+                objectives_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    objectives,
+                    objectives_batch,
+                    objectives_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_nodes = _validate_objectives_args(
             objectives, objectives_batch, objectives_expr
         )
@@ -584,12 +872,16 @@ class DiscreteGA:
             repair,
             algorithm,
             n_partitions,
+            self.config.max_time,
+            self.config.max_evals,
+            self.config.eliminate_duplicates,
         )
         return ParetoResult(
             population=pop,
             objectives=objs,
             ranks=ranks,
             constraint_violations=cvs,
+            minimize=self.config.minimize,
         )
 
 
@@ -600,12 +892,13 @@ GAResult = DiscreteResult
 
 @dataclass
 class ContinuousConfig(_BaseConfig):
-    """Configuration for continuous floating-point GA runs (:class:`ContinuousGA`).
+    """Configuration for continuous optimization runs (:class:`ContinuousGA`).
 
     Attributes:
-        crossover: Crossover operator (``"sbx"``, ``"blend"``, or ``"uniform"``).
+        algorithm: Continuous solver (``"ga"``, ``"pso"``, or ``"cmaes"``).
+        crossover: Crossover operator (``"sbx"``, ``"blend"``, ``"uniform"``, or ``"de"``).
         mutation: Mutation operator (``"gaussian"`` or ``"polynomial"``).
-        mutation_sigma: Gaussian mutation std dev as a fraction of ``(high - low)``.
+        mutation_sigma: Gaussian std dev (or CMA-ES initial step size) as a fraction of ``(high - low)``.
     """
 
     crossover: str = "sbx"
@@ -660,6 +953,8 @@ class ContinuousGA:
         | None = None,
         eq_constraints_expr: Sequence[Expr] | None = None,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
+        evaluate: Callable[[list[float]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ContinuousSession:
         """Create a stateful Rust :class:`ContinuousSession` for step-by-step control.
 
@@ -668,6 +963,29 @@ class ContinuousGA:
         ``scores``, ``constraint_violations``, ``best_score``, and
         ``best_individual`` without copying the population across FFI between steps.
         """
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                fitness,
+                fitness_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    fitness,
+                    fitness_batch,
+                    fitness_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
@@ -702,6 +1020,7 @@ class ContinuousGA:
             eq_constraints,
             self.config.eq_tol,
             repair,
+            self.config.eliminate_duplicates,
         )
 
     def fit(
@@ -721,6 +1040,8 @@ class ContinuousGA:
         | None = None,
         eq_constraints_expr: Sequence[Expr] | None = None,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
+        evaluate: Callable[[list[float]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ContinuousResult:
         """Run the continuous GA and return the final population and scores.
 
@@ -740,11 +1061,38 @@ class ContinuousGA:
             eq_constraints_batch: Batched equality constraint callback.
             eq_constraints_expr: Sequence of :class:`~gars.expr.Expr` equality constraints.
             repair: Optional callback ``(ind) -> repaired_ind``.
+            evaluate: Combined per-individual callback returning ``(score, g)``
+                or ``(score, g, h)`` in a single pass.
+            evaluate_batch: Combined batched callback returning ``(scores, g)``
+                or ``(scores, g, h)`` in a single pass.
 
         Returns:
             A :class:`ContinuousResult` with ``best_individual``, ``best_score``,
             ``history``, ``is_feasible``, and ``constraint_violations``.
         """
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                fitness,
+                fitness_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    fitness,
+                    fitness_batch,
+                    fitness_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
@@ -785,6 +1133,9 @@ class ContinuousGA:
             self.config.eq_tol,
             repair,
             self.config.algorithm,
+            self.config.max_time,
+            self.config.max_evals,
+            self.config.eliminate_duplicates,
         )
         return ContinuousResult(
             population=pop,
@@ -814,9 +1165,34 @@ class ContinuousGA:
         repair: Callable[[list[float]], Sequence[float]] | None = None,
         algorithm: str = "nsga2",
         n_partitions: int = 12,
+        evaluate: Callable[[list[float]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ParetoResult[float]:
         """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                objectives,
+                objectives_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    objectives,
+                    objectives_batch,
+                    objectives_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_nodes = _validate_objectives_args(
             objectives, objectives_batch, objectives_expr
         )
@@ -854,12 +1230,16 @@ class ContinuousGA:
             repair,
             algorithm,
             n_partitions,
+            self.config.max_time,
+            self.config.max_evals,
+            self.config.eliminate_duplicates,
         )
         return ParetoResult(
             population=pop,
             objectives=objs,
             ranks=ranks,
             constraint_violations=cvs,
+            minimize=self.config.minimize,
         )
 
 
@@ -935,6 +1315,8 @@ class MixedGA:
         | None = None,
         eq_constraints_expr: Sequence[Expr] | None = None,
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
+        evaluate: Callable[[list[int | float]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
     ) -> MixedSession:
         """Create a stateful Rust :class:`MixedSession` for step-by-step control.
 
@@ -943,6 +1325,29 @@ class MixedGA:
         ``scores``, ``constraint_violations``, ``best_score``, and
         ``best_individual`` while preserving ``int`` vs ``float`` gene types.
         """
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                fitness,
+                fitness_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    fitness,
+                    fitness_batch,
+                    fitness_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
@@ -977,6 +1382,7 @@ class MixedGA:
             eq_constraints,
             self.config.eq_tol,
             repair,
+            self.config.eliminate_duplicates,
         )
 
     def fit(
@@ -1001,8 +1407,33 @@ class MixedGA:
         | None = None,
         eq_constraints_expr: Sequence[Expr] | None = None,
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
+        evaluate: Callable[[list[int | float]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
     ) -> MixedResult:
         """Run the mixed-variable GA and return the final population and scores."""
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                fitness,
+                fitness_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    fitness,
+                    fitness_batch,
+                    fitness_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
@@ -1042,6 +1473,9 @@ class MixedGA:
             eq_constraints,
             self.config.eq_tol,
             repair,
+            self.config.max_time,
+            self.config.max_evals,
+            self.config.eliminate_duplicates,
         )
         return MixedResult(
             population=pop,
@@ -1075,9 +1509,34 @@ class MixedGA:
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
         algorithm: str = "nsga2",
         n_partitions: int = 12,
+        evaluate: Callable[[list[int | float]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
     ) -> ParetoResult[int | float]:
         """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
+        if evaluate is not None or evaluate_batch is not None:
+            (
+                objectives,
+                objectives_batch,
+                constraints,
+                constraints_batch,
+                eq_constraints,
+                eq_constraints_batch,
+            ) = _adapt_evaluate_args(
+                evaluate,
+                evaluate_batch,
+                (
+                    objectives,
+                    objectives_batch,
+                    objectives_expr,
+                    constraints,
+                    constraints_batch,
+                    constraints_expr,
+                    eq_constraints,
+                    eq_constraints_batch,
+                    eq_constraints_expr,
+                ),
+            )
         expr_nodes = _validate_objectives_args(
             objectives, objectives_batch, objectives_expr
         )
@@ -1115,10 +1574,14 @@ class MixedGA:
             repair,
             algorithm,
             n_partitions,
+            self.config.max_time,
+            self.config.max_evals,
+            self.config.eliminate_duplicates,
         )
         return ParetoResult(
             population=pop,
             objectives=objs,
             ranks=ranks,
             constraint_violations=cvs,
+            minimize=self.config.minimize,
         )
