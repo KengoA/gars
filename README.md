@@ -1,12 +1,14 @@
 # gars
 
-Genetic algorithm solver for Python with a Rust (PyO3 + Rayon) backend.
+Genetic algorithm and evolutionary optimization solver for Python backed by Rust (PyO3 + Rayon).
 
-- Solvers: `DiscreteGA`, `ContinuousGA` (`ga`, `pso`, `cmaes`, `sep-cmaes`, `de`), and `MixedGA`
-- Single- and multi-objective: `.fit()` and `.fit_multi()` (`nsga2`, `nsga3`, `moead`)
-- Constraints: `g(x) <= 0` and `h(x) = 0` via Deb's feasibility rules
-- Evaluation: `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` (Rust IR), `fitness_capsule` (`PyCapsule`)
-- Controls: `minimize`, `initial_population`, `patience` / `target_score` / `max_time` / `max_evals`, `eliminate_duplicates`, `.session()`
+| Solver | Search Space | Single-Objective (`.fit`) | Multi-Objective (`.fit_multi`) | Evaluation |
+| --- | --- | --- | --- | --- |
+| `DiscreteGA` | `int` slots / permutations (`unique=True`) | `ga` (`uniform`, `one_point`, `two_point`) | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr`, `fitness_capsule` |
+| `ContinuousGA` | `float` bounds | `ga` (`sbx`, `blend`, `uniform`, `de`), `pso` (`gbest`, `lbest`), `cmaes`, `sep-cmaes` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` |
+| `MixedGA` | `int` + `float` variables | `ga` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` |
+
+Supports inequality (`g(x) <= 0`) and equality (`h(x) = 0`) constraints, `minimize=True`, `max_time` / `max_evals` / `patience` stopping, `eliminate_duplicates`, `initial_population`, and stateful `.session()` loops.
 
 > By default, solvers maximize `fitness` and `objectives`. Set `minimize=True` on the config (or pass `-f(x)`) to minimize.
 
