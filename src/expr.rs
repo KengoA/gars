@@ -62,6 +62,128 @@ impl MathOp {
     }
 
     #[inline]
+    fn is_unary(self) -> bool {
+        matches!(
+            self,
+            Self::Neg | Self::Abs | Self::Sin | Self::Cos | Self::Exp | Self::Sqrt | Self::Log
+        )
+    }
+
+    #[inline]
+    fn apply_vec_unary(self, top: &mut [f64]) {
+        match self {
+            Self::Neg => {
+                for v in top {
+                    *v = -*v;
+                }
+            }
+            Self::Abs => {
+                for v in top {
+                    *v = v.abs();
+                }
+            }
+            Self::Sin => {
+                for v in top {
+                    *v = v.sin();
+                }
+            }
+            Self::Cos => {
+                for v in top {
+                    *v = v.cos();
+                }
+            }
+            Self::Exp => {
+                for v in top {
+                    *v = v.exp();
+                }
+            }
+            Self::Sqrt => {
+                for v in top {
+                    *v = v.max(0.0).sqrt();
+                }
+            }
+            Self::Log => {
+                for v in top {
+                    *v = v.ln();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn apply_vec_binary(self, a: &mut [f64], b: &[f64]) {
+        match self {
+            Self::Add => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+            }
+            Self::Sub => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x -= y;
+                }
+            }
+            Self::Mul => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x *= y;
+                }
+            }
+            Self::Div => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = if y == 0.0 { 0.0 } else { *x / y };
+                }
+            }
+            Self::Pow => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = x.powf(y);
+                }
+            }
+            Self::Min => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = x.min(y);
+                }
+            }
+            Self::Max => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = x.max(y);
+                }
+            }
+            Self::Lt => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = f64::from(*x < y);
+                }
+            }
+            Self::Le => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = f64::from(*x <= y);
+                }
+            }
+            Self::Gt => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = f64::from(*x > y);
+                }
+            }
+            Self::Ge => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = f64::from(*x >= y);
+                }
+            }
+            Self::Eq => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = f64::from(*x == y);
+                }
+            }
+            Self::Ne => {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = f64::from(*x != y);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
     fn apply(self, stack: &mut EvalStack) {
         match self {
             Self::Neg => {
@@ -180,6 +302,12 @@ impl EvalStack {
     }
 
     #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+    }
+
+    #[inline]
     fn push(&mut self, val: f64) {
         if self.len < INLINE_STACK_CAP {
             self.inline[self.len] = val;
@@ -201,6 +329,9 @@ impl EvalStack {
     }
 }
 
+const VEC_CHUNK: usize = 64;
+const VEC_STACK_CAP: usize = 8;
+
 #[derive(Clone, Debug)]
 enum PairInstr {
     Const(f64),
@@ -208,8 +339,27 @@ enum PairInstr {
     IdxJ,
     GeneI,
     GeneJ,
-    LookupPos { table: Vec<f64>, stride: usize },
-    LookupGenes { table: Vec<f64>, stride: usize },
+    SubGenes,
+    AbsSubGenes,
+    EqGenes,
+    NeGenes,
+    SubIdxJI,
+    SubIdxIJ,
+    AbsSubIdx,
+    LookupPos {
+        table: Vec<f64>,
+        stride: usize,
+    },
+    LookupGenes {
+        table: Vec<f64>,
+        stride: usize,
+    },
+    MulLookupPosGenes {
+        pos_table: Vec<f64>,
+        pos_stride: usize,
+        gene_table: Vec<f64>,
+        gene_stride: usize,
+    },
     Math(MathOp),
     JumpIfZero(usize),
     Jump(usize),
@@ -218,6 +368,7 @@ enum PairInstr {
 #[derive(Clone, Debug)]
 pub struct CompiledPairExpr {
     code: Vec<PairInstr>,
+    can_vectorize: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -410,20 +561,342 @@ impl CompiledPairExpr {
                 }
             }
         }
-        Ok(Self { code })
+        let code = Self::peephole_pass(Self::peephole_pass(code));
+        let can_vectorize = Self::check_vectorizable(&code);
+        Ok(Self {
+            code,
+            can_vectorize,
+        })
+    }
+
+    fn peephole_pass(code: Vec<PairInstr>) -> Vec<PairInstr> {
+        let n = code.len();
+        if n < 2 {
+            return code;
+        }
+        let mut is_target = vec![false; n + 1];
+        for ins in &code {
+            match *ins {
+                PairInstr::JumpIfZero(t) | PairInstr::Jump(t) => {
+                    if t <= n {
+                        is_target[t] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut old_to_new = vec![0usize; n + 1];
+        let mut p = 0usize;
+        while p < n {
+            old_to_new[p] = out.len();
+            if p + 3 <= n && !is_target[p + 1] && !is_target[p + 2] {
+                let fused3 = match (&code[p], &code[p + 1], &code[p + 2]) {
+                    (PairInstr::GeneI, PairInstr::GeneJ, PairInstr::Math(MathOp::Sub)) => {
+                        Some(PairInstr::SubGenes)
+                    }
+                    (PairInstr::GeneI, PairInstr::GeneJ, PairInstr::Math(MathOp::Eq)) => {
+                        Some(PairInstr::EqGenes)
+                    }
+                    (PairInstr::GeneI, PairInstr::GeneJ, PairInstr::Math(MathOp::Ne)) => {
+                        Some(PairInstr::NeGenes)
+                    }
+                    (PairInstr::IdxJ, PairInstr::IdxI, PairInstr::Math(MathOp::Sub)) => {
+                        Some(PairInstr::SubIdxJI)
+                    }
+                    (PairInstr::IdxI, PairInstr::IdxJ, PairInstr::Math(MathOp::Sub)) => {
+                        Some(PairInstr::SubIdxIJ)
+                    }
+                    (
+                        PairInstr::LookupPos {
+                            table: pt,
+                            stride: ps,
+                        },
+                        PairInstr::LookupGenes {
+                            table: gt,
+                            stride: gs,
+                        },
+                        PairInstr::Math(MathOp::Mul),
+                    )
+                    | (
+                        PairInstr::LookupGenes {
+                            table: gt,
+                            stride: gs,
+                        },
+                        PairInstr::LookupPos {
+                            table: pt,
+                            stride: ps,
+                        },
+                        PairInstr::Math(MathOp::Mul),
+                    ) => Some(PairInstr::MulLookupPosGenes {
+                        pos_table: pt.clone(),
+                        pos_stride: *ps,
+                        gene_table: gt.clone(),
+                        gene_stride: *gs,
+                    }),
+                    _ => None,
+                };
+                if let Some(ins) = fused3 {
+                    out.push(ins);
+                    p += 3;
+                    continue;
+                }
+            }
+            if p + 2 <= n && !is_target[p + 1] {
+                let fused2 = match (&code[p], &code[p + 1]) {
+                    (PairInstr::SubGenes, PairInstr::Math(MathOp::Abs)) => {
+                        Some(PairInstr::AbsSubGenes)
+                    }
+                    (PairInstr::SubIdxJI | PairInstr::SubIdxIJ, PairInstr::Math(MathOp::Abs)) => {
+                        Some(PairInstr::AbsSubIdx)
+                    }
+                    _ => None,
+                };
+                if let Some(ins) = fused2 {
+                    out.push(ins);
+                    p += 2;
+                    continue;
+                }
+            }
+            out.push(code[p].clone());
+            p += 1;
+        }
+        old_to_new[n] = out.len();
+        for ins in &mut out {
+            match ins {
+                PairInstr::JumpIfZero(t) | PairInstr::Jump(t) => {
+                    *t = old_to_new[*t];
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn check_vectorizable(code: &[PairInstr]) -> bool {
+        let mut depth = 0usize;
+        let mut max_depth = 0usize;
+        for ins in code {
+            match ins {
+                PairInstr::Jump(_) | PairInstr::JumpIfZero(_) => return false,
+                PairInstr::Math(mop) => {
+                    if mop.is_unary() {
+                        if depth < 1 {
+                            return false;
+                        }
+                    } else {
+                        if depth < 2 {
+                            return false;
+                        }
+                        depth -= 1;
+                    }
+                }
+                _ => {
+                    depth += 1;
+                    if depth > max_depth {
+                        max_depth = depth;
+                    }
+                }
+            }
+        }
+        depth == 1 && max_depth <= VEC_STACK_CAP
     }
 
     #[inline]
-    pub fn eval(&self, i: usize, j: usize, gi: i64, gj: i64) -> f64 {
-        let mut stack = EvalStack::new();
+    #[allow(clippy::too_many_arguments)]
+    fn exec_vec_chunk(
+        &self,
+        len: usize,
+        i_buf: &[usize; VEC_CHUNK],
+        j_buf: &[usize; VEC_CHUNK],
+        gi_f: &[f64; VEC_CHUNK],
+        gj_f: &[f64; VEC_CHUNK],
+        genes_i64: Option<(&[i64; VEC_CHUNK], &[i64; VEC_CHUNK])>,
+        sbuf: &mut [[f64; VEC_CHUNK]; VEC_STACK_CAP],
+    ) -> f64 {
+        let mut sp = 0usize;
+        for ins in &self.code {
+            match ins {
+                PairInstr::Const(v) => {
+                    sbuf[sp][..len].fill(*v);
+                    sp += 1;
+                }
+                PairInstr::IdxI => {
+                    for (d, &iv) in sbuf[sp][..len].iter_mut().zip(&i_buf[..len]) {
+                        *d = iv as f64;
+                    }
+                    sp += 1;
+                }
+                PairInstr::IdxJ => {
+                    for (d, &jv) in sbuf[sp][..len].iter_mut().zip(&j_buf[..len]) {
+                        *d = jv as f64;
+                    }
+                    sp += 1;
+                }
+                PairInstr::GeneI => {
+                    sbuf[sp][..len].copy_from_slice(&gi_f[..len]);
+                    sp += 1;
+                }
+                PairInstr::GeneJ => {
+                    sbuf[sp][..len].copy_from_slice(&gj_f[..len]);
+                    sp += 1;
+                }
+                PairInstr::SubGenes => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = gi_f[k] - gj_f[k];
+                    }
+                    sp += 1;
+                }
+                PairInstr::AbsSubGenes => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = (gi_f[k] - gj_f[k]).abs();
+                    }
+                    sp += 1;
+                }
+                PairInstr::EqGenes => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = f64::from(gi_f[k] == gj_f[k]);
+                    }
+                    sp += 1;
+                }
+                PairInstr::NeGenes => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = f64::from(gi_f[k] != gj_f[k]);
+                    }
+                    sp += 1;
+                }
+                PairInstr::SubIdxJI => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = (j_buf[k] as f64) - (i_buf[k] as f64);
+                    }
+                    sp += 1;
+                }
+                PairInstr::SubIdxIJ => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = (i_buf[k] as f64) - (j_buf[k] as f64);
+                    }
+                    sp += 1;
+                }
+                PairInstr::AbsSubIdx => {
+                    let dst = &mut sbuf[sp][..len];
+                    for k in 0..len {
+                        dst[k] = ((j_buf[k] as f64) - (i_buf[k] as f64)).abs();
+                    }
+                    sp += 1;
+                }
+                PairInstr::LookupPos { table, stride } => {
+                    let dst = &mut sbuf[sp][..len];
+                    let s = *stride;
+                    for k in 0..len {
+                        dst[k] = i_buf[k]
+                            .checked_mul(s)
+                            .and_then(|base| base.checked_add(j_buf[k]))
+                            .and_then(|idx| table.get(idx))
+                            .copied()
+                            .unwrap_or(f64::NAN);
+                    }
+                    sp += 1;
+                }
+                PairInstr::LookupGenes { table, stride } => {
+                    let dst = &mut sbuf[sp][..len];
+                    if let Some((gi_i, gj_i)) = genes_i64 {
+                        let s = *stride;
+                        for k in 0..len {
+                            let iu = gi_i[k] as usize;
+                            let ju = gj_i[k] as usize;
+                            dst[k] = if iu < s && ju < s {
+                                table[iu * s + ju]
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                    } else {
+                        dst.fill(f64::NAN);
+                    }
+                    sp += 1;
+                }
+                PairInstr::MulLookupPosGenes {
+                    pos_table,
+                    pos_stride,
+                    gene_table,
+                    gene_stride,
+                } => {
+                    let dst = &mut sbuf[sp][..len];
+                    if let Some((gi_i, gj_i)) = genes_i64 {
+                        let ps = *pos_stride;
+                        let gs = *gene_stride;
+                        for k in 0..len {
+                            let pv = i_buf[k]
+                                .checked_mul(ps)
+                                .and_then(|base| base.checked_add(j_buf[k]))
+                                .and_then(|idx| pos_table.get(idx))
+                                .copied()
+                                .unwrap_or(f64::NAN);
+                            let iu = gi_i[k] as usize;
+                            let ju = gj_i[k] as usize;
+                            let gv = if iu < gs && ju < gs {
+                                gene_table[iu * gs + ju]
+                            } else {
+                                f64::NAN
+                            };
+                            dst[k] = pv * gv;
+                        }
+                    } else {
+                        dst.fill(f64::NAN);
+                    }
+                    sp += 1;
+                }
+                PairInstr::Math(mop) => {
+                    if mop.is_unary() {
+                        mop.apply_vec_unary(&mut sbuf[sp - 1][..len]);
+                    } else {
+                        let (lo, hi) = sbuf.split_at_mut(sp - 1);
+                        mop.apply_vec_binary(&mut lo[sp - 2][..len], &hi[0][..len]);
+                        sp -= 1;
+                    }
+                }
+                PairInstr::JumpIfZero(_) | PairInstr::Jump(_) => {}
+            }
+        }
+        let mut chunk_sum = 0.0f64;
+        for &v in &sbuf[0][..len] {
+            chunk_sum += v;
+        }
+        chunk_sum
+    }
+
+    #[inline]
+    fn eval_with_stack(
+        &self,
+        stack: &mut EvalStack,
+        i: usize,
+        j: usize,
+        gi_f: f64,
+        gj_f: f64,
+        genes_i64: Option<(i64, i64)>,
+    ) -> f64 {
+        stack.clear();
         let mut pc = 0usize;
         while pc < self.code.len() {
             match &self.code[pc] {
                 PairInstr::Const(v) => stack.push(*v),
                 PairInstr::IdxI => stack.push(i as f64),
                 PairInstr::IdxJ => stack.push(j as f64),
-                PairInstr::GeneI => stack.push(gi as f64),
-                PairInstr::GeneJ => stack.push(gj as f64),
+                PairInstr::GeneI => stack.push(gi_f),
+                PairInstr::GeneJ => stack.push(gj_f),
+                PairInstr::SubGenes => stack.push(gi_f - gj_f),
+                PairInstr::AbsSubGenes => stack.push((gi_f - gj_f).abs()),
+                PairInstr::EqGenes => stack.push(f64::from(gi_f == gj_f)),
+                PairInstr::NeGenes => stack.push(f64::from(gi_f != gj_f)),
+                PairInstr::SubIdxJI => stack.push((j as f64) - (i as f64)),
+                PairInstr::SubIdxIJ => stack.push((i as f64) - (j as f64)),
+                PairInstr::AbsSubIdx => stack.push(((j as f64) - (i as f64)).abs()),
                 PairInstr::LookupPos { table, stride } => {
                     let val = i
                         .checked_mul(*stride)
@@ -434,16 +907,46 @@ impl CompiledPairExpr {
                     stack.push(val);
                 }
                 PairInstr::LookupGenes { table, stride } => {
-                    let iu = gi as usize;
-                    let ju = gj as usize;
-                    let val = if iu < *stride && ju < *stride {
-                        table[iu * stride + ju]
+                    let val = if let Some((gi, gj)) = genes_i64 {
+                        let iu = gi as usize;
+                        let ju = gj as usize;
+                        if iu < *stride && ju < *stride {
+                            table[iu * stride + ju]
+                        } else {
+                            f64::NAN
+                        }
                     } else {
                         f64::NAN
                     };
                     stack.push(val);
                 }
-                PairInstr::Math(mop) => mop.apply(&mut stack),
+                PairInstr::MulLookupPosGenes {
+                    pos_table,
+                    pos_stride,
+                    gene_table,
+                    gene_stride,
+                } => {
+                    let val = if let Some((gi, gj)) = genes_i64 {
+                        let pv = i
+                            .checked_mul(*pos_stride)
+                            .and_then(|base| base.checked_add(j))
+                            .and_then(|idx| pos_table.get(idx))
+                            .copied()
+                            .unwrap_or(f64::NAN);
+                        let iu = gi as usize;
+                        let ju = gj as usize;
+                        let gv = if iu < *gene_stride && ju < *gene_stride {
+                            gene_table[iu * gene_stride + ju]
+                        } else {
+                            f64::NAN
+                        };
+                        pv * gv
+                    } else {
+                        f64::NAN
+                    };
+                    stack.push(val);
+                }
+                PairInstr::Math(mop) => mop.apply(stack),
                 PairInstr::JumpIfZero(target) => {
                     if stack.pop() == 0.0 {
                         pc = *target;
@@ -461,41 +964,108 @@ impl CompiledPairExpr {
     }
 
     #[inline]
-    pub fn eval_f64(&self, i: usize, j: usize, gi: f64, gj: f64) -> f64 {
-        let mut stack = EvalStack::new();
-        let mut pc = 0usize;
-        while pc < self.code.len() {
-            match &self.code[pc] {
-                PairInstr::Const(v) => stack.push(*v),
-                PairInstr::IdxI => stack.push(i as f64),
-                PairInstr::IdxJ => stack.push(j as f64),
-                PairInstr::GeneI => stack.push(gi),
-                PairInstr::GeneJ => stack.push(gj),
-                PairInstr::LookupPos { table, stride } => {
-                    let val = i
-                        .checked_mul(*stride)
-                        .and_then(|base| base.checked_add(j))
-                        .and_then(|idx| table.get(idx))
-                        .copied()
-                        .unwrap_or(f64::NAN);
-                    stack.push(val);
-                }
-                PairInstr::LookupGenes { .. } => stack.push(f64::NAN),
-                PairInstr::Math(mop) => mop.apply(&mut stack),
-                PairInstr::JumpIfZero(target) => {
-                    if stack.pop() == 0.0 {
-                        pc = *target;
-                        continue;
+    pub fn eval_sum_i64(&self, ind: &[i64]) -> f64 {
+        if ind.len() < 2 {
+            return 0.0;
+        }
+        if self.can_vectorize {
+            let mut i_buf = [0usize; VEC_CHUNK];
+            let mut j_buf = [0usize; VEC_CHUNK];
+            let mut gi_f = [0.0f64; VEC_CHUNK];
+            let mut gj_f = [0.0f64; VEC_CHUNK];
+            let mut gi_i = [0i64; VEC_CHUNK];
+            let mut gj_i = [0i64; VEC_CHUNK];
+            let mut sbuf = [[0.0f64; VEC_CHUNK]; VEC_STACK_CAP];
+            let mut count = 0usize;
+            let mut total = 0.0f64;
+            for (i, &gi) in ind.iter().enumerate() {
+                let gif = gi as f64;
+                for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
+                    i_buf[count] = i;
+                    j_buf[count] = j;
+                    gi_f[count] = gif;
+                    gj_f[count] = gj as f64;
+                    gi_i[count] = gi;
+                    gj_i[count] = gj;
+                    count += 1;
+                    if count == VEC_CHUNK {
+                        total += self.exec_vec_chunk(
+                            count,
+                            &i_buf,
+                            &j_buf,
+                            &gi_f,
+                            &gj_f,
+                            Some((&gi_i, &gj_i)),
+                            &mut sbuf,
+                        );
+                        count = 0;
                     }
                 }
-                PairInstr::Jump(target) => {
-                    pc = *target;
-                    continue;
+            }
+            if count > 0 {
+                total += self.exec_vec_chunk(
+                    count,
+                    &i_buf,
+                    &j_buf,
+                    &gi_f,
+                    &gj_f,
+                    Some((&gi_i, &gj_i)),
+                    &mut sbuf,
+                );
+            }
+            return total;
+        }
+        let mut stack = EvalStack::new();
+        let mut total = 0.0f64;
+        for (i, &gi) in ind.iter().enumerate() {
+            let gif = gi as f64;
+            for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
+                total += self.eval_with_stack(&mut stack, i, j, gif, gj as f64, Some((gi, gj)));
+            }
+        }
+        total
+    }
+
+    #[inline]
+    pub fn eval_sum_f64(&self, ind: &[f64]) -> f64 {
+        if ind.len() < 2 {
+            return 0.0;
+        }
+        if self.can_vectorize {
+            let mut i_buf = [0usize; VEC_CHUNK];
+            let mut j_buf = [0usize; VEC_CHUNK];
+            let mut gi_f = [0.0f64; VEC_CHUNK];
+            let mut gj_f = [0.0f64; VEC_CHUNK];
+            let mut sbuf = [[0.0f64; VEC_CHUNK]; VEC_STACK_CAP];
+            let mut count = 0usize;
+            let mut total = 0.0f64;
+            for (i, &gi) in ind.iter().enumerate() {
+                for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
+                    i_buf[count] = i;
+                    j_buf[count] = j;
+                    gi_f[count] = gi;
+                    gj_f[count] = gj;
+                    count += 1;
+                    if count == VEC_CHUNK {
+                        total += self
+                            .exec_vec_chunk(count, &i_buf, &j_buf, &gi_f, &gj_f, None, &mut sbuf);
+                        count = 0;
+                    }
                 }
             }
-            pc += 1;
+            if count > 0 {
+                total += self.exec_vec_chunk(count, &i_buf, &j_buf, &gi_f, &gj_f, None, &mut sbuf);
+            }
+            return total;
         }
-        stack.pop()
+        let mut stack = EvalStack::new();
+        let mut total = 0.0f64;
+        for (i, &gi) in ind.iter().enumerate() {
+            for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
+                total += self.eval_with_stack(&mut stack, i, j, gi, gj, None);
+            }
+        }
+        total
     }
 }
 
@@ -824,13 +1394,7 @@ impl CompiledExpr {
                     continue;
                 }
                 ExprInstr::PairwiseSum(p) => {
-                    let mut total = 0.0;
-                    for (i, &gi) in ind.iter().enumerate() {
-                        for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
-                            total += p.eval(i, j, gi, gj);
-                        }
-                    }
-                    stack.push(total);
+                    stack.push(p.eval_sum_i64(ind));
                 }
             }
             pc += 1;
@@ -861,13 +1425,7 @@ impl CompiledExpr {
                     continue;
                 }
                 ExprInstr::PairwiseSum(p) => {
-                    let mut total = 0.0;
-                    for (i, &gi) in ind.iter().enumerate() {
-                        for (j, &gj) in ind.iter().enumerate().skip(i + 1) {
-                            total += p.eval_f64(i, j, gi, gj);
-                        }
-                    }
-                    stack.push(total);
+                    stack.push(p.eval_sum_f64(ind));
                 }
             }
             pc += 1;

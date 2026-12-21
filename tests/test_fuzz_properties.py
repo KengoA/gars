@@ -33,6 +33,7 @@ from gars import (
     Sum,
     Where,
     genes,
+    pair,
 )
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -437,3 +438,152 @@ def test_fuzz_multiobjective_nondominance_and_hypervolume_monotonicity(
             minimize=minimize,
         )
         assert sub.hypervolume(ref_tight) <= hv_full_tight + 1e-10
+
+
+def _ref_nds_ranks(
+    objs: list[list[float]], cvs: list[float] | None, minimize: bool
+) -> list[int]:
+    n = len(objs)
+    scaled = [[-v if minimize else v for v in row] for row in objs]
+
+    def dom(p: int, q: int) -> bool:
+        if cvs is not None:
+            ca = float("inf") if math.isnan(cvs[p]) else max(0.0, cvs[p])
+            cb = float("inf") if math.isnan(cvs[q]) else max(0.0, cvs[q])
+            if ca <= 0.0 and cb > 0.0:
+                return True
+            if ca > 0.0 and cb <= 0.0:
+                return False
+            if ca > 0.0 and cb > 0.0:
+                return ca < cb
+        a, b = scaled[p], scaled[q]
+        a_nan = any(math.isnan(v) for v in a)
+        b_nan = any(math.isnan(v) for v in b)
+        if a_nan:
+            return False
+        if b_nan:
+            return True
+        return all(x >= y for x, y in zip(a, b)) and any(x > y for x, y in zip(a, b))
+
+    dom_count = [0] * n
+    dom_list: list[list[int]] = [[] for _ in range(n)]
+    ranks = [0] * n
+    for p in range(n):
+        for q in range(n):
+            if p != q and dom(p, q):
+                dom_list[p].append(q)
+                dom_count[q] += 1
+    front = [p for p in range(n) if dom_count[p] == 0]
+    r = 0
+    while front:
+        nxt: list[int] = []
+        for p in front:
+            ranks[p] = r
+            for q in dom_list[p]:
+                dom_count[q] -= 1
+                if dom_count[q] == 0:
+                    nxt.append(q)
+        front = nxt
+        r += 1
+    return ranks
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    m=st.integers(1, 4),
+    n_pop=st.integers(2, 30),
+    has_cv=st.booleans(),
+    minimize=st.booleans(),
+    data=st.data(),
+)
+def test_fuzz_nds_ranks_match_textbook_reference(
+    m: int, n_pop: int, has_cv: bool, minimize: bool, data: st.DataObject
+) -> None:
+    val_st = st.sampled_from([-2.0, -1.0, -0.0, 0.0, 0.5, 1.0, 2.0, float("nan")])
+    objs = data.draw(
+        st.lists(
+            st.lists(val_st, min_size=m, max_size=m), min_size=n_pop, max_size=n_pop
+        )
+    )
+    cvs = (
+        data.draw(
+            st.lists(
+                st.sampled_from([-1.0, 0.0, 0.5, 1.5, float("nan")]),
+                min_size=n_pop,
+                max_size=n_pop,
+            )
+        )
+        if has_cv
+        else None
+    )
+    init_pop = [[float(i) / max(n_pop, 1)] for i in range(n_pop)]
+    res = ContinuousGA(
+        [(0.0, 1.0)],
+        ContinuousConfig(n_pop=n_pop, n_gen=0, minimize=minimize),
+    ).fit_multi(
+        objectives_batch=lambda _pop: objs,
+        constraints_batch=(lambda _pop: [[c] for c in cvs])
+        if cvs is not None
+        else None,
+        initial_population=init_pop,
+    )
+    expected = _ref_nds_ranks(objs, cvs, minimize)
+    assert res.ranks == expected
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    n_genes=st.sampled_from([1, 4, 13]),
+    ind=st.data(),
+)
+def test_fuzz_pairwise_peephole_and_chunk_boundaries(
+    n_genes: int, ind: st.DataObject
+) -> None:
+    # n_genes=13 has 78 pairs (> VEC_CHUNK=64), testing multi-chunk SIMD + lookup + fallback
+    vals = ind.draw(st.lists(st.integers(0, 3), min_size=n_genes, max_size=n_genes))
+    slots = [[0, 1, 2, 3] for _ in range(n_genes)]
+    pos_m = [[float((r + 1) * (c + 2)) for c in range(n_genes)] for r in range(n_genes)]
+    gene_m = [[float((r - c) * 2 + 1) for c in range(4)] for r in range(4)]
+
+    # Superinstruction fusion + chunking
+    peep_expr = (
+        ((pair.gi - pair.gj).abs() == (pair.j - pair.i)).pairwise_sum()
+        + (
+            (pair.gi == pair.gj) + (pair.gi != pair.gj) * (pair.i - pair.j).abs()
+        ).pairwise_sum()
+        + (pair.lookup_pos(pos_m) * pair.lookup_genes(gene_m)).pairwise_sum()
+        + (pair.lookup_genes(gene_m) * pair.lookup_pos(pos_m)).pairwise_sum()
+    )
+    # Jump-aware peephole + scalar fallback
+    jump_expr = Where(
+        pair.gi == pair.gj, (pair.j - pair.i).abs(), (pair.gi - pair.gj).abs()
+    ).pairwise_sum()
+    # Deep stack (> VEC_STACK_CAP=8) scalar fallback
+    deep = pair.gi
+    for k in range(1, 10):
+        deep = float(k) + (pair.gj - deep)
+    deep_expr = deep.pairwise_sum()
+
+    ga = DiscreteGA(slots, DiscreteConfig(n_pop=1, n_gen=0, n_compound=1))
+    s_peep = ga.fit(fitness_expr=peep_expr, initial_population=[vals]).scores[0]
+    s_jump = ga.fit(fitness_expr=jump_expr, initial_population=[vals]).scores[0]
+    s_deep = ga.fit(fitness_expr=deep_expr, initial_population=[vals]).scores[0]
+
+    exp_peep = 0.0
+    exp_jump = 0.0
+    exp_deep = 0.0
+    for i in range(n_genes):
+        for j in range(i + 1, n_genes):
+            gi, gj = vals[i], vals[j]
+            exp_peep += float(abs(gi - gj) == (j - i))
+            exp_peep += float(gi == gj) + float(gi != gj) * abs(i - j)
+            exp_peep += 2.0 * pos_m[i][j] * gene_m[gi][gj]
+            exp_jump += float(abs(j - i) if gi == gj else abs(gi - gj))
+            d_val = float(gi)
+            for k in range(1, 10):
+                d_val = float(k) + (float(gj) - d_val)
+            exp_deep += d_val
+
+    assert _same_float(s_peep, exp_peep)
+    assert _same_float(s_jump, exp_jump)
+    assert _same_float(s_deep, exp_deep)

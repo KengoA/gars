@@ -1405,7 +1405,7 @@ pub fn run_mixed_nsga2(
             Some(cs) => cs.eval_mixed(py, &combined, &vars)?,
             None => vec![],
         };
-        let (kept, _) = select_nsga_survivors(
+        let (kept, next_ranks, next_crowd) = select_nsga_survivors(
             &mut rng,
             &all_objs,
             constraint_scorer.as_ref().map(|_| all_cvs.as_slice()),
@@ -1429,8 +1429,8 @@ pub fn run_mixed_nsga2(
         pop = next_pop;
         objs = next_objs;
         cvs = next_cvs;
-        (ranks, crowd) =
-            compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
+        ranks = next_ranks;
+        crowd = next_crowd;
         if let Some(ref cb) = on_generation {
             let front_size = ranks.iter().filter(|&&r| r == 0).count();
             if cb.call1((g, front_size))?.is_truthy().ok() == Some(false) {

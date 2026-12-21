@@ -206,39 +206,19 @@ pub(crate) fn validate_objectives(objs: &[Vec<f64>], expected_m: Option<usize>) 
 }
 
 #[inline]
-fn dominates(a: &[f64], b: &[f64]) -> bool {
-    let a_nan = a.iter().any(|v| v.is_nan());
-    let b_nan = b.iter().any(|v| v.is_nan());
-    match (a_nan, b_nan) {
-        (true, _) => false,
-        (false, true) => true,
-        (false, false) => {
-            let mut strictly_better = false;
-            for (&x, &y) in a.iter().zip(b.iter()) {
-                if x < y {
-                    return false;
-                }
-                if x > y {
-                    strictly_better = true;
-                }
-            }
-            strictly_better
-        }
-    }
+fn norm_f64(v: f64) -> f64 {
+    v + 0.0
 }
 
 #[inline]
-fn constrained_dominates(a: &[f64], cv_a: f64, b: &[f64], cv_b: f64) -> bool {
-    let ca = if cv_a.is_nan() { f64::INFINITY } else { cv_a };
-    let cb = if cv_b.is_nan() { f64::INFINITY } else { cv_b };
-    let feas_a = ca <= 0.0;
-    let feas_b = cb <= 0.0;
-    match (feas_a, feas_b) {
-        (true, false) => true,
-        (false, true) => false,
-        (false, false) => ca < cb,
-        (true, true) => dominates(a, b),
+fn front_dominates_ens(front: &[usize], q_obj: &[f64], flat: &[f64], m: usize) -> bool {
+    for &s in front.iter().rev() {
+        let p_obj = &flat[s * m..(s + 1) * m];
+        if (1..m).all(|k| p_obj[k] >= q_obj[k]) {
+            return true;
+        }
     }
+    false
 }
 
 pub(crate) fn non_dominated_sort(
@@ -246,53 +226,167 @@ pub(crate) fn non_dominated_sort(
     cvs: Option<&[f64]>,
 ) -> (Vec<Vec<usize>>, Vec<usize>) {
     let n = objs.len();
-    let mut dom_count = vec![0usize; n];
-    let mut dom_list = vec![Vec::<usize>::new(); n];
-    let mut ranks = vec![0usize; n];
-    let mut fronts = vec![Vec::<usize>::new()];
+    if n == 0 {
+        return (vec![], vec![]);
+    }
+    let m = objs[0].len();
+    let mut feas_valid: Vec<usize> = Vec::with_capacity(n);
+    let mut feas_nan: Vec<usize> = Vec::new();
+    let mut infeas: Vec<(f64, usize)> = Vec::new();
 
-    for p in 0..n {
-        for q in (p + 1)..n {
-            let (p_dom_q, q_dom_p) = match cvs {
-                Some(cv) => (
-                    constrained_dominates(&objs[p], cv[p], &objs[q], cv[q]),
-                    constrained_dominates(&objs[q], cv[q], &objs[p], cv[p]),
-                ),
-                None => (dominates(&objs[p], &objs[q]), dominates(&objs[q], &objs[p])),
+    for (p, row) in objs.iter().enumerate() {
+        if let Some(cv_slice) = cvs {
+            let raw_cv = cv_slice[p];
+            let clean_cv = if raw_cv.is_nan() {
+                f64::INFINITY
+            } else {
+                raw_cv
             };
-            if p_dom_q {
-                dom_list[p].push(q);
-                dom_count[q] += 1;
-            } else if q_dom_p {
-                dom_list[q].push(p);
-                dom_count[p] += 1;
+            if clean_cv > 0.0 {
+                infeas.push((clean_cv, p));
+                continue;
             }
         }
-        if dom_count[p] == 0 {
-            ranks[p] = 0;
-            fronts[0].push(p);
+        if row.iter().any(|v| v.is_nan()) {
+            feas_nan.push(p);
+        } else {
+            feas_valid.push(p);
         }
     }
 
-    let mut i = 0;
-    while i < fronts.len() && !fronts[i].is_empty() {
-        let mut next = Vec::new();
-        for &p in &fronts[i] {
-            for &q in &dom_list[p] {
-                dom_count[q] -= 1;
-                if dom_count[q] == 0 {
-                    ranks[q] = i + 1;
-                    next.push(q);
+    let mut fronts: Vec<Vec<usize>> = Vec::new();
+    if !feas_valid.is_empty() {
+        if m == 0 {
+            fronts.push(feas_valid);
+        } else if m == 1 {
+            feas_valid.sort_unstable_by(|&a, &b| {
+                norm_f64(objs[b][0])
+                    .total_cmp(&norm_f64(objs[a][0]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut prev_f0 = norm_f64(objs[feas_valid[0]][0]);
+            fronts.push(vec![feas_valid[0]]);
+            for &p in &feas_valid[1..] {
+                let f0 = norm_f64(objs[p][0]);
+                if f0 == prev_f0 {
+                    fronts.last_mut().unwrap().push(p);
+                } else {
+                    prev_f0 = f0;
+                    fronts.push(vec![p]);
                 }
             }
+        } else if m == 2 {
+            let mut pts: Vec<(f64, f64, usize)> = feas_valid
+                .iter()
+                .map(|&p| (norm_f64(objs[p][0]), norm_f64(objs[p][1]), p))
+                .collect();
+            pts.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let mut front_max_f2: Vec<f64> = Vec::new();
+            let (mut prev_f0, mut prev_f1, first_p) = pts[0];
+            let mut prev_rank = 0usize;
+            fronts.push(vec![first_p]);
+            front_max_f2.push(prev_f1);
+
+            for &(f0, f1, p) in &pts[1..] {
+                if f0 == prev_f0 && f1 == prev_f1 {
+                    fronts[prev_rank].push(p);
+                    continue;
+                }
+                let k = front_max_f2.partition_point(|&m2| m2 >= f1);
+                if k == fronts.len() {
+                    fronts.push(vec![p]);
+                    front_max_f2.push(f1);
+                } else {
+                    fronts[k].push(p);
+                    front_max_f2[k] = f1;
+                }
+                prev_f0 = f0;
+                prev_f1 = f1;
+                prev_rank = k;
+            }
+        } else {
+            feas_valid.sort_unstable_by(|&a, &b| {
+                for (&vb, &va) in objs[b].iter().zip(&objs[a]) {
+                    let ord = norm_f64(vb).total_cmp(&norm_f64(va));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.cmp(&b)
+            });
+            let nv = feas_valid.len();
+            let mut flat = Vec::with_capacity(nv * m);
+            for &p in &feas_valid {
+                for &v in &objs[p] {
+                    flat.push(norm_f64(v));
+                }
+            }
+            let mut slot_fronts: Vec<Vec<usize>> = vec![vec![0usize]];
+            let mut prev_rank = 0usize;
+            for s in 1..nv {
+                let q_obj = &flat[s * m..(s + 1) * m];
+                let prev_obj = &flat[(s - 1) * m..s * m];
+                if q_obj == prev_obj {
+                    slot_fronts[prev_rank].push(s);
+                    continue;
+                }
+                let k = if !front_dominates_ens(&slot_fronts[0], q_obj, &flat, m) {
+                    0
+                } else {
+                    let mut lo = 1usize;
+                    let mut hi = slot_fronts.len();
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if front_dominates_ens(&slot_fronts[mid], q_obj, &flat, m) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                };
+                if k == slot_fronts.len() {
+                    slot_fronts.push(vec![s]);
+                } else {
+                    slot_fronts[k].push(s);
+                }
+                prev_rank = k;
+            }
+            for sf in slot_fronts {
+                fronts.push(sf.into_iter().map(|s| feas_valid[s]).collect());
+            }
         }
-        if next.is_empty() {
-            break;
-        }
-        fronts.push(next);
-        i += 1;
     }
 
+    if !feas_nan.is_empty() {
+        fronts.push(feas_nan);
+    }
+
+    if !infeas.is_empty() {
+        infeas.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut prev_cv = infeas[0].0;
+        fronts.push(vec![infeas[0].1]);
+        for &(cv, p) in &infeas[1..] {
+            if cv == prev_cv {
+                fronts.last_mut().unwrap().push(p);
+            } else {
+                prev_cv = cv;
+                fronts.push(vec![p]);
+            }
+        }
+    }
+
+    let mut ranks = vec![0usize; n];
+    for (rank, front) in fronts.iter_mut().enumerate() {
+        front.sort_unstable();
+        for &p in front.iter() {
+            ranks[p] = rank;
+        }
+    }
     (fronts, ranks)
 }
 
@@ -335,19 +429,44 @@ fn crowding_distance(front: &[usize], objs: &[Vec<f64>]) -> Vec<f64> {
     dist
 }
 
+pub(crate) fn crowd_from_sorted_ranks(
+    kept: &[usize],
+    kept_ranks: &[usize],
+    objs: &[Vec<f64>],
+) -> Vec<f64> {
+    let mut crowd = Vec::with_capacity(kept.len());
+    let mut start = 0usize;
+    while start < kept.len() {
+        let r = kept_ranks[start];
+        let mut end = start + 1;
+        while end < kept.len() && kept_ranks[end] == r {
+            end += 1;
+        }
+        crowd.extend(crowding_distance(&kept[start..end], objs));
+        start = end;
+    }
+    crowd
+}
+
 pub(crate) fn nsga2_select_survivors(
     objs: &[Vec<f64>],
     cvs: Option<&[f64]>,
     n_keep: usize,
-) -> (Vec<usize>, Vec<usize>) {
+) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
     let (fronts, _) = non_dominated_sort(objs, cvs);
     let mut kept = Vec::with_capacity(n_keep);
     let mut kept_ranks = Vec::with_capacity(n_keep);
+    let mut kept_crowd = Vec::with_capacity(n_keep);
     for (rank, front) in fronts.iter().enumerate() {
         if kept.len() + front.len() <= n_keep {
-            for &idx in front {
+            let dists = crowding_distance(front, objs);
+            for (&idx, d) in front.iter().zip(dists) {
                 kept.push(idx);
                 kept_ranks.push(rank);
+                kept_crowd.push(d);
+            }
+            if kept.len() == n_keep {
+                break;
             }
         } else {
             let need = n_keep - kept.len();
@@ -359,15 +478,19 @@ pub(crate) fn nsga2_select_survivors(
                         .partial_cmp(&dists[a])
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
-                for &li in local.iter().take(need) {
-                    kept.push(front[li]);
+                let sub_front: Vec<usize> =
+                    local.into_iter().take(need).map(|li| front[li]).collect();
+                let sub_dists = crowding_distance(&sub_front, objs);
+                for (idx, d) in sub_front.into_iter().zip(sub_dists) {
+                    kept.push(idx);
                     kept_ranks.push(rank);
+                    kept_crowd.push(d);
                 }
             }
             break;
         }
     }
-    (kept, kept_ranks)
+    (kept, kept_ranks, kept_crowd)
 }
 
 pub(crate) fn build_ref_points(
@@ -601,7 +724,7 @@ pub(crate) fn select_nsga_survivors(
     cvs: Option<&[f64]>,
     n_keep: usize,
     ref_points: Option<&[Vec<f64>]>,
-) -> (Vec<usize>, Vec<usize>) {
+) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
     match ref_points {
         Some(rp) => crate::nsga3::nsga3_select_survivors(rng, objs, cvs, n_keep, rp),
         None => nsga2_select_survivors(objs, cvs, n_keep),
@@ -905,7 +1028,7 @@ pub fn run_discrete_nsga2(
             Some(cs) => cs.eval_discrete(py, &combined, n_genes)?,
             None => vec![],
         };
-        let (kept, _) = select_nsga_survivors(
+        let (kept, next_ranks, next_crowd) = select_nsga_survivors(
             &mut rng,
             &all_objs,
             constraint_scorer.as_ref().map(|_| all_cvs.as_slice()),
@@ -929,8 +1052,8 @@ pub fn run_discrete_nsga2(
         pop = next_pop;
         objs = next_objs;
         cvs = next_cvs;
-        (ranks, crowd) =
-            compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
+        ranks = next_ranks;
+        crowd = next_crowd;
         if let Some(ref cb) = on_generation {
             let front_size = ranks.iter().filter(|&&r| r == 0).count();
             if cb.call1((g, front_size))?.is_truthy().ok() == Some(false) {
@@ -1246,7 +1369,7 @@ pub fn run_continuous_nsga2(
             Some(cs) => cs.eval_real(py, &combined, n_genes)?,
             None => vec![],
         };
-        let (kept, _) = select_nsga_survivors(
+        let (kept, next_ranks, next_crowd) = select_nsga_survivors(
             &mut rng,
             &all_objs,
             constraint_scorer.as_ref().map(|_| all_cvs.as_slice()),
@@ -1270,8 +1393,8 @@ pub fn run_continuous_nsga2(
         pop = next_pop;
         objs = next_objs;
         cvs = next_cvs;
-        (ranks, crowd) =
-            compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
+        ranks = next_ranks;
+        crowd = next_crowd;
         if let Some(ref cb) = on_generation {
             let front_size = ranks.iter().filter(|&&r| r == 0).count();
             if cb.call1((g, front_size))?.is_truthy().ok() == Some(false) {
@@ -1368,4 +1491,169 @@ pub fn compute_hypervolume(
     }
     let mut refs: Vec<&[f64]> = shifted.iter().map(|v| v.as_slice()).collect();
     Ok(hv_recursive(&mut refs, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_dominates(a: &[f64], b: &[f64]) -> bool {
+        let a_nan = a.iter().any(|v| v.is_nan());
+        let b_nan = b.iter().any(|v| v.is_nan());
+        match (a_nan, b_nan) {
+            (true, _) => false,
+            (false, true) => true,
+            (false, false) => {
+                let mut strictly_better = false;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    if x < y {
+                        return false;
+                    }
+                    if x > y {
+                        strictly_better = true;
+                    }
+                }
+                strictly_better
+            }
+        }
+    }
+
+    fn reference_constrained_dominates(a: &[f64], cv_a: f64, b: &[f64], cv_b: f64) -> bool {
+        let ca = if cv_a.is_nan() { f64::INFINITY } else { cv_a };
+        let cb = if cv_b.is_nan() { f64::INFINITY } else { cv_b };
+        match (ca <= 0.0, cb <= 0.0) {
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => ca < cb,
+            (true, true) => reference_dominates(a, b),
+        }
+    }
+
+    fn reference_nds(objs: &[Vec<f64>], cvs: Option<&[f64]>) -> (Vec<Vec<usize>>, Vec<usize>) {
+        let n = objs.len();
+        if n == 0 {
+            return (vec![], vec![]);
+        }
+        let mut dom_count = vec![0usize; n];
+        let mut dom_list = vec![Vec::<usize>::new(); n];
+        let mut ranks = vec![0usize; n];
+        let mut fronts = vec![Vec::<usize>::new()];
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let (pq, qp) = match cvs {
+                    Some(cv) => (
+                        reference_constrained_dominates(&objs[p], cv[p], &objs[q], cv[q]),
+                        reference_constrained_dominates(&objs[q], cv[q], &objs[p], cv[p]),
+                    ),
+                    None => (
+                        reference_dominates(&objs[p], &objs[q]),
+                        reference_dominates(&objs[q], &objs[p]),
+                    ),
+                };
+                if pq {
+                    dom_list[p].push(q);
+                    dom_count[q] += 1;
+                } else if qp {
+                    dom_list[q].push(p);
+                    dom_count[p] += 1;
+                }
+            }
+            if dom_count[p] == 0 {
+                ranks[p] = 0;
+                fronts[0].push(p);
+            }
+        }
+        let mut i = 0;
+        while i < fronts.len() && !fronts[i].is_empty() {
+            let mut next = Vec::new();
+            for &p in &fronts[i] {
+                for &q in &dom_list[p] {
+                    dom_count[q] -= 1;
+                    if dom_count[q] == 0 {
+                        ranks[q] = i + 1;
+                        next.push(q);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            next.sort_unstable();
+            fronts.push(next);
+            i += 1;
+        }
+        (fronts, ranks)
+    }
+
+    #[test]
+    fn test_non_dominated_sort_matches_reference_across_dimensions_and_edge_cases() {
+        let mut rng = fastrand::Rng::with_seed(0xDEC0DE42);
+        let special = [
+            -2.0,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            2.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        assert_eq!(non_dominated_sort(&[], None), (vec![], vec![]));
+
+        for m in [1usize, 2, 3, 4, 6] {
+            for trial in 0..80 {
+                let n = rng.usize(1..=60);
+                let use_grid = trial % 2 == 0;
+                let objs: Vec<Vec<f64>> = (0..n)
+                    .map(|_| {
+                        (0..m)
+                            .map(|_| {
+                                if use_grid {
+                                    special[rng.usize(..special.len())]
+                                } else {
+                                    (rng.i32(-4..=4) as f64) * 0.5
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let has_cv = trial % 3 != 0;
+                let cv_vec: Vec<f64> = (0..n)
+                    .map(|_| match rng.usize(..6) {
+                        0 | 1 => 0.0,
+                        2 => -0.0,
+                        3 => 0.5,
+                        4 => (rng.i32(1..=4) as f64) * 0.25,
+                        _ => f64::NAN,
+                    })
+                    .collect();
+                let cvs = if has_cv {
+                    Some(cv_vec.as_slice())
+                } else {
+                    None
+                };
+
+                let (fronts, ranks) = non_dominated_sort(&objs, cvs);
+                let (ref_fronts, ref_ranks) = reference_nds(&objs, cvs);
+                assert_eq!(ranks, ref_ranks, "m={m} trial={trial}");
+                assert_eq!(fronts, ref_fronts, "m={m} trial={trial}");
+
+                // Also verify nsga2_select_survivors returns exact ranks & crowd
+                let n_keep = rng.usize(1..=n);
+                let (kept, k_ranks, k_crowd) = nsga2_select_survivors(&objs, cvs, n_keep);
+                let sub_objs: Vec<Vec<f64>> = kept.iter().map(|&i| objs[i].clone()).collect();
+                let sub_cvs: Option<Vec<f64>> = cvs.map(|c| kept.iter().map(|&i| c[i]).collect());
+                let (exp_ranks, exp_crowd) = compute_ranks_and_crowd(&sub_objs, sub_cvs.as_deref());
+                assert_eq!(k_ranks, exp_ranks, "survivor ranks m={m} trial={trial}");
+                for (a, b) in k_crowd.iter().zip(exp_crowd.iter()) {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "survivor crowd m={m} trial={trial}"
+                    );
+                }
+            }
+        }
+    }
 }
