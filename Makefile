@@ -13,6 +13,7 @@ build:
 	uv run maturin develop --release
 
 test:
+	cargo test --workspace
 	uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/
 
 bench: build

@@ -1,6 +1,9 @@
 name: Release to PyPI
 
 on:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
   workflow_dispatch:
@@ -30,6 +33,7 @@ jobs:
       - run: |
           uv run ruff check .
           uv run ruff format --check .
+          cargo test --workspace
           uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/
 
   prepare:
@@ -43,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.target_commitish || github.ref_name }}
+          ref: ${{ github.event.release.target_commitish || github.ref }}
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -53,6 +57,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BUMP_TYPE: ${{ inputs.bump }}
           TAG_NAME: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           python3 - <<'EOF'
           import os, pathlib, re
@@ -71,7 +76,10 @@ jobs:
                   version = f"{major}.{minor + 1}.0"
               else:
                   version = f"{major}.{minor}.{patch + 1}"
-              tag = version
+              tag = f"v{version}"
+          elif os.environ["EVENT_NAME"] == "push":
+              tag = os.environ["REF_NAME"]
+              version = tag.lstrip("v")
           else:
               tag = os.environ["TAG_NAME"]
               version = tag.lstrip("v")
@@ -90,22 +98,32 @@ jobs:
               out_file.write(f"tag={tag}\n")
           with open(os.environ["GITHUB_ENV"], "a") as env_file:
               env_file.write(f"NEW_VERSION={version}\n")
+              env_file.write(f"RELEASE_TAG={tag}\n")
           EOF
           uv lock
       - id: commit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add pyproject.toml Cargo.toml python/gars/__init__.py uv.lock
           if ! git diff --cached --quiet; then
             git commit -m "Bump version to ${NEW_VERSION}"
-            git push
+            if [ "$EVENT_NAME" = "push" ]; then
+              git push origin HEAD:main
+            else
+              git push
+            fi
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - if: github.event_name == 'workflow_dispatch'
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${NEW_VERSION}" --title "${NEW_VERSION}" --generate-notes --target "${GITHUB_REF_NAME}"
+        run: |
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" --title "${RELEASE_TAG}" --generate-notes --target "$(git rev-parse HEAD)"
+          fi
 
   build:
     needs: prepare

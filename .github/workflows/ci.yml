@@ -24,6 +24,7 @@ jobs:
           uv run mypy python/
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
   test:
     runs-on: ubuntu-latest
@@ -40,3 +41,8 @@ jobs:
       - run: uv sync --locked --python ${{ matrix.python-version }}
       - run: uv run maturin develop --release
       - run: uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/
+      - if: matrix.python-version == '3.13'
+        run: |
+          for f in examples/*.py; do
+            uv run python "$f" > /dev/null
+          done
