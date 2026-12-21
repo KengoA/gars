@@ -112,6 +112,7 @@ res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
 
 ## Documentation & Examples
 
+- **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](docs/README.md)
 - **Full Reference** (configs, constraints, Expression DSL, `.session()`, `PyCapsule`): [python/gars/README.md](python/gars/README.md)
-- **Runnable Examples** (Knapsack, N-Queens, TSP, Fantasy Lineup, Rastrigin, Rosenbrock, Spring, Pressure Vessel, ZDT1, Mixed): [examples/README.md](examples/README.md)
-- **Benchmarks** (14 problems vs. `radiate`, `deap`, `pygad`, `pymoo`): [BENCHMARKS.md](BENCHMARKS.md)
+- **Runnable Examples**: [examples/README.md](examples/README.md)
+- **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`): [BENCHMARKS.md](BENCHMARKS.md)
