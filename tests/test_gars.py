@@ -9,6 +9,7 @@ from gars import (
     Dot,
     DotNz,
     GAConfig,
+    GASession,
     Gene,
     GeneI,
     GeneJ,
@@ -306,3 +307,30 @@ def test_polars_style_expr_syntax():
     ).fit(fitness_expr=lu_expr)
     assert res_lu.best_score == 50.0
     assert res_lu.best_individual == [0, 2]
+
+
+def test_ga_session_step_by_step():
+    ga = GA(
+        uniform_slots(4, 0, 10),
+        GAConfig(n_pop=40, n_breed=12, n_mutate=12, seed=42),
+    )
+    sess = ga.session(fitness_expr=genes.sum(), init_pop=False)
+    assert isinstance(sess, GASession)
+    assert sess.population == []
+    assert sess.scores == []
+    assert sess.best_score is None
+    assert sess.best_individual is None
+
+    sess.create_random_pop()
+    assert len(sess.population) == 40
+    assert len(sess.scores) == 40
+
+    sess.breed()
+    sess.mutate()
+    sess.evaluate()
+    for _ in range(10):
+        sess.step()
+    sess.add_random_pop()
+    assert len(sess.population) == 27 + 40
+    assert sess.best_score == 36.0
+    assert sess.best_individual == [9, 9, 9, 9]

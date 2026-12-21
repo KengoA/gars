@@ -1,5 +1,6 @@
 """gars: Generic genetic algorithm solver with a PyO3/Rayon Rust backend."""
 
+from gars._core import GASession
 from gars.expr import (
     Abs,
     Const,
@@ -30,6 +31,7 @@ __all__ = [
     "GA",
     "GAConfig",
     "GAResult",
+    "GASession",
     "__version__",
     "uniform_slots",
     "Expr",

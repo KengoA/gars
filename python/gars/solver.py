@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from gars._core import run_ga
+from gars._core import GASession, run_ga
 from gars.expr import Expr
 
 
@@ -151,6 +151,62 @@ class GA:
         self.slots: list[list[int]] = [list(s) for s in slots]
         self.config: GAConfig = config or GAConfig()
 
+    def _validate_fitness_args(
+        self,
+        fitness: Callable[[list[int]], float] | None,
+        fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None,
+        fitness_expr: Expr | None,
+        fitness_capsule: Any | None,
+    ) -> tuple[Any, ...] | None:
+        provided = sum(
+            x is not None
+            for x in (fitness, fitness_batch, fitness_expr, fitness_capsule)
+        )
+        if provided != 1:
+            raise ValueError(
+                "Provide exactly one of fitness, fitness_batch, "
+                "fitness_expr, or fitness_capsule"
+            )
+        return fitness_expr.node if fitness_expr is not None else None
+
+    def session(
+        self,
+        *,
+        fitness: Callable[[list[int]], float] | None = None,
+        fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None = None,
+        fitness_expr: Expr | None = None,
+        fitness_capsule: Any | None = None,
+        init_pop: bool = True,
+    ) -> GASession:
+        """Create a stateful Rust :class:`GASession` for step-by-step control.
+
+        Exposes ``create_random_pop()``, ``breed()``, ``mutate()``,
+        ``evaluate()``, ``step()``, ``add_random_pop()``, ``population``,
+        ``scores``, ``best_score``, and ``best_individual`` without copying
+        the population across FFI between steps.
+        """
+        expr_node = self._validate_fitness_args(
+            fitness, fitness_batch, fitness_expr, fitness_capsule
+        )
+        return GASession(
+            self.slots,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.unique,
+            self.config.crossover,
+            self.config.selection,
+            self.config.tournament_k,
+            self.config.max_swaps,
+            self.config.seed,
+            self.config.parallel_threshold,
+            fitness_capsule,
+            expr_node,
+            fitness_batch,
+            fitness,
+            init_pop,
+        )
+
     def fit(
         self,
         *,
@@ -179,17 +235,9 @@ class GA:
             ValueError: If zero or more than one fitness mode is provided, or if
                 ``slots`` or the expression/batch output is invalid.
         """
-        provided = sum(
-            x is not None
-            for x in (fitness, fitness_batch, fitness_expr, fitness_capsule)
+        expr_node = self._validate_fitness_args(
+            fitness, fitness_batch, fitness_expr, fitness_capsule
         )
-        if provided != 1:
-            raise ValueError(
-                "Provide exactly one of fitness, fitness_batch, "
-                "fitness_expr, or fitness_capsule"
-            )
-
-        expr_node = fitness_expr.node if fitness_expr is not None else None
         pop, scores = run_ga(
             self.slots,
             self.config.n_pop,

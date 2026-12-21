@@ -23,7 +23,7 @@ pub struct CapsuleScorer {
 
 unsafe impl Send for CapsuleScorer {}
 
-enum Scorer<'py> {
+enum OwnedScorer {
     Capsule {
         func: unsafe extern "C" fn(
             rows: *const i64,
@@ -33,19 +33,57 @@ enum Scorer<'py> {
             user_data: *const c_void,
         ),
         user_data: usize,
+        _keepalive: Py<PyAny>,
     },
     Expr {
         expr: expr::CompiledExpr,
         par_threshold: usize,
     },
-    Batch(Bound<'py, PyAny>),
-    Single(Bound<'py, PyAny>),
+    Batch(Py<PyAny>),
+    Single(Py<PyAny>),
 }
 
-impl<'py> Scorer<'py> {
+impl OwnedScorer {
+    fn from_py(
+        slots: &[Vec<i64>],
+        parallel_threshold: usize,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
+        fitness_expr: Option<Bound<'_, PyAny>>,
+        fitness_batch: Option<Bound<'_, PyAny>>,
+        fitness_fn: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        if let Some(cap_obj) = fitness_capsule {
+            let cap = cap_obj.cast::<PyCapsule>()?;
+            let ptr = cap
+                .pointer_checked(Some(unsafe {
+                    std::ffi::CStr::from_bytes_with_nul_unchecked(CAPSULE_NAME)
+                }))?
+                .as_ptr() as *const CapsuleScorer;
+            let cs = unsafe { &*ptr };
+            Ok(Self::Capsule {
+                func: cs.func,
+                user_data: cs.user_data,
+                _keepalive: cap_obj.unbind(),
+            })
+        } else if let Some(expr_obj) = fitness_expr {
+            Ok(Self::Expr {
+                expr: expr::CompiledExpr::from_py(&expr_obj, slots)?,
+                par_threshold: parallel_threshold,
+            })
+        } else if let Some(batch_cb) = fitness_batch {
+            Ok(Self::Batch(batch_cb.unbind()))
+        } else if let Some(single_cb) = fitness_fn {
+            Ok(Self::Single(single_cb.unbind()))
+        } else {
+            Err(PyValueError::new_err(
+                "Provide one of fitness_capsule, fitness_expr, fitness_batch, or fitness",
+            ))
+        }
+    }
+
     fn evaluate(
         &self,
-        _py: Python<'py>,
+        py: Python<'_>,
         pop: &[i64],
         n_genes: usize,
         unique: bool,
@@ -55,7 +93,9 @@ impl<'py> Scorer<'py> {
         }
         let n_pop = pop.len() / n_genes;
         let mut scores = match self {
-            Scorer::Capsule { func, user_data } => {
+            Self::Capsule {
+                func, user_data, ..
+            } => {
                 let mut out = vec![0.0f64; n_pop];
                 let ptr = pop.as_ptr();
                 let out_ptr = out.as_mut_ptr();
@@ -66,7 +106,7 @@ impl<'py> Scorer<'py> {
                 }
                 out
             }
-            Scorer::Expr {
+            Self::Expr {
                 expr,
                 par_threshold,
             } => {
@@ -84,9 +124,9 @@ impl<'py> Scorer<'py> {
                         .collect()
                 }
             }
-            Scorer::Batch(cb) => {
+            Self::Batch(cb) => {
                 let py_pop: Vec<Vec<i64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
-                let res = cb.call1((py_pop,))?;
+                let res = cb.bind(py).call1((py_pop,))?;
                 let scores = res.extract::<Vec<f64>>()?;
                 if scores.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
@@ -97,10 +137,11 @@ impl<'py> Scorer<'py> {
                 }
                 scores
             }
-            Scorer::Single(cb) => {
+            Self::Single(cb) => {
+                let bound = cb.bind(py);
                 let mut scores = Vec::with_capacity(n_pop);
                 for chunk in pop.chunks_exact(n_genes) {
-                    let s = cb.call1((chunk.to_vec(),))?.extract::<f64>()?;
+                    let s = bound.call1((chunk.to_vec(),))?.extract::<f64>()?;
                     scores.push(s);
                 }
                 scores
@@ -372,6 +413,241 @@ fn mutate_pop(
     }
 }
 
+#[pyclass]
+pub struct GASession {
+    slots: Vec<Vec<i64>>,
+    n_genes: usize,
+    n_pop: usize,
+    n_breed: usize,
+    n_mutate: usize,
+    unique: bool,
+    crossover: String,
+    selection: String,
+    tournament_k: usize,
+    max_swaps: usize,
+    parallel_threshold: usize,
+    rng: fastrand::Rng,
+    scorer: OwnedScorer,
+    pop: Vec<i64>,
+    scores: Vec<f64>,
+}
+
+impl GASession {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        slots: Vec<Vec<i64>>,
+        n_pop: usize,
+        n_breed: usize,
+        n_mutate: usize,
+        unique: bool,
+        crossover: String,
+        selection: String,
+        tournament_k: usize,
+        max_swaps: usize,
+        seed: Option<u64>,
+        parallel_threshold: usize,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
+        fitness_expr: Option<Bound<'_, PyAny>>,
+        fitness_batch: Option<Bound<'_, PyAny>>,
+        fitness_fn: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        if slots.is_empty() {
+            return Err(PyValueError::new_err("slots cannot be empty"));
+        }
+        for (j, s) in slots.iter().enumerate() {
+            if s.is_empty() {
+                return Err(PyValueError::new_err(format!("slot {j} cannot be empty")));
+            }
+        }
+        let scorer = OwnedScorer::from_py(
+            &slots,
+            parallel_threshold,
+            fitness_capsule,
+            fitness_expr,
+            fitness_batch,
+            fitness_fn,
+        )?;
+        let n_genes = slots.len();
+        Ok(Self {
+            slots,
+            n_genes,
+            n_pop,
+            n_breed,
+            n_mutate,
+            unique,
+            crossover,
+            selection,
+            tournament_k,
+            max_swaps,
+            parallel_threshold,
+            rng: make_rng(seed),
+            scorer,
+            pop: vec![],
+            scores: vec![],
+        })
+    }
+}
+
+#[pymethods]
+impl GASession {
+    #[new]
+    #[pyo3(signature = (
+        slots,
+        n_pop=1000,
+        n_breed=100,
+        n_mutate=100,
+        unique=false,
+        crossover="uniform".to_string(),
+        selection="elitism".to_string(),
+        tournament_k=3,
+        max_swaps=2,
+        seed=None,
+        parallel_threshold=4096,
+        fitness_capsule=None,
+        fitness_expr=None,
+        fitness_batch=None,
+        fitness_fn=None,
+        init_pop=true,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        py: Python<'_>,
+        slots: Vec<Vec<i64>>,
+        n_pop: usize,
+        n_breed: usize,
+        n_mutate: usize,
+        unique: bool,
+        crossover: String,
+        selection: String,
+        tournament_k: usize,
+        max_swaps: usize,
+        seed: Option<u64>,
+        parallel_threshold: usize,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
+        fitness_expr: Option<Bound<'_, PyAny>>,
+        fitness_batch: Option<Bound<'_, PyAny>>,
+        fitness_fn: Option<Bound<'_, PyAny>>,
+        init_pop: bool,
+    ) -> PyResult<Self> {
+        let mut session = Self::build(
+            slots,
+            n_pop,
+            n_breed,
+            n_mutate,
+            unique,
+            crossover,
+            selection,
+            tournament_k,
+            max_swaps,
+            seed,
+            parallel_threshold,
+            fitness_capsule,
+            fitness_expr,
+            fitness_batch,
+            fitness_fn,
+        )?;
+        if init_pop {
+            session.create_random_pop(py)?;
+        }
+        Ok(session)
+    }
+
+    fn create_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.pop = create_random_pop(
+            &mut self.rng,
+            &self.slots,
+            self.n_pop,
+            self.unique,
+            self.parallel_threshold,
+        )?;
+        self.scores = self
+            .scorer
+            .evaluate(py, &self.pop, self.n_genes, self.unique)?;
+        Ok(())
+    }
+
+    fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.scores = self
+            .scorer
+            .evaluate(py, &self.pop, self.n_genes, self.unique)?;
+        Ok(())
+    }
+
+    fn breed(&mut self) {
+        self.pop = breed_pop(
+            &mut self.rng,
+            &self.pop,
+            &self.scores,
+            &self.slots,
+            self.n_breed,
+            self.unique,
+            &self.crossover,
+            &self.selection,
+            self.tournament_k,
+        );
+    }
+
+    fn mutate(&mut self) {
+        mutate_pop(
+            &mut self.rng,
+            &mut self.pop,
+            &self.slots,
+            self.n_mutate,
+            self.max_swaps,
+            self.unique,
+        );
+    }
+
+    fn step(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.breed();
+        self.mutate();
+        self.evaluate(py)
+    }
+
+    fn add_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
+        let extra = create_random_pop(
+            &mut self.rng,
+            &self.slots,
+            self.n_pop,
+            self.unique,
+            self.parallel_threshold,
+        )?;
+        self.pop.extend_from_slice(&extra);
+        self.evaluate(py)
+    }
+
+    #[getter]
+    fn population(&self) -> Vec<Vec<i64>> {
+        self.pop
+            .chunks_exact(self.n_genes)
+            .map(|c| c.to_vec())
+            .collect()
+    }
+
+    #[getter]
+    fn scores(&self) -> Vec<f64> {
+        self.scores.clone()
+    }
+
+    #[getter]
+    fn best_score(&self) -> Option<f64> {
+        self.scores
+            .iter()
+            .copied()
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
+    #[getter]
+    fn best_individual(&self) -> Option<Vec<i64>> {
+        let (idx, _) = self
+            .scores
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))?;
+        Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
+    }
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn run_ga(
@@ -394,74 +670,47 @@ fn run_ga(
     fitness_batch: Option<Bound<'_, PyAny>>,
     fitness_fn: Option<Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<Vec<i64>>, Vec<f64>)> {
-    if slots.is_empty() {
-        return Err(PyValueError::new_err("slots cannot be empty"));
-    }
-    for (j, s) in slots.iter().enumerate() {
-        if s.is_empty() {
-            return Err(PyValueError::new_err(format!("slot {j} cannot be empty")));
-        }
-    }
-
-    let scorer = if let Some(cap_obj) = fitness_capsule {
-        let cap = cap_obj.cast::<PyCapsule>()?;
-        let ptr = cap
-            .pointer_checked(Some(unsafe {
-                std::ffi::CStr::from_bytes_with_nul_unchecked(CAPSULE_NAME)
-            }))?
-            .as_ptr() as *const CapsuleScorer;
-        let cs = unsafe { &*ptr };
-        Scorer::Capsule {
-            func: cs.func,
-            user_data: cs.user_data,
-        }
-    } else if let Some(expr_obj) = fitness_expr {
-        Scorer::Expr {
-            expr: expr::CompiledExpr::from_py(&expr_obj, &slots)?,
-            par_threshold: parallel_threshold,
-        }
-    } else if let Some(batch_cb) = fitness_batch {
-        Scorer::Batch(batch_cb)
-    } else if let Some(single_cb) = fitness_fn {
-        Scorer::Single(single_cb)
-    } else {
-        return Err(PyValueError::new_err(
-            "Provide one of fitness_capsule, fitness_expr, fitness_batch, or fitness",
-        ));
-    };
-
-    let n_genes = slots.len();
-    let mut rng = make_rng(seed);
-    let mut pop = create_random_pop(&mut rng, &slots, n_pop, unique, parallel_threshold)?;
+    let mut session = GASession::build(
+        slots,
+        n_pop,
+        n_breed,
+        n_mutate,
+        unique,
+        crossover,
+        selection,
+        tournament_k,
+        max_swaps,
+        seed,
+        parallel_threshold,
+        fitness_capsule,
+        fitness_expr,
+        fitness_batch,
+        fitness_fn,
+    )?;
+    session.create_random_pop(py)?;
 
     for _ in 0..n_compound {
-        let mut scores = scorer.evaluate(py, &pop, n_genes, unique)?;
+        session.evaluate(py)?;
         for _ in 0..n_gen {
-            pop = breed_pop(
-                &mut rng,
-                &pop,
-                &scores,
-                &slots,
-                n_breed,
-                unique,
-                &crossover,
-                &selection,
-                tournament_k,
-            );
-            mutate_pop(&mut rng, &mut pop, &slots, n_mutate, max_swaps, unique);
-            scores = scorer.evaluate(py, &pop, n_genes, unique)?;
+            session.step(py)?;
         }
-        let extra = create_random_pop(&mut rng, &slots, n_pop, unique, parallel_threshold)?;
-        pop.extend_from_slice(&extra);
+        let extra = create_random_pop(
+            &mut session.rng,
+            &session.slots,
+            n_pop,
+            unique,
+            parallel_threshold,
+        )?;
+        session.pop.extend_from_slice(&extra);
     }
 
-    let scores = scorer.evaluate(py, &pop, n_genes, unique)?;
-    let individuals: Vec<Vec<i64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
-    Ok((individuals, scores))
+    session.evaluate(py)?;
+    Ok((session.population(), session.scores()))
 }
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<GASession>()?;
     m.add_function(wrap_pyfunction!(run_ga, m)?)?;
     Ok(())
 }
