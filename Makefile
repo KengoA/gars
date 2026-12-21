@@ -14,3 +14,7 @@ build:
 
 test:
 	uv run pytest --cov=gars --cov-report=term-missing --cov-fail-under=100 tests/
+
+bench: build
+	uv run maturin develop --release -m scripts/bench_capsules/Cargo.toml
+	uv run --no-sync --with deap --with pymoo --with radiate --with pygad python scripts/benchmark.py --problem all --n-pop 500 --n-gen 32 --runs 5

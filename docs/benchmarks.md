@@ -10,13 +10,16 @@ Full benchmark tables are maintained in [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## Reproducing Locally
 
+From a fresh clone:
+
 ```bash
-uv run --no-sync --with deap --with pymoo --with radiate --with pygad \
-  python scripts/benchmark.py --problem all --n-pop 500 --n-gen 32 --runs 3
+uv sync
+make bench
 ```
 
-Run a single suite (e.g. `zdt1`, `dtlz2`, `budget`, `spring`, `knapsack`):
+Or run a single suite (e.g. `zdt1`, `dtlz2`, `budget`, `spring`, `knapsack`):
 
 ```bash
-uv run --no-sync --with pymoo python scripts/benchmark.py --problem budget --n-pop 500 --n-gen 32 --runs 3
+uv sync && uv run maturin develop --release
+uv run --no-sync --with pymoo python scripts/benchmark.py --problem budget --n-pop 500 --n-gen 32 --runs 5
 ```

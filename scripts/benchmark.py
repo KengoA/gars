@@ -22,14 +22,31 @@ from gars import (
     uniform_slots,
     when,
 )
-from gars_bench_capsules import (
-    make_fantasy_scorer_capsule,
-    make_knapsack_scorer_capsule,
-    make_mkp_scorer_capsule,
-    make_nqueens_scorer_capsule,
-    make_sum_scorer_capsule,
-    make_tsp_scorer_capsule,
-)
+
+try:
+    from gars_bench_capsules import (
+        make_fantasy_scorer_capsule,
+        make_knapsack_scorer_capsule,
+        make_mkp_scorer_capsule,
+        make_nqueens_scorer_capsule,
+        make_sum_scorer_capsule,
+        make_tsp_scorer_capsule,
+    )
+except ImportError:
+    _CAPSULE_ERR = (
+        "gars_bench_capsules not built; run "
+        "`uv run maturin develop --release -m scripts/bench_capsules/Cargo.toml`"
+    )
+
+    def _missing_capsule(*_args: object, **_kwargs: object) -> object:
+        raise ImportError(_CAPSULE_ERR)
+
+    make_fantasy_scorer_capsule = _missing_capsule
+    make_knapsack_scorer_capsule = _missing_capsule
+    make_mkp_scorer_capsule = _missing_capsule
+    make_nqueens_scorer_capsule = _missing_capsule
+    make_sum_scorer_capsule = _missing_capsule
+    make_tsp_scorer_capsule = _missing_capsule
 
 # Problem 1: Integer Sum
 SUM_GENES = 16

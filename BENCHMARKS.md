@@ -2,10 +2,18 @@
 
 Unified benchmark across **14 problems** comparing `gars` against `radiate`, `deap`, `pygad`, and `pymoo` (`n_pop=500, n_gen=32, runs=3` unless noted).
 
-Reproduce any suite locally:
+Reproduce locally from a fresh clone:
 
 ```bash
-uv run --no-sync --with deap --with pymoo --with radiate --with pygad python scripts/benchmark.py --problem all --n-pop 500 --n-gen 32 --runs 3
+uv sync
+make bench
+```
+
+Or run a specific suite (without building capsules, `gars (capsule)` is skipped automatically):
+
+```bash
+uv sync && uv run maturin develop --release
+uv run --no-sync --with deap --with pymoo --with radiate --with pygad python scripts/benchmark.py --problem budget --n-pop 500 --n-gen 32 --runs 5
 ```
 
 ## Discrete Problems
