@@ -10,8 +10,127 @@ use std::ffi::c_void;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{PyCapsule, PyList};
 use rayon::prelude::*;
+
+pub(crate) fn flat_i64_to_pylist<'py>(
+    py: Python<'py>,
+    pop: &[i64],
+    n_genes: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let n_pop = pop.len() / n_genes;
+    let mut rows = Vec::with_capacity(n_pop);
+    for chunk in pop.chunks_exact(n_genes) {
+        rows.push(PyList::new(py, chunk)?);
+    }
+    PyList::new(py, rows)
+}
+
+pub(crate) fn flat_f64_to_pylist<'py>(
+    py: Python<'py>,
+    pop: &[f64],
+    n_genes: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let n_pop = pop.len() / n_genes;
+    let mut rows = Vec::with_capacity(n_pop);
+    for chunk in pop.chunks_exact(n_genes) {
+        rows.push(PyList::new(py, chunk)?);
+    }
+    PyList::new(py, rows)
+}
+
+pub(crate) fn extract_f64_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    if let Ok(list) = obj.cast::<PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            out.push(item.extract::<f64>()?);
+        }
+        return Ok(out);
+    }
+    obj.extract::<Vec<f64>>()
+}
+
+pub(crate) fn extract_f64_matrix(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
+    if let Ok(list) = obj.cast::<PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for row in list.iter() {
+            out.push(extract_f64_vec(&row)?);
+        }
+        return Ok(out);
+    }
+    obj.extract::<Vec<Vec<f64>>>()
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BitSet256([u64; 4]);
+
+impl BitSet256 {
+    #[inline]
+    fn set(&mut self, bit: usize) {
+        self.0[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    fn has(&self, bit: usize) -> bool {
+        (self.0[bit >> 6] >> (bit & 63)) & 1 != 0
+    }
+}
+
+pub(crate) struct SlotDomain {
+    min_val: i64,
+    fast_masks: Option<Vec<BitSet256>>,
+    sorted_slots: Vec<Vec<i64>>,
+}
+
+impl SlotDomain {
+    pub(crate) fn new(slots: &[Vec<i64>]) -> Self {
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+        let mut has_any = false;
+        let mut sorted_slots = Vec::with_capacity(slots.len());
+        for s in slots {
+            let mut ss = s.clone();
+            ss.sort_unstable();
+            ss.dedup();
+            if let (Some(&lo), Some(&hi)) = (ss.first(), ss.last()) {
+                min_v = min_v.min(lo);
+                max_v = max_v.max(hi);
+                has_any = true;
+            }
+            sorted_slots.push(ss);
+        }
+        let fast_masks = if has_any && (max_v as i128) - (min_v as i128) < 256 {
+            let mut masks = Vec::with_capacity(slots.len());
+            for ss in &sorted_slots {
+                let mut m = BitSet256::default();
+                for &v in ss {
+                    m.set(((v as i128) - (min_v as i128)) as usize);
+                }
+                masks.push(m);
+            }
+            Some(masks)
+        } else {
+            None
+        };
+        Self {
+            min_val: if has_any { min_v } else { 0 },
+            fast_masks,
+            sorted_slots,
+        }
+    }
+
+    #[inline]
+    fn slot_contains(&self, pos: usize, val: i64) -> bool {
+        if let Some(masks) = &self.fast_masks {
+            let diff = (val as i128) - (self.min_val as i128);
+            if (0..256).contains(&diff) {
+                return masks[pos].has(diff as usize);
+            }
+            return false;
+        }
+        self.sorted_slots[pos].binary_search(&val).is_ok()
+    }
+}
 
 const CAPSULE_NAME: &[u8] = b"gars.batch_scorer\0";
 
@@ -84,18 +203,12 @@ impl OwnedScorer {
         }
     }
 
-    fn evaluate(
-        &self,
-        py: Python<'_>,
-        pop: &[i64],
-        n_genes: usize,
-        unique: bool,
-    ) -> PyResult<Vec<f64>> {
+    fn evaluate(&self, py: Python<'_>, pop: &[i64], n_genes: usize) -> PyResult<Vec<f64>> {
         if pop.is_empty() || n_genes == 0 {
             return Ok(vec![]);
         }
         let n_pop = pop.len() / n_genes;
-        let mut scores = match self {
+        let scores = match self {
             Self::Capsule {
                 func, user_data, ..
             } => {
@@ -113,24 +226,22 @@ impl OwnedScorer {
                 expr,
                 par_threshold,
             } => {
-                if n_pop >= *par_threshold {
-                    let mut out = vec![0.0f64; n_pop];
-                    out.par_iter_mut()
-                        .zip(pop.par_chunks_exact(n_genes))
-                        .for_each(|(score, ind)| {
-                            *score = expr.eval(ind);
+                let mut out = vec![0.0f64; n_pop];
+                if expr.should_parallelize(n_pop, n_genes, *par_threshold) {
+                    out.par_chunks_mut(64)
+                        .zip(pop.par_chunks(64 * n_genes))
+                        .for_each(|(out_chunk, pop_chunk)| {
+                            expr.eval_slice_i64(pop_chunk, n_genes, out_chunk);
                         });
-                    out
                 } else {
-                    pop.chunks_exact(n_genes)
-                        .map(|ind| expr.eval(ind))
-                        .collect()
+                    expr.eval_slice_i64(pop, n_genes, &mut out);
                 }
+                out
             }
             Self::Batch(cb) => {
-                let py_pop: Vec<Vec<i64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
+                let py_pop = flat_i64_to_pylist(py, pop, n_genes)?;
                 let res = cb.bind(py).call1((py_pop,))?;
-                let scores = res.extract::<Vec<f64>>()?;
+                let scores = extract_f64_vec(&res)?;
                 if scores.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
                         "fitness_batch returned {} scores, expected {}",
@@ -144,20 +255,13 @@ impl OwnedScorer {
                 let bound = cb.bind(py);
                 let mut scores = Vec::with_capacity(n_pop);
                 for chunk in pop.chunks_exact(n_genes) {
-                    let s = bound.call1((chunk.to_vec(),))?.extract::<f64>()?;
+                    let s = bound.call1((PyList::new(py, chunk)?,))?.extract::<f64>()?;
                     scores.push(s);
                 }
                 scores
             }
         };
 
-        if unique {
-            for (idx, chunk) in pop.chunks_exact(n_genes).enumerate() {
-                if has_duplicates(chunk) {
-                    scores[idx] = f64::NEG_INFINITY;
-                }
-            }
-        }
         Ok(scores)
     }
 }
@@ -225,6 +329,7 @@ pub(crate) fn validate_discrete_row(
 fn fill_random_individual(
     rng: &mut fastrand::Rng,
     slots: &[Vec<i64>],
+    domain: Option<&SlotDomain>,
     unique: bool,
     slot: &mut [i64],
 ) -> bool {
@@ -233,6 +338,41 @@ fn fill_random_individual(
             slot[j] = cands[rng.usize(..cands.len())];
         }
         return true;
+    }
+
+    if let Some(masks_dom) = domain.filter(|d| d.fast_masks.is_some()) {
+        let min_v = masks_dom.min_val;
+        let mut avail = Vec::new();
+        for _ in 0..256 {
+            let mut used = BitSet256::default();
+            let mut ok = true;
+            for (j, cands) in slots.iter().enumerate() {
+                let mut picked = cands[rng.usize(..cands.len())];
+                let mut bit = ((picked as i128) - (min_v as i128)) as usize;
+                if used.has(bit) {
+                    avail.clear();
+                    for &v in cands {
+                        let b = ((v as i128) - (min_v as i128)) as usize;
+                        if !used.has(b) {
+                            avail.push((v, b));
+                        }
+                    }
+                    if avail.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    let choice = avail[rng.usize(..avail.len())];
+                    picked = choice.0;
+                    bit = choice.1;
+                }
+                slot[j] = picked;
+                used.set(bit);
+            }
+            if ok {
+                return true;
+            }
+        }
+        return false;
     }
 
     let mut avail = Vec::new();
@@ -265,6 +405,7 @@ fn fill_random_individual(
 pub(crate) fn create_random_pop(
     rng: &mut fastrand::Rng,
     slots: &[Vec<i64>],
+    domain: Option<&SlotDomain>,
     n_pop: usize,
     unique: bool,
     par_threshold: usize,
@@ -277,12 +418,12 @@ pub(crate) fn create_random_pop(
             .enumerate()
             .map(|(i, slot)| {
                 let mut trng = indexed_rng(base_seed, i);
-                fill_random_individual(&mut trng, slots, unique, slot)
+                fill_random_individual(&mut trng, slots, domain, unique, slot)
             })
             .all(|x| x)
     } else {
         pop.chunks_exact_mut(n_genes)
-            .all(|slot| fill_random_individual(rng, slots, unique, slot))
+            .all(|slot| fill_random_individual(rng, slots, domain, unique, slot))
     };
     if !ok {
         return Err(PyValueError::new_err(
@@ -320,6 +461,7 @@ pub(crate) fn order_crossover(
     p1: &[i64],
     p2: &[i64],
     slots: &[Vec<i64>],
+    domain: &SlotDomain,
     child: &mut [i64],
 ) {
     let n = p1.len();
@@ -334,6 +476,43 @@ pub(crate) fn order_crossover(
     }
     child[a..=b].copy_from_slice(&p1[a..=b]);
 
+    if let Some(masks) = &domain.fast_masks {
+        let min_v = domain.min_val;
+        let mut used = BitSet256::default();
+        for &v in &child[a..=b] {
+            used.set(((v as i128) - (min_v as i128)) as usize);
+        }
+        let mut p2_idx = (b + 1) % n;
+        for offset in 1..=(n - (b - a + 1)) {
+            let pos = (b + offset) % n;
+            let slot_mask = &masks[pos];
+            let mut chosen = None;
+            for _ in 0..n {
+                let cand = p2[p2_idx];
+                p2_idx = (p2_idx + 1) % n;
+                let bit = ((cand as i128) - (min_v as i128)) as usize;
+                if !used.has(bit) && slot_mask.has(bit) {
+                    chosen = Some((cand, bit));
+                    break;
+                }
+            }
+            if let Some((val, bit)) = chosen {
+                child[pos] = val;
+                used.set(bit);
+            } else if let Some(&val) = slots[pos]
+                .iter()
+                .find(|&&v| !used.has(((v as i128) - (min_v as i128)) as usize))
+            {
+                child[pos] = val;
+                used.set(((val as i128) - (min_v as i128)) as usize);
+            } else {
+                child.copy_from_slice(p1);
+                return;
+            }
+        }
+        return;
+    }
+
     let mut p2_idx = (b + 1) % n;
     for offset in 1..=(n - (b - a + 1)) {
         let pos = (b + offset) % n;
@@ -343,7 +522,7 @@ pub(crate) fn order_crossover(
             p2_idx = (p2_idx + 1) % n;
             let in_slice = child[a..=b].contains(&cand)
                 || (1..offset).any(|prev| child[(b + prev) % n] == cand);
-            if !in_slice && slots[pos].contains(&cand) {
+            if !in_slice && domain.slot_contains(pos, cand) {
                 chosen = Some(cand);
                 break;
             }
@@ -370,6 +549,7 @@ pub(crate) fn crossover_discrete_pair(
     p1: &[i64],
     p2: &[i64],
     slots: &[Vec<i64>],
+    domain: &SlotDomain,
     unique: bool,
     crossover: &str,
     child: &mut [i64],
@@ -377,7 +557,7 @@ pub(crate) fn crossover_discrete_pair(
 ) {
     let n_genes = p1.len();
     if unique {
-        order_crossover(rng, p1, p2, slots, child);
+        order_crossover(rng, p1, p2, slots, domain, child);
         out.extend_from_slice(child);
     } else if crossover == "one_point" && n_genes > 1 {
         let split = rng.usize(1..n_genes);
@@ -402,13 +582,14 @@ pub(crate) fn crossover_discrete_pair(
 pub(crate) fn seed_discrete_pop(
     rng: &mut fastrand::Rng,
     slots: &[Vec<i64>],
+    domain: &SlotDomain,
     n_pop: usize,
     unique: bool,
     par_threshold: usize,
     initial_population: Option<Vec<Vec<i64>>>,
 ) -> PyResult<Vec<i64>> {
     let Some(init) = initial_population else {
-        return create_random_pop(rng, slots, n_pop, unique, par_threshold);
+        return create_random_pop(rng, slots, Some(domain), n_pop, unique, par_threshold);
     };
     let n_genes = slots.len();
     let mut pop = Vec::with_capacity(init.len().max(n_pop) * n_genes);
@@ -417,7 +598,14 @@ pub(crate) fn seed_discrete_pop(
         pop.extend_from_slice(row);
     }
     if init.len() < n_pop {
-        let extra = create_random_pop(rng, slots, n_pop - init.len(), unique, par_threshold)?;
+        let extra = create_random_pop(
+            rng,
+            slots,
+            Some(domain),
+            n_pop - init.len(),
+            unique,
+            par_threshold,
+        )?;
         pop.extend_from_slice(&extra);
     }
     Ok(pop)
@@ -540,16 +728,17 @@ fn breed_pop(
     scores: &[f64],
     cvs: Option<&[f64]>,
     slots: &[Vec<i64>],
+    domain: &SlotDomain,
     n_breed: usize,
     unique: bool,
     crossover: &str,
     selection: &str,
     tournament_k: usize,
-) -> Vec<i64> {
+) -> (Vec<i64>, Vec<f64>, Vec<f64>) {
     let n_genes = slots.len();
     let n = scores.len();
     if n == 0 {
-        return vec![];
+        return (vec![], vec![], vec![]);
     }
     let n_elites = n.min((n_breed / 4).max(2));
     let mut order: Vec<usize> = (0..n).collect();
@@ -559,8 +748,14 @@ fn breed_pop(
     let elite_indices = &order[..n_elites];
 
     let mut out = Vec::with_capacity((n_elites + n_breed) * n_genes);
+    let mut elite_scores = Vec::with_capacity(n_elites + n_breed);
+    let mut elite_cvs = Vec::with_capacity(if cvs.is_some() { n_elites + n_breed } else { 0 });
     for &idx in elite_indices {
         out.extend_from_slice(&pop[idx * n_genes..(idx + 1) * n_genes]);
+        elite_scores.push(scores[idx]);
+        if let Some(c) = cvs {
+            elite_cvs.push(c[idx]);
+        }
     }
 
     let mut child = vec![0i64; n_genes];
@@ -570,15 +765,18 @@ fn breed_pop(
         let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
         let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
 
-        crossover_discrete_pair(rng, p1, p2, slots, unique, crossover, &mut child, &mut out);
+        crossover_discrete_pair(
+            rng, p1, p2, slots, domain, unique, crossover, &mut child, &mut out,
+        );
     }
-    out
+    (out, elite_scores, elite_cvs)
 }
 
 pub(crate) fn mutate_unique_gene(
     rng: &mut fastrand::Rng,
     buf: &mut [i64],
     slots: &[Vec<i64>],
+    domain: &SlotDomain,
     pos: usize,
 ) {
     let n_genes = slots.len();
@@ -586,19 +784,35 @@ pub(crate) fn mutate_unique_gene(
     if n_genes >= 2 && (cands.len() <= n_genes || rng.bool()) {
         let other = (pos + 1 + rng.usize(..(n_genes - 1))) % n_genes;
         if buf[pos] != buf[other]
-            && slots[pos].contains(&buf[other])
-            && slots[other].contains(&buf[pos])
+            && domain.slot_contains(pos, buf[other])
+            && domain.slot_contains(other, buf[pos])
         {
             buf.swap(pos, other);
             return;
         }
     }
-    let start = rng.usize(..cands.len());
-    for k in 0..cands.len() {
-        let v = cands[(start + k) % cands.len()];
-        if !buf.contains(&v) {
-            buf[pos] = v;
-            return;
+    if let Some(_masks) = &domain.fast_masks {
+        let min_v = domain.min_val;
+        let mut used = BitSet256::default();
+        for &g in buf.iter() {
+            used.set(((g as i128) - (min_v as i128)) as usize);
+        }
+        let start = rng.usize(..cands.len());
+        for k in 0..cands.len() {
+            let v = cands[(start + k) % cands.len()];
+            if !used.has(((v as i128) - (min_v as i128)) as usize) {
+                buf[pos] = v;
+                return;
+            }
+        }
+    } else {
+        let start = rng.usize(..cands.len());
+        for k in 0..cands.len() {
+            let v = cands[(start + k) % cands.len()];
+            if !buf.contains(&v) {
+                buf[pos] = v;
+                return;
+            }
         }
     }
     if n_genes >= 2 {
@@ -606,8 +820,8 @@ pub(crate) fn mutate_unique_gene(
         for k in 0..(n_genes - 1) {
             let other = (pos + 1 + (start_off + k) % (n_genes - 1)) % n_genes;
             if buf[pos] != buf[other]
-                && slots[pos].contains(&buf[other])
-                && slots[other].contains(&buf[pos])
+                && domain.slot_contains(pos, buf[other])
+                && domain.slot_contains(other, buf[pos])
             {
                 buf.swap(pos, other);
                 return;
@@ -620,6 +834,7 @@ pub(crate) fn mutate_pop(
     rng: &mut fastrand::Rng,
     pop: &mut Vec<i64>,
     slots: &[Vec<i64>],
+    domain: &SlotDomain,
     n_mutate: usize,
     max_swaps: usize,
     unique: bool,
@@ -643,7 +858,7 @@ pub(crate) fn mutate_pop(
         for _ in 0..n_swaps {
             let pos = rng.usize(..n_genes);
             if unique {
-                mutate_unique_gene(rng, &mut buf, slots, pos);
+                mutate_unique_gene(rng, &mut buf, slots, domain, pos);
             } else {
                 let cands = &slots[pos];
                 buf[pos] = cands[rng.usize(..cands.len())];
@@ -711,6 +926,7 @@ pub(crate) fn repair_real_pop(
 #[pyclass]
 pub struct GASession {
     slots: Vec<Vec<i64>>,
+    domain: SlotDomain,
     n_genes: usize,
     n_pop: usize,
     n_breed: usize,
@@ -792,9 +1008,11 @@ impl GASession {
             eq_constraints_fn,
             eq_tol,
         )?;
+        let domain = SlotDomain::new(&slots);
         let n_genes = slots.len();
         Ok(Self {
             slots,
+            domain,
             n_genes,
             n_pop,
             n_breed,
@@ -913,6 +1131,7 @@ impl GASession {
             session.pop = seed_discrete_pop(
                 &mut session.rng,
                 &session.slots,
+                &session.domain,
                 session.n_pop,
                 session.unique,
                 session.parallel_threshold,
@@ -936,6 +1155,7 @@ impl GASession {
         self.pop = create_random_pop(
             &mut self.rng,
             &self.slots,
+            Some(&self.domain),
             self.n_pop,
             self.unique,
             self.parallel_threshold,
@@ -954,9 +1174,7 @@ impl GASession {
         if self.eliminate_duplicates {
             dedup_flat_slice(&mut self.pop, self.n_genes, |c| c.to_vec());
         }
-        let mut scores = self
-            .scorer
-            .evaluate(py, &self.pop, self.n_genes, self.unique)?;
+        let mut scores = self.scorer.evaluate(py, &self.pop, self.n_genes)?;
         self.eval_count += self.pop.len() / self.n_genes;
         if self.minimize {
             for s in &mut scores {
@@ -979,18 +1197,20 @@ impl GASession {
             ));
         }
         let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
-        self.pop = breed_pop(
+        let (new_pop, _, _) = breed_pop(
             &mut self.rng,
             &self.pop,
             &self.scores,
             cvs,
             &self.slots,
+            &self.domain,
             self.n_breed,
             self.unique,
             &self.crossover,
             &self.selection,
             self.tournament_k,
         );
+        self.pop = new_pop;
         self.scores.clear();
         self.cvs.clear();
         Ok(())
@@ -1001,6 +1221,7 @@ impl GASession {
             &mut self.rng,
             &mut self.pop,
             &self.slots,
+            &self.domain,
             self.n_mutate,
             self.max_swaps,
             self.unique,
@@ -1014,22 +1235,47 @@ impl GASession {
         if cur_n > 0 && self.scores.len() != cur_n {
             self.evaluate(py)?;
         }
-        self.breed()?;
-        self.mutate();
+        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let (new_pop, elite_scores, elite_cvs) = breed_pop(
+            &mut self.rng,
+            &self.pop,
+            &self.scores,
+            cvs,
+            &self.slots,
+            &self.domain,
+            self.n_breed,
+            self.unique,
+            &self.crossover,
+            &self.selection,
+            self.tournament_k,
+        );
+        let n_elites = elite_scores.len();
+        self.pop = new_pop;
+        mutate_pop(
+            &mut self.rng,
+            &mut self.pop,
+            &self.slots,
+            &self.domain,
+            self.n_mutate,
+            self.max_swaps,
+            self.unique,
+        );
         repair_discrete_pop(
             py,
             self.repair.as_ref(),
-            &mut self.pop,
+            &mut self.pop[n_elites * self.n_genes..],
             &self.slots,
             self.unique,
         )?;
-        self.evaluate(py)
+        self.evaluate_tail(py, n_elites, elite_scores, elite_cvs)
     }
 
     fn add_random_pop(&mut self, py: Python<'_>) -> PyResult<()> {
+        let prev_n = self.pop.len() / self.n_genes;
         let mut extra = create_random_pop(
             &mut self.rng,
             &self.slots,
+            Some(&self.domain),
             self.n_pop,
             self.unique,
             self.parallel_threshold,
@@ -1042,7 +1288,13 @@ impl GASession {
             self.unique,
         )?;
         self.pop.extend_from_slice(&extra);
-        self.evaluate(py)
+        if !self.eliminate_duplicates && self.scores.len() == prev_n {
+            let prev_scores = std::mem::take(&mut self.scores);
+            let prev_cvs = std::mem::take(&mut self.cvs);
+            self.evaluate_tail(py, prev_n, prev_scores, prev_cvs)
+        } else {
+            self.evaluate(py)
+        }
     }
 
     #[getter]
@@ -1112,6 +1364,36 @@ impl GASession {
 }
 
 impl GASession {
+    fn evaluate_tail(
+        &mut self,
+        py: Python<'_>,
+        start_ind: usize,
+        mut prefix_scores: Vec<f64>,
+        mut prefix_cvs: Vec<f64>,
+    ) -> PyResult<()> {
+        if self.eliminate_duplicates {
+            return self.evaluate(py);
+        }
+        let tail = &self.pop[start_ind * self.n_genes..];
+        let n_tail = tail.len() / self.n_genes;
+        if n_tail > 0 {
+            let mut tail_scores = self.scorer.evaluate(py, tail, self.n_genes)?;
+            self.eval_count += n_tail;
+            if self.minimize {
+                for s in &mut tail_scores {
+                    *s = -*s;
+                }
+            }
+            prefix_scores.extend(tail_scores);
+            if let Some(cs) = &self.constraint_scorer {
+                prefix_cvs.extend(cs.eval_discrete(py, tail, self.n_genes)?);
+            }
+        }
+        self.scores = prefix_scores;
+        self.cvs = prefix_cvs;
+        Ok(())
+    }
+
     pub(crate) fn best_feasible_score(&self) -> Option<f64> {
         let cur_n = self.pop.len() / self.n_genes;
         if cur_n == 0 || self.scores.len() != cur_n {
@@ -1234,6 +1516,7 @@ fn run_ga(
         session.pop = seed_discrete_pop(
             &mut session.rng,
             &session.slots,
+            &session.domain,
             session.n_pop,
             session.unique,
             session.parallel_threshold,
@@ -1276,22 +1559,7 @@ fn run_ga(
             }
         }
         if round + 1 < n_compound {
-            let mut extra = create_random_pop(
-                &mut session.rng,
-                &session.slots,
-                n_pop,
-                unique,
-                parallel_threshold,
-            )?;
-            repair_discrete_pop(
-                py,
-                session.repair.as_ref(),
-                &mut extra,
-                &session.slots,
-                session.unique,
-            )?;
-            session.pop.extend_from_slice(&extra);
-            session.evaluate(py)?;
+            session.add_random_pop(py)?;
         }
     }
 

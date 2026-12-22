@@ -4,22 +4,21 @@ use crate::constraints::{self, ConstraintScorer};
 use crate::real::{create_random_real_pop, normal_sample, seed_real_pop, RealScorer};
 use crate::{repair_real_pop, EarlyStopper, StopReason};
 
-/// Symmetric Jacobi eigendecomposition of an `n x n` matrix `a`.
-/// Returns `(eigenvalues, eigenvectors_columns)` where `eigenvectors[row][col]` is component `row`
-/// of eigenvector `col`.
-fn jacobi_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let n = a.len();
-    let mut v = vec![vec![0.0f64; n]; n];
-    #[allow(clippy::needless_range_loop)]
+/// Symmetric Jacobi eigendecomposition of a flat `n x n` matrix `work` in-place.
+/// Writes eigenvalues to `evals` and eigenvectors (column `col` of row `row` at `v[row * n + col]`)
+/// into `v`, with zero heap allocations.
+fn jacobi_eigen_flat(n: usize, a: &mut [f64], v: &mut [f64], evals: &mut [f64]) {
+    v.fill(0.0);
     for i in 0..n {
-        v[i][i] = 1.0;
+        v[i * n + i] = 1.0;
     }
     let max_iter = 50 * n * n;
     for _ in 0..max_iter {
         let mut p = 0usize;
         let mut q = if n > 1 { 1 } else { 0 };
         let mut max_off = 0.0f64;
-        for (i, row) in a.iter().enumerate() {
+        for i in 0..n {
+            let row = &a[i * n..(i + 1) * n];
             for (j, &val) in row.iter().enumerate().skip(i + 1) {
                 let av = val.abs();
                 if av > max_off {
@@ -32,9 +31,9 @@ fn jacobi_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
         if max_off < 1e-12 || n <= 1 {
             break;
         }
-        let app = a[p][p];
-        let aqq = a[q][q];
-        let apq = a[p][q];
+        let app = a[p * n + p];
+        let aqq = a[q * n + q];
+        let apq = a[p * n + q];
         let tau = (aqq - app) / (2.0 * apq);
         let t = if tau >= 0.0 {
             1.0 / (tau + (1.0 + tau * tau).sqrt())
@@ -44,31 +43,33 @@ fn jacobi_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = t * c;
 
-        a[p][p] = app - t * apq;
-        a[q][q] = aqq + t * apq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        #[allow(clippy::needless_range_loop)]
+        a[p * n + p] = app - t * apq;
+        a[q * n + q] = aqq + t * apq;
+        a[p * n + q] = 0.0;
+        a[q * n + p] = 0.0;
         for r in 0..n {
             if r != p && r != q {
-                let arp = a[r][p];
-                let arq = a[r][q];
-                a[r][p] = c * arp - s * arq;
-                a[p][r] = a[r][p];
-                a[r][q] = s * arp + c * arq;
-                a[q][r] = a[r][q];
+                let arp = a[r * n + p];
+                let arq = a[r * n + q];
+                let new_rp = c * arp - s * arq;
+                let new_rq = s * arp + c * arq;
+                a[r * n + p] = new_rp;
+                a[p * n + r] = new_rp;
+                a[r * n + q] = new_rq;
+                a[q * n + r] = new_rq;
             }
         }
-        #[allow(clippy::needless_range_loop)]
         for r in 0..n {
-            let vrp = v[r][p];
-            let vrq = v[r][q];
-            v[r][p] = c * vrp - s * vrq;
-            v[r][q] = s * vrp + c * vrq;
+            let row_base = r * n;
+            let vrp = v[row_base + p];
+            let vrq = v[row_base + q];
+            v[row_base + p] = c * vrp - s * vrq;
+            v[row_base + q] = s * vrp + c * vrq;
         }
     }
-    let evals = (0..n).map(|i| a[i][i].max(1e-12)).collect();
-    (evals, v)
+    for i in 0..n {
+        evals[i] = a[i * n + i].max(1e-12);
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -187,19 +188,23 @@ pub(crate) fn run_cmaes(
         let mut p_sigma = vec![0.0f64; n];
         let mut p_c = vec![0.0f64; n];
         let mut c_diag = vec![1.0f64; n];
-        let mut c_mat = if diagonal {
-            vec![]
-        } else {
-            let mut m = vec![vec![0.0f64; n]; n];
-            #[allow(clippy::needless_range_loop)]
+        let mat_len = if diagonal { 0 } else { n * n };
+        let mut c_mat = vec![0.0f64; mat_len];
+        if !diagonal {
             for i in 0..n {
-                m[i][i] = 1.0;
+                c_mat[i * n + i] = 1.0;
             }
-            m
-        };
-        let mut b_mat = if diagonal { vec![] } else { c_mat.clone() };
+        }
+        let mut b_mat = c_mat.clone();
         let mut d_vec = vec![1.0f64; n];
-        let mut inv_sqrt_c = if diagonal { vec![] } else { c_mat.clone() };
+        let mut inv_sqrt_c = c_mat.clone();
+        let mut eigen_work = vec![0.0f64; mat_len];
+        let mut evals_buf = vec![0.0f64; if diagonal { 0 } else { n }];
+        let mut z_buf = vec![0.0f64; n];
+        let mut old_mean = vec![0.0f64; n];
+        let mut y_mean = vec![0.0f64; n];
+        let mut order: Vec<usize> = (0..lambda).collect();
+        let mut pop_buf = Vec::with_capacity(lambda * n);
         let stag_limit = (20 + (30 * n) / lambda).max(25);
         let mut round_best_score = f64::NEG_INFINITY;
         let mut round_best_cv = f64::INFINITY;
@@ -210,39 +215,44 @@ pub(crate) fn run_cmaes(
             if stopper.budget_exhausted(eval_count) {
                 break 'outer;
             }
-            // Sample lambda candidates.
-            let mut pop = Vec::with_capacity(lambda * n);
+            // Sample lambda candidates into reusable pop_buf & z_buf.
+            pop_buf.clear();
             for _ in 0..lambda {
-                let z: Vec<f64> = (0..n).map(|_| normal_sample(&mut rng)).collect();
+                for zv in &mut z_buf {
+                    *zv = normal_sample(&mut rng);
+                }
                 for i in 0..n {
                     let step = if diagonal {
-                        d_vec[i] * z[i]
+                        d_vec[i] * z_buf[i]
                     } else {
+                        let b_row = &b_mat[i * n..(i + 1) * n];
                         let mut s = 0.0;
                         for j in 0..n {
-                            s += b_mat[i][j] * d_vec[j] * z[j];
+                            s += b_row[j] * d_vec[j] * z_buf[j];
                         }
                         s
                     };
                     let (lo, hi) = bounds[i];
-                    pop.push((mean[i] + sigma * step).clamp(lo, hi));
+                    pop_buf.push((mean[i] + sigma * step).clamp(lo, hi));
                 }
             }
-            repair_real_pop(py, repair.as_ref(), &mut pop, &bounds)?;
+            repair_real_pop(py, repair.as_ref(), &mut pop_buf, &bounds)?;
 
-            let mut scores = scorer.evaluate(py, &pop, n)?;
+            let mut scores = scorer.evaluate(py, &pop_buf, n)?;
             if minimize {
                 for s in &mut scores {
                     *s = -*s;
                 }
             }
             let cvs = match &constraint_scorer {
-                Some(cs) => cs.eval_real(py, &pop, n)?,
+                Some(cs) => cs.eval_real(py, &pop_buf, n)?,
                 None => vec![],
             };
             let cvs_opt = constraint_scorer.as_ref().map(|_| cvs.as_slice());
 
-            let mut order: Vec<usize> = (0..lambda).collect();
+            for (idx, slot) in order.iter_mut().enumerate() {
+                *slot = idx;
+            }
             order.sort_by(|&a, &b| constraints::cmp_desc(&scores, cvs_opt, a, b));
 
             let best_i = order[0];
@@ -257,7 +267,7 @@ pub(crate) fn run_cmaes(
             {
                 best_overall_score = scores[best_i];
                 best_overall_cv = best_cv;
-                best_overall_ind = pop[best_i * n..(best_i + 1) * n].to_vec();
+                best_overall_ind.copy_from_slice(&pop_buf[best_i * n..(best_i + 1) * n]);
                 has_evaluated = true;
             }
             g_total += 1;
@@ -268,7 +278,7 @@ pub(crate) fn run_cmaes(
                 best_overall_score
             };
             history.push(rep_score);
-            last_pop = pop;
+            std::mem::swap(&mut last_pop, &mut pop_buf);
             last_scores = scores;
             last_cvs = cvs;
 
@@ -311,17 +321,17 @@ pub(crate) fn run_cmaes(
             }
 
             // Update mean.
-            let old_mean = mean.clone();
+            old_mean.copy_from_slice(&mean);
             mean.fill(0.0);
             for (rank_i, &idx) in order.iter().take(mu).enumerate() {
                 let w = weights[rank_i];
+                let row = &last_pop[idx * n..(idx + 1) * n];
                 for j in 0..n {
-                    mean[j] += w * last_pop[idx * n + j];
+                    mean[j] += w * row[j];
                 }
             }
 
             // Update evolution paths.
-            let mut y_mean = vec![0.0f64; n];
             for j in 0..n {
                 y_mean[j] = (mean[j] - old_mean[j]) / sigma;
             }
@@ -331,9 +341,10 @@ pub(crate) fn run_cmaes(
                 let inv_y = if diagonal {
                     y_mean[i] / d_vec[i]
                 } else {
+                    let inv_row = &inv_sqrt_c[i * n..(i + 1) * n];
                     let mut s = 0.0;
                     for j in 0..n {
-                        s += inv_sqrt_c[i][j] * y_mean[j];
+                        s += inv_row[j] * y_mean[j];
                     }
                     s
                 };
@@ -368,17 +379,20 @@ pub(crate) fn run_cmaes(
                     d_vec[i] = c_diag[i].sqrt();
                 }
             } else {
+                let inv_sigma = 1.0 / sigma;
                 for i in 0..n {
                     for j in 0..=i {
                         let mut rank_mu = 0.0;
                         for (rank_i, &idx) in order.iter().take(mu).enumerate() {
-                            let yi = (last_pop[idx * n + i] - old_mean[i]) / sigma;
-                            let yj = (last_pop[idx * n + j] - old_mean[j]) / sigma;
+                            let base = idx * n;
+                            let yi = (last_pop[base + i] - old_mean[i]) * inv_sigma;
+                            let yj = (last_pop[base + j] - old_mean[j]) * inv_sigma;
                             rank_mu += weights[rank_i] * yi * yj;
                         }
-                        let val = c_base * c_mat[i][j] + c_1 * p_c[i] * p_c[j] + c_mu * rank_mu;
-                        c_mat[i][j] = val;
-                        c_mat[j][i] = val;
+                        let val =
+                            c_base * c_mat[i * n + j] + c_1 * p_c[i] * p_c[j] + c_mu * rank_mu;
+                        c_mat[i * n + j] = val;
+                        c_mat[j * n + i] = val;
                     }
                 }
             }
@@ -394,17 +408,21 @@ pub(crate) fn run_cmaes(
             if !diagonal {
                 let eigen_freq = (n / 10).max(1);
                 if g % eigen_freq == 0 {
-                    let (evals, evecs) = jacobi_eigen(c_mat.clone());
-                    b_mat = evecs;
-                    d_vec = evals.iter().map(|&e| e.sqrt()).collect();
+                    eigen_work.copy_from_slice(&c_mat);
+                    jacobi_eigen_flat(n, &mut eigen_work, &mut b_mat, &mut evals_buf);
+                    for (d, &e) in d_vec.iter_mut().zip(evals_buf.iter()) {
+                        *d = e.sqrt();
+                    }
                     for i in 0..n {
+                        let bi = &b_mat[i * n..(i + 1) * n];
                         for j in 0..=i {
+                            let bj = &b_mat[j * n..(j + 1) * n];
                             let mut s = 0.0;
                             for k in 0..n {
-                                s += b_mat[i][k] * b_mat[j][k] / d_vec[k];
+                                s += bi[k] * bj[k] / d_vec[k];
                             }
-                            inv_sqrt_c[i][j] = s;
-                            inv_sqrt_c[j][i] = s;
+                            inv_sqrt_c[i * n + j] = s;
+                            inv_sqrt_c[j * n + i] = s;
                         }
                     }
                 }

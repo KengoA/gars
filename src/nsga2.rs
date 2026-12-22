@@ -3,11 +3,11 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 use crate::constraints::ConstraintScorer;
-use crate::expr::CompiledExpr;
+use crate::expr::CompiledMultiExpr;
 
 enum MultiScorer {
     Expr {
-        exprs: Vec<CompiledExpr>,
+        multi: CompiledMultiExpr,
         par_threshold: usize,
     },
     Batch(Py<PyAny>),
@@ -26,12 +26,9 @@ impl MultiScorer {
             if expr_objs.is_empty() {
                 return Err(PyValueError::new_err("objectives_expr cannot be empty"));
             }
-            let mut exprs = Vec::with_capacity(expr_objs.len());
-            for obj in expr_objs {
-                exprs.push(CompiledExpr::from_py(&obj, slots)?);
-            }
+            let multi = CompiledMultiExpr::from_py(expr_objs, slots)?;
             Ok(Self::Expr {
-                exprs,
+                multi,
                 par_threshold: parallel_threshold,
             })
         } else if let Some(cb) = objectives_batch {
@@ -56,12 +53,9 @@ impl MultiScorer {
             if expr_objs.is_empty() {
                 return Err(PyValueError::new_err("objectives_expr cannot be empty"));
             }
-            let mut exprs = Vec::with_capacity(expr_objs.len());
-            for obj in expr_objs {
-                exprs.push(CompiledExpr::from_py_real(&obj, n_genes)?);
-            }
+            let multi = CompiledMultiExpr::from_py_real(expr_objs, n_genes)?;
             Ok(Self::Expr {
-                exprs,
+                multi,
                 par_threshold: parallel_threshold,
             })
         } else if let Some(cb) = objectives_batch {
@@ -80,34 +74,32 @@ impl MultiScorer {
         py: Python<'_>,
         pop: &[i64],
         n_genes: usize,
-        unique: bool,
     ) -> PyResult<Vec<Vec<f64>>> {
         if pop.is_empty() || n_genes == 0 {
             return Ok(vec![]);
         }
         let n_pop = pop.len() / n_genes;
-        let mut objs = match self {
+        let objs = match self {
             Self::Expr {
-                exprs,
+                multi,
                 par_threshold,
             } => {
-                if n_pop >= *par_threshold {
-                    let mut out = vec![Vec::new(); n_pop];
-                    out.par_iter_mut()
-                        .zip(pop.par_chunks_exact(n_genes))
-                        .for_each(|(slot, ind)| {
-                            *slot = exprs.iter().map(|e| e.eval(ind)).collect();
+                let mut out = vec![Vec::new(); n_pop];
+                if multi.should_parallelize(n_pop, n_genes, *par_threshold) {
+                    out.par_chunks_mut(64)
+                        .zip(pop.par_chunks(64 * n_genes))
+                        .for_each(|(rows_chunk, pop_chunk)| {
+                            multi.eval_rows_i64(pop_chunk, n_genes, rows_chunk);
                         });
-                    out
                 } else {
-                    pop.chunks_exact(n_genes)
-                        .map(|ind| exprs.iter().map(|e| e.eval(ind)).collect())
-                        .collect()
+                    multi.eval_rows_i64(pop, n_genes, &mut out);
                 }
+                out
             }
             Self::Batch(cb) => {
-                let py_pop: Vec<Vec<i64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
-                let res = cb.bind(py).call1((py_pop,))?.extract::<Vec<Vec<f64>>>()?;
+                let py_pop = crate::flat_i64_to_pylist(py, pop, n_genes)?;
+                let res_obj = cb.bind(py).call1((py_pop,))?;
+                let res = crate::extract_f64_matrix(&res_obj)?;
                 if res.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
                         "objectives_batch returned {} rows, expected {n_pop}",
@@ -120,19 +112,16 @@ impl MultiScorer {
                 let bound = cb.bind(py);
                 let mut out = Vec::with_capacity(n_pop);
                 for chunk in pop.chunks_exact(n_genes) {
-                    out.push(bound.call1((chunk.to_vec(),))?.extract::<Vec<f64>>()?);
+                    out.push(
+                        bound
+                            .call1((pyo3::types::PyList::new(py, chunk)?,))?
+                            .extract::<Vec<f64>>()?,
+                    );
                 }
                 out
             }
         };
 
-        if unique {
-            for (idx, chunk) in pop.chunks_exact(n_genes).enumerate() {
-                if crate::has_duplicates(chunk) {
-                    objs[idx].fill(f64::NEG_INFINITY);
-                }
-            }
-        }
         Ok(objs)
     }
 
@@ -143,27 +132,25 @@ impl MultiScorer {
         let n_pop = pop.len() / n_genes;
         match self {
             Self::Expr {
-                exprs,
+                multi,
                 par_threshold,
             } => {
-                if n_pop >= *par_threshold {
-                    let mut out = vec![Vec::new(); n_pop];
-                    out.par_iter_mut()
-                        .zip(pop.par_chunks_exact(n_genes))
-                        .for_each(|(slot, ind)| {
-                            *slot = exprs.iter().map(|e| e.eval_f64(ind)).collect();
+                let mut out = vec![Vec::new(); n_pop];
+                if multi.should_parallelize(n_pop, n_genes, *par_threshold) {
+                    out.par_chunks_mut(64)
+                        .zip(pop.par_chunks(64 * n_genes))
+                        .for_each(|(rows_chunk, pop_chunk)| {
+                            multi.eval_rows_f64(pop_chunk, n_genes, rows_chunk);
                         });
-                    Ok(out)
                 } else {
-                    Ok(pop
-                        .chunks_exact(n_genes)
-                        .map(|ind| exprs.iter().map(|e| e.eval_f64(ind)).collect())
-                        .collect())
+                    multi.eval_rows_f64(pop, n_genes, &mut out);
                 }
+                Ok(out)
             }
             Self::Batch(cb) => {
-                let py_pop: Vec<Vec<f64>> = pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
-                let res = cb.bind(py).call1((py_pop,))?.extract::<Vec<Vec<f64>>>()?;
+                let py_pop = crate::flat_f64_to_pylist(py, pop, n_genes)?;
+                let res_obj = cb.bind(py).call1((py_pop,))?;
+                let res = crate::extract_f64_matrix(&res_obj)?;
                 if res.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
                         "objectives_batch returned {} rows, expected {n_pop}",
@@ -176,7 +163,11 @@ impl MultiScorer {
                 let bound = cb.bind(py);
                 let mut out = Vec::with_capacity(n_pop);
                 for chunk in pop.chunks_exact(n_genes) {
-                    out.push(bound.call1((chunk.to_vec(),))?.extract::<Vec<f64>>()?);
+                    out.push(
+                        bound
+                            .call1((pyo3::types::PyList::new(py, chunk)?,))?
+                            .extract::<Vec<f64>>()?,
+                    );
                 }
                 Ok(out)
             }
@@ -871,11 +862,13 @@ pub fn run_discrete_nsga2(
         eq_tol,
     )?;
     let repair_py = repair.map(|r| r.unbind());
+    let domain = crate::SlotDomain::new(&slots);
     let n_genes = slots.len();
     let mut rng = crate::make_rng(seed);
     let mut pop = crate::seed_discrete_pop(
         &mut rng,
         &slots,
+        &domain,
         n_pop,
         unique,
         parallel_threshold,
@@ -885,7 +878,7 @@ pub fn run_discrete_nsga2(
     if eliminate_duplicates {
         crate::dedup_flat_slice(&mut pop, n_genes, |c| c.to_vec());
     }
-    let mut objs = scorer.eval_discrete(py, &pop, n_genes, unique)?;
+    let mut objs = scorer.eval_discrete(py, &pop, n_genes)?;
     let n_obj = validate_objectives(&objs, None)?;
     let ref_points = build_ref_points(&algorithm, n_obj, n_partitions)?;
     if minimize {
@@ -933,7 +926,7 @@ pub fn run_discrete_nsga2(
                 let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
                 let before = off.len();
                 crate::crossover_discrete_pair(
-                    &mut rng, p1, p2, &slots, unique, &crossover, &mut child, &mut off,
+                    &mut rng, p1, p2, &slots, &domain, unique, &crossover, &mut child, &mut off,
                 );
                 off.truncate(before + n_genes);
                 if rng.f64() < 0.5 && n_genes > 0 {
@@ -943,6 +936,7 @@ pub fn run_discrete_nsga2(
                             &mut rng,
                             &mut off[before..before + n_genes],
                             &slots,
+                            &domain,
                             pos,
                         );
                     } else {
@@ -953,7 +947,7 @@ pub fn run_discrete_nsga2(
             }
             crate::repair_discrete_pop(py, repair_py.as_ref(), &mut off, &slots, unique)?;
             eval_count += off.len() / n_genes;
-            let mut off_objs = scorer.eval_discrete(py, &off, n_genes, unique)?;
+            let mut off_objs = scorer.eval_discrete(py, &off, n_genes)?;
             validate_objectives(&off_objs, Some(n_obj))?;
             if minimize {
                 negate_objs(&mut off_objs);
@@ -1006,26 +1000,55 @@ pub fn run_discrete_nsga2(
                 p1,
                 p2,
                 &slots,
+                &domain,
                 unique,
                 &crossover,
                 &mut child,
                 &mut combined,
             );
         }
-        crate::mutate_pop(&mut rng, &mut combined, &slots, n_mutate, max_swaps, unique);
-        crate::repair_discrete_pop(py, repair_py.as_ref(), &mut combined, &slots, unique)?;
+        crate::mutate_pop(
+            &mut rng,
+            &mut combined,
+            &slots,
+            &domain,
+            n_mutate,
+            max_swaps,
+            unique,
+        );
+        crate::repair_discrete_pop(
+            py,
+            repair_py.as_ref(),
+            &mut combined[cur_n * n_genes..],
+            &slots,
+            unique,
+        )?;
         if eliminate_duplicates {
             crate::dedup_flat_slice(&mut combined, n_genes, |c| c.to_vec());
         }
-        eval_count += combined.len() / n_genes;
+        let off_slice = &combined[cur_n * n_genes..];
+        let n_off = off_slice.len() / n_genes;
+        eval_count += n_off;
 
-        let mut all_objs = scorer.eval_discrete(py, &combined, n_genes, unique)?;
-        validate_objectives(&all_objs, Some(n_obj))?;
-        if minimize {
-            negate_objs(&mut all_objs);
+        let mut all_objs = Vec::with_capacity(cur_n + n_off);
+        all_objs.extend_from_slice(&objs);
+        if n_off > 0 {
+            let mut off_objs = scorer.eval_discrete(py, off_slice, n_genes)?;
+            validate_objectives(&off_objs, Some(n_obj))?;
+            if minimize {
+                negate_objs(&mut off_objs);
+            }
+            all_objs.extend(off_objs);
         }
         let all_cvs = match &constraint_scorer {
-            Some(cs) => cs.eval_discrete(py, &combined, n_genes)?,
+            Some(cs) => {
+                let mut c = Vec::with_capacity(cur_n + n_off);
+                c.extend_from_slice(&cvs);
+                if n_off > 0 {
+                    c.extend(cs.eval_discrete(py, off_slice, n_genes)?);
+                }
+                c
+            }
             None => vec![],
         };
         let (kept, next_ranks, next_crowd) = select_nsga_survivors(
@@ -1044,7 +1067,7 @@ pub fn run_discrete_nsga2(
         });
         for idx in kept {
             next_pop.extend_from_slice(&combined[idx * n_genes..(idx + 1) * n_genes]);
-            next_objs.push(all_objs[idx].clone());
+            next_objs.push(std::mem::take(&mut all_objs[idx]));
             if constraint_scorer.is_some() {
                 next_cvs.push(all_cvs[idx]);
             }
@@ -1352,21 +1375,40 @@ pub fn run_continuous_nsga2(
             mutation_sigma,
             &mutation,
         );
-        crate::repair_real_pop(py, repair_py.as_ref(), &mut combined, &bounds)?;
+        crate::repair_real_pop(
+            py,
+            repair_py.as_ref(),
+            &mut combined[cur_n * n_genes..],
+            &bounds,
+        )?;
         if eliminate_duplicates {
             crate::dedup_flat_slice(&mut combined, n_genes, |c| {
                 c.iter().map(|v| v.to_bits()).collect::<Vec<u64>>()
             });
         }
-        eval_count += combined.len() / n_genes;
+        let off_slice = &combined[cur_n * n_genes..];
+        let n_off = off_slice.len() / n_genes;
+        eval_count += n_off;
 
-        let mut all_objs = scorer.eval_real(py, &combined, n_genes)?;
-        validate_objectives(&all_objs, Some(n_obj))?;
-        if minimize {
-            negate_objs(&mut all_objs);
+        let mut all_objs = Vec::with_capacity(cur_n + n_off);
+        all_objs.extend_from_slice(&objs);
+        if n_off > 0 {
+            let mut off_objs = scorer.eval_real(py, off_slice, n_genes)?;
+            validate_objectives(&off_objs, Some(n_obj))?;
+            if minimize {
+                negate_objs(&mut off_objs);
+            }
+            all_objs.extend(off_objs);
         }
         let all_cvs = match &constraint_scorer {
-            Some(cs) => cs.eval_real(py, &combined, n_genes)?,
+            Some(cs) => {
+                let mut c = Vec::with_capacity(cur_n + n_off);
+                c.extend_from_slice(&cvs);
+                if n_off > 0 {
+                    c.extend(cs.eval_real(py, off_slice, n_genes)?);
+                }
+                c
+            }
             None => vec![],
         };
         let (kept, next_ranks, next_crowd) = select_nsga_survivors(
@@ -1385,7 +1427,7 @@ pub fn run_continuous_nsga2(
         });
         for idx in kept {
             next_pop.extend_from_slice(&combined[idx * n_genes..(idx + 1) * n_genes]);
-            next_objs.push(all_objs[idx].clone());
+            next_objs.push(std::mem::take(&mut all_objs[idx]));
             if constraint_scorer.is_some() {
                 next_cvs.push(all_cvs[idx]);
             }
@@ -1410,6 +1452,103 @@ pub fn run_continuous_nsga2(
     Ok((individuals, objs, ranks, constraint_scorer.map(|_| cvs)))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct OrdPosF64(f64);
+
+impl Eq for OrdPosF64 {}
+
+impl PartialOrd for OrdPosF64 {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdPosF64 {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+fn hv_3d_sweep(pts: &mut [&[f64]]) -> f64 {
+    use std::collections::BTreeMap;
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    pts.sort_unstable_by(|a, b| b[2].total_cmp(&a[2]));
+    let mut skyline: BTreeMap<OrdPosF64, f64> = BTreeMap::new();
+    let mut area_2d = 0.0f64;
+    let mut hv = 0.0f64;
+
+    for i in 0..pts.len() {
+        let x = pts[i][0] + 0.0;
+        let y = pts[i][1] + 0.0;
+        let z = pts[i][2];
+        let next_z = if i + 1 < pts.len() {
+            pts[i + 1][2]
+        } else {
+            0.0
+        };
+
+        let dominated = skyline
+            .range(OrdPosF64(x)..)
+            .next()
+            .is_some_and(|(_, &yv)| yv >= y);
+        if !dominated {
+            let x_key = OrdPosF64(x);
+            let right_neighbor = skyline
+                .range((Excluded(x_key), Unbounded))
+                .next()
+                .map(|(&rk, &ry)| (rk, ry));
+            if let Some((rk, ry)) = right_neighbor {
+                let r_pred = skyline
+                    .range(..rk)
+                    .next_back()
+                    .map(|(pk, _)| pk.0)
+                    .unwrap_or(0.0);
+                area_2d -= (rk.0 - r_pred) * ry;
+            }
+
+            while let Some((&lk, &ly)) = skyline.range(..=x_key).next_back() {
+                if ly <= y {
+                    let l_pred = skyline
+                        .range(..lk)
+                        .next_back()
+                        .map(|(pk, _)| pk.0)
+                        .unwrap_or(0.0);
+                    area_2d -= (lk.0 - l_pred) * ly;
+                    skyline.remove(&lk);
+                } else {
+                    break;
+                }
+            }
+
+            let new_pred = skyline
+                .range(..x_key)
+                .next_back()
+                .map(|(pk, _)| pk.0)
+                .unwrap_or(0.0);
+            skyline.insert(x_key, y);
+            area_2d += (x - new_pred) * y;
+
+            if let Some((rk, ry)) = right_neighbor {
+                area_2d += (rk.0 - x) * ry;
+            }
+        }
+
+        let dz = z - next_z;
+        if dz > 0.0 {
+            hv += area_2d * dz;
+        }
+    }
+    hv
+}
+
+#[inline]
+fn dominates_prefix(a: &[f64], b: &[f64], m_sub: usize) -> bool {
+    a[..m_sub].iter().zip(&b[..m_sub]).all(|(&x, &y)| x >= y)
+}
+
 fn hv_recursive(pts: &mut [&[f64]], m: usize) -> f64 {
     if pts.is_empty() {
         return 0.0;
@@ -1429,16 +1568,39 @@ fn hv_recursive(pts: &mut [&[f64]], m: usize) -> f64 {
         }
         return hv;
     }
-    pts.sort_unstable_by(|a, b| a[m - 1].total_cmp(&b[m - 1]));
-    let mut hv = 0.0;
-    let mut prev_z = 0.0;
+    if m == 3 {
+        return hv_3d_sweep(pts);
+    }
+    pts.sort_unstable_by(|a, b| b[m - 1].total_cmp(&a[m - 1]));
+    let m_sub = m - 1;
+    let mut active: Vec<&[f64]> = Vec::with_capacity(pts.len());
+    let mut scratch: Vec<&[f64]> = Vec::with_capacity(pts.len());
+    let mut area_sub = 0.0f64;
+    let mut dirty = false;
+    let mut hv = 0.0f64;
+
     for i in 0..pts.len() {
-        let z = pts[i][m - 1];
-        let dz = z - prev_z;
+        let p = pts[i];
+        if !active.iter().any(|q| dominates_prefix(q, p, m_sub)) {
+            active.retain(|q| !dominates_prefix(p, q, m_sub));
+            active.push(p);
+            dirty = true;
+        }
+        let z = p[m - 1];
+        let next_z = if i + 1 < pts.len() {
+            pts[i + 1][m - 1]
+        } else {
+            0.0
+        };
+        let dz = z - next_z;
         if dz > 0.0 {
-            let mut sub: Vec<&[f64]> = pts[i..].to_vec();
-            hv += dz * hv_recursive(&mut sub, m - 1);
-            prev_z = z;
+            if dirty {
+                scratch.clear();
+                scratch.extend_from_slice(&active);
+                area_sub = hv_recursive(&mut scratch, m_sub);
+                dirty = false;
+            }
+            hv += area_sub * dz;
         }
     }
     hv
@@ -1653,6 +1815,73 @@ mod tests {
                         "survivor crowd m={m} trial={trial}"
                     );
                 }
+            }
+        }
+    }
+
+    fn reference_hv_recursive(pts: &mut [&[f64]], m: usize) -> f64 {
+        if pts.is_empty() {
+            return 0.0;
+        }
+        if m == 1 {
+            return pts.iter().map(|p| p[0]).fold(0.0_f64, f64::max);
+        }
+        if m == 2 {
+            pts.sort_unstable_by(|a, b| b[0].total_cmp(&a[0]));
+            let mut hv = 0.0;
+            let mut max_y = 0.0;
+            for p in pts.iter() {
+                if p[1] > max_y {
+                    hv += p[0] * (p[1] - max_y);
+                    max_y = p[1];
+                }
+            }
+            return hv;
+        }
+        pts.sort_unstable_by(|a, b| a[m - 1].total_cmp(&b[m - 1]));
+        let mut hv = 0.0;
+        let mut prev_z = 0.0;
+        for i in 0..pts.len() {
+            let z = pts[i][m - 1];
+            let dz = z - prev_z;
+            if dz > 0.0 {
+                let mut sub: Vec<&[f64]> = pts[i..].to_vec();
+                hv += dz * reference_hv_recursive(&mut sub, m - 1);
+                prev_z = z;
+            }
+        }
+        hv
+    }
+
+    #[test]
+    fn test_hypervolume_matches_reference_across_1d_to_5d() {
+        let mut rng = fastrand::Rng::with_seed(0x4856_2026);
+        for m in 1..=5 {
+            for trial in 0..30 {
+                let n = rng.usize(1..=25);
+                let use_ties = trial % 2 == 0;
+                let pts_owned: Vec<Vec<f64>> = (0..n)
+                    .map(|_| {
+                        (0..m)
+                            .map(|_| {
+                                if use_ties {
+                                    (rng.usize(1..=6) as f64) * 0.5
+                                } else {
+                                    0.1 + rng.f64() * 3.0
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut r1: Vec<&[f64]> = pts_owned.iter().map(|v| v.as_slice()).collect();
+                let mut r2: Vec<&[f64]> = pts_owned.iter().map(|v| v.as_slice()).collect();
+                let got = hv_recursive(&mut r1, m);
+                let exp = reference_hv_recursive(&mut r2, m);
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 1e-10 * exp.abs().max(1.0),
+                    "HV mismatch m={m} trial={trial}: got={got}, exp={exp}"
+                );
             }
         }
     }

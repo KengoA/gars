@@ -5,7 +5,7 @@ use pyo3::types::PyCapsule;
 use rayon::prelude::*;
 
 pub const CAPSULE_NAME: &std::ffi::CStr = c"gars.batch_scorer";
-pub const DEFAULT_PAR_THRESHOLD: usize = 512;
+pub const DEFAULT_PAR_THRESHOLD: usize = 1024;
 
 #[repr(C)]
 pub struct CapsuleScorer {

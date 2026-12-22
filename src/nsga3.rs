@@ -158,43 +158,47 @@ pub(crate) fn nsga3_select_survivors(
     pool.extend_from_slice(last_front);
 
     let n_obj = objs_max[pool[0]].len();
-    // Convert maximized objectives to minimization for NSGA-III normalization.
-    let mut z: Vec<Vec<f64>> = pool
-        .iter()
-        .map(|&idx| objs_max[idx].iter().map(|&v| -v).collect())
-        .collect();
+    let n_pool = pool.len();
+    // Convert maximized objectives to minimization in a single flat buffer (n_pool * n_obj).
+    let mut z = Vec::with_capacity(n_pool * n_obj);
+    for &idx in &pool {
+        for &v in &objs_max[idx] {
+            z.push(-v);
+        }
+    }
 
     // Determine normalization subset: prefer feasible & finite members so infeasible
     // outliers do not distort the ideal point or hyperplane intercepts.
-    let feas_finite: Vec<usize> = pool
+    let mut norm_indices: Vec<usize> = pool
         .iter()
         .enumerate()
         .filter_map(|(pos, &idx)| {
             let is_feas = cvs.is_none_or(|cv| cv[idx] <= 0.0 && !cv[idx].is_nan());
-            let is_fin = z[pos].iter().all(|v| v.is_finite());
-            if is_feas && is_fin {
+            let row = &z[pos * n_obj..(pos + 1) * n_obj];
+            if is_feas && row.iter().all(|v| v.is_finite()) {
                 Some(pos)
             } else {
                 None
             }
         })
         .collect();
-    let norm_indices: Vec<usize> = if !feas_finite.is_empty() {
-        feas_finite
-    } else {
-        let fin: Vec<usize> = (0..z.len())
-            .filter(|&pos| z[pos].iter().all(|v| v.is_finite()))
+    if norm_indices.is_empty() {
+        norm_indices = (0..n_pool)
+            .filter(|&pos| {
+                z[pos * n_obj..(pos + 1) * n_obj]
+                    .iter()
+                    .all(|v| v.is_finite())
+            })
             .collect();
-        if !fin.is_empty() {
-            fin
-        } else {
-            (0..z.len()).collect()
+        if norm_indices.is_empty() {
+            norm_indices = (0..n_pool).collect();
         }
-    };
+    }
 
     let mut ideal = vec![f64::INFINITY; n_obj];
     for &pos in &norm_indices {
-        for (m, &val) in z[pos].iter().enumerate() {
+        let row = &z[pos * n_obj..(pos + 1) * n_obj];
+        for (m, &val) in row.iter().enumerate() {
             if val.is_finite() && val < ideal[m] {
                 ideal[m] = val;
             }
@@ -205,7 +209,7 @@ pub(crate) fn nsga3_select_survivors(
             *v = 0.0;
         }
     }
-    for row in &mut z {
+    for row in z.chunks_exact_mut(n_obj) {
         for (m, val) in row.iter_mut().enumerate() {
             *val -= ideal[m];
         }
@@ -218,7 +222,7 @@ pub(crate) fn nsga3_select_survivors(
         let mut best_asf = f64::INFINITY;
         let mut best_i = norm_indices[0];
         for &pos in &norm_indices {
-            let row = &z[pos];
+            let row = &z[pos * n_obj..(pos + 1) * n_obj];
             let mut max_ratio = f64::NEG_INFINITY;
             for (k, &val) in row.iter().enumerate() {
                 let w = if k == m { 1.0 } else { 1e-6 };
@@ -232,7 +236,7 @@ pub(crate) fn nsga3_select_survivors(
                 best_i = pos;
             }
         }
-        extreme_rows[m] = z[best_i].clone();
+        extreme_rows[m].copy_from_slice(&z[best_i * n_obj..(best_i + 1) * n_obj]);
     }
 
     let mut intercepts = vec![0.0f64; n_obj];
@@ -249,28 +253,31 @@ pub(crate) fn nsga3_select_survivors(
         for m in 0..n_obj {
             let mx = norm_indices
                 .iter()
-                .map(|&pos| z[pos][m])
+                .map(|&pos| z[pos * n_obj + m])
                 .filter(|v| v.is_finite())
                 .fold(0.0f64, f64::max);
             intercepts[m] = if mx > 1e-12 { mx } else { 1.0 };
         }
     }
-    for row in &mut z {
+    for row in z.chunks_exact_mut(n_obj) {
         for (m, val) in row.iter_mut().enumerate() {
             *val /= intercepts[m];
         }
     }
 
-    // Associate each pool member with closest reference point.
+    // Associate each pool member with closest reference point using flat buffers.
+    let n_ref = ref_points.len();
     let ref_norms: Vec<f64> = ref_points
         .iter()
         .map(|r| r.iter().map(|&v| v * v).sum::<f64>().max(1e-12))
         .collect();
-    let n_ref = ref_points.len();
     let mut rho = vec![0usize; n_ref];
-    let mut front_assoc: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_ref];
+    let n_last = last_front.len();
+    let mut last_best_ref = vec![0usize; n_last];
+    let mut last_best_dist = vec![0.0f64; n_last];
+    let mut ref_counts = vec![0usize; n_ref];
 
-    for (pos, pt) in z.iter().enumerate() {
+    for (pos, pt) in z.chunks_exact(n_obj).enumerate() {
         let mut best_r = 0usize;
         let mut best_d = f64::INFINITY;
         for (r_idx, (r_dir, &r_norm)) in ref_points.iter().zip(ref_norms.iter()).enumerate() {
@@ -283,12 +290,29 @@ pub(crate) fn nsga3_select_survivors(
         if pos < n_pre {
             rho[best_r] += 1;
         } else {
-            front_assoc[best_r].push((last_front[pos - n_pre], best_d));
+            let li = pos - n_pre;
+            last_best_ref[li] = best_r;
+            last_best_dist[li] = best_d;
+            ref_counts[best_r] += 1;
         }
     }
 
-    // Niche-preserving selection from last_front.
-    let mut active = vec![true; n_ref];
+    // Pack last_front associations into a single flat CSR array (zero inner Vec allocations).
+    let mut offsets = vec![0usize; n_ref + 1];
+    for r in 0..n_ref {
+        offsets[r + 1] = offsets[r] + ref_counts[r];
+    }
+    let mut cursor = offsets[..n_ref].to_vec();
+    let mut flat_cands = vec![(0usize, 0.0f64); n_last];
+    for li in 0..n_last {
+        let r = last_best_ref[li];
+        flat_cands[cursor[r]] = (last_front[li], last_best_dist[li]);
+        cursor[r] += 1;
+    }
+
+    // Niche-preserving selection from last_front reusing a single min_refs buffer.
+    let mut active: Vec<bool> = (0..n_ref).map(|r| ref_counts[r] > 0).collect();
+    let mut min_refs = Vec::with_capacity(n_ref);
     let mut selected = 0usize;
     while selected < need {
         let min_rho = rho
@@ -299,13 +323,20 @@ pub(crate) fn nsga3_select_survivors(
         let Some(mr) = min_rho else {
             break;
         };
-        let min_refs: Vec<usize> = (0..n_ref).filter(|&r| active[r] && rho[r] == mr).collect();
+        min_refs.clear();
+        for r in 0..n_ref {
+            if active[r] && rho[r] == mr {
+                min_refs.push(r);
+            }
+        }
         let chosen_ref = min_refs[rng.usize(..min_refs.len())];
-        let cands = &mut front_assoc[chosen_ref];
-        if cands.is_empty() {
+        let start = offsets[chosen_ref];
+        let end = cursor[chosen_ref];
+        if start >= end {
             active[chosen_ref] = false;
             continue;
         }
+        let cands = &mut flat_cands[start..end];
         let pick_pos = if rho[chosen_ref] == 0 {
             cands
                 .iter()
@@ -316,7 +347,13 @@ pub(crate) fn nsga3_select_survivors(
         } else {
             rng.usize(..cands.len())
         };
-        let (ind_idx, _) = cands.swap_remove(pick_pos);
+        let last_pos = cands.len() - 1;
+        let (ind_idx, _) = cands[pick_pos];
+        cands.swap(pick_pos, last_pos);
+        cursor[chosen_ref] -= 1;
+        if offsets[chosen_ref] >= cursor[chosen_ref] {
+            active[chosen_ref] = false;
+        }
         kept.push(ind_idx);
         kept_ranks.push(split_rank);
         rho[chosen_ref] += 1;

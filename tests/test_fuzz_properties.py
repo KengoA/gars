@@ -35,7 +35,7 @@ from gars import (
     genes,
     pair,
 )
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 
@@ -224,6 +224,11 @@ def _same_float(a: float, b: float) -> bool:
 
 
 @settings(max_examples=40, deadline=None)
+@example(
+    expr=Abs(Sqrt(Log(-Const(1.0)))),
+    int_pop=[[0, 0, 0]] * 4,
+    real_pop=[[0.0, 0.0, 0.0]] * 4,
+)
 @given(
     expr=_EXPR_ST,
     int_pop=st.lists(
@@ -587,3 +592,45 @@ def test_fuzz_pairwise_peephole_and_chunk_boundaries(
     assert _same_float(s_peep, exp_peep)
     assert _same_float(s_jump, exp_jump)
     assert _same_float(s_deep, exp_deep)
+
+
+def test_expr_cse_square_cube_and_3d_4d_hypervolume() -> None:
+    # Shared subexpression + **2 / **3 fusion across single & multi-objective SIMD batching
+    shared = (genes[0] - 0.5) ** 2 + (genes[1] + 0.25) ** 3 + Cos(genes[2])
+    f0 = shared * Sin(genes[0]) + shared
+    f1 = shared * Cos(genes[0]) - (genes[1] + 0.25) ** 3
+    bounds = [(-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)]
+    pop = [
+        [(i * 0.13) % 2.0 - 1.0, (i * 0.29) % 2.0 - 1.0, (i * 0.41) % 2.0 - 1.0]
+        for i in range(80)
+    ]
+    res_s = ContinuousGA(bounds, ContinuousConfig(n_pop=80, n_gen=0, n_compound=1)).fit(
+        fitness_expr=f0, initial_population=pop
+    )
+    res_m = ContinuousGA(bounds, ContinuousConfig(n_pop=80, n_gen=0)).fit_multi(
+        objectives_expr=[f0, f1], initial_population=pop
+    )
+    for row, sc, mv in zip(pop, res_s.scores, res_m.objectives):
+        sh = (row[0] - 0.5) ** 2 + (row[1] + 0.25) ** 3 + math.cos(row[2])
+        e0 = sh * math.sin(row[0]) + sh
+        e1 = sh * math.cos(row[0]) - (row[1] + 0.25) ** 3
+        assert _same_float(sc, e0)
+        assert _same_float(mv[0], e0)
+        assert _same_float(mv[1], e1)
+
+    # Exact 3D and 4D hypervolume checks (disjoint + overlapping boxes)
+    hv3 = ParetoResult(
+        population=[[0.0]] * 3,
+        objectives=[[2.0, 1.0, 1.0], [1.0, 2.0, 1.0], [1.0, 1.0, 2.0]],
+        ranks=[0, 0, 0],
+    ).hypervolume([0.0, 0.0, 0.0])
+    # Union of [0,2]x[0,1]x[0,1], [0,1]x[0,2]x[0,1], [0,1]x[0,1]x[0,2] = 1 + 3*1 = 4.0
+    assert _same_float(hv3, 4.0)
+
+    hv4 = ParetoResult(
+        population=[[0.0]] * 2,
+        objectives=[[2.0, 2.0, 1.0, 1.0], [1.0, 1.0, 2.0, 2.0]],
+        ranks=[0, 0],
+    ).hypervolume([0.0, 0.0, 0.0, 0.0])
+    # 4 + 4 - 1 = 7.0
+    assert _same_float(hv4, 7.0)

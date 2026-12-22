@@ -140,8 +140,8 @@ def _adapt_evaluate_args(
     if evaluate_batch is not None:
         last: dict[str, Any] = {}
 
-        def ensure_batch(pop: list[list[Any]]) -> None:
-            if last.get("pop") != pop:
+        def ensure_batch(pop: list[list[Any]], *, force: bool = False) -> None:
+            if force or last.get("pop") != pop:
                 snap = [list(r) for r in pop]
                 res = evaluate_batch([list(r) for r in snap])
                 if not isinstance(res, tuple) or len(res) not in (2, 3):
@@ -164,7 +164,7 @@ def _adapt_evaluate_args(
                 )
 
         def primary_batch(pop: list[list[Any]]) -> Any:
-            ensure_batch(pop)
+            ensure_batch(pop, force=True)
             return last["primary"]
 
         def g_batch(pop: list[list[Any]]) -> Any:

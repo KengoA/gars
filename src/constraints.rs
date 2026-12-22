@@ -4,7 +4,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::expr::CompiledExpr;
+use crate::expr::CompiledMultiExpr;
 
 #[inline]
 fn val_violation(v: f64, is_eq: bool, eq_tol: f64) -> f64 {
@@ -144,7 +144,7 @@ pub fn best_index(scores: &[f64], cvs: Option<&[f64]>) -> Option<usize> {
 
 enum ConstraintMode {
     Expr {
-        exprs: Vec<CompiledExpr>,
+        multi: CompiledMultiExpr,
         par_threshold: usize,
     },
     Batch(Py<PyAny>),
@@ -166,12 +166,9 @@ impl ConstraintMode {
                     "{label}_expr cannot be empty"
                 )));
             }
-            let mut exprs = Vec::with_capacity(objs.len());
-            for obj in objs {
-                exprs.push(CompiledExpr::from_py(&obj, slots)?);
-            }
+            let multi = CompiledMultiExpr::from_py(objs, slots)?;
             Ok(Some(Self::Expr {
-                exprs,
+                multi,
                 par_threshold: parallel_threshold,
             }))
         } else if let Some(cb) = batch_cb {
@@ -197,12 +194,9 @@ impl ConstraintMode {
                     "{label}_expr cannot be empty"
                 )));
             }
-            let mut exprs = Vec::with_capacity(objs.len());
-            for obj in objs {
-                exprs.push(CompiledExpr::from_py_real(&obj, n_genes)?);
-            }
+            let multi = CompiledMultiExpr::from_py_real(objs, n_genes)?;
             Ok(Some(Self::Expr {
-                exprs,
+                multi,
                 par_threshold: parallel_threshold,
             }))
         } else if let Some(cb) = batch_cb {
@@ -225,26 +219,35 @@ impl ConstraintMode {
         let n_pop = pop.len() / n_genes;
         match self {
             Self::Expr {
-                exprs,
+                multi,
                 par_threshold,
             } => {
-                let eval_one = |ind: &[i64]| -> f64 {
-                    exprs
-                        .iter()
-                        .map(|e| val_violation(e.eval(ind), is_eq, eq_tol))
-                        .sum()
-                };
-                if n_pop >= *par_threshold {
-                    Ok(pop.par_chunks_exact(n_genes).map(eval_one).collect())
+                let mut out = vec![0.0f64; n_pop];
+                if multi.should_parallelize(n_pop, n_genes, *par_threshold) {
+                    out.par_chunks_mut(64)
+                        .zip(pop.par_chunks(64 * n_genes))
+                        .for_each(|(out_chunk, pop_chunk)| {
+                            multi.eval_violations_i64(
+                                pop_chunk,
+                                n_genes,
+                                |v| val_violation(v, is_eq, eq_tol),
+                                out_chunk,
+                            );
+                        });
                 } else {
-                    Ok(pop.chunks_exact(n_genes).map(eval_one).collect())
+                    multi.eval_violations_i64(
+                        pop,
+                        n_genes,
+                        |v| val_violation(v, is_eq, eq_tol),
+                        &mut out,
+                    );
                 }
+                Ok(out)
             }
             Self::Batch(cb) => {
-                let pop_list: Vec<Vec<i64>> =
-                    pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
+                let pop_list = crate::flat_i64_to_pylist(py, pop, n_genes)?;
                 let res = cb.bind(py).call1((pop_list,))?;
-                let rows = res.extract::<Vec<Vec<f64>>>()?;
+                let rows = crate::extract_f64_matrix(&res)?;
                 if rows.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
                         "constraints_batch returned {} rows, expected {n_pop}",
@@ -279,26 +282,35 @@ impl ConstraintMode {
         let n_pop = pop.len() / n_genes;
         match self {
             Self::Expr {
-                exprs,
+                multi,
                 par_threshold,
             } => {
-                let eval_one = |ind: &[f64]| -> f64 {
-                    exprs
-                        .iter()
-                        .map(|e| val_violation(e.eval_f64(ind), is_eq, eq_tol))
-                        .sum()
-                };
-                if n_pop >= *par_threshold {
-                    Ok(pop.par_chunks_exact(n_genes).map(eval_one).collect())
+                let mut out = vec![0.0f64; n_pop];
+                if multi.should_parallelize(n_pop, n_genes, *par_threshold) {
+                    out.par_chunks_mut(64)
+                        .zip(pop.par_chunks(64 * n_genes))
+                        .for_each(|(out_chunk, pop_chunk)| {
+                            multi.eval_violations_f64(
+                                pop_chunk,
+                                n_genes,
+                                |v| val_violation(v, is_eq, eq_tol),
+                                out_chunk,
+                            );
+                        });
                 } else {
-                    Ok(pop.chunks_exact(n_genes).map(eval_one).collect())
+                    multi.eval_violations_f64(
+                        pop,
+                        n_genes,
+                        |v| val_violation(v, is_eq, eq_tol),
+                        &mut out,
+                    );
                 }
+                Ok(out)
             }
             Self::Batch(cb) => {
-                let pop_list: Vec<Vec<f64>> =
-                    pop.chunks_exact(n_genes).map(|c| c.to_vec()).collect();
+                let pop_list = crate::flat_f64_to_pylist(py, pop, n_genes)?;
                 let res = cb.bind(py).call1((pop_list,))?;
-                let rows = res.extract::<Vec<Vec<f64>>>()?;
+                let rows = crate::extract_f64_matrix(&res)?;
                 if rows.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
                         "constraints_batch returned {} rows, expected {n_pop}",
@@ -337,7 +349,7 @@ impl ConstraintMode {
             Self::Batch(cb) => {
                 let py_pop = crate::mixed::pop_to_py(py, vars, pop)?;
                 let res = cb.bind(py).call1((py_pop,))?;
-                let rows = res.extract::<Vec<Vec<f64>>>()?;
+                let rows = crate::extract_f64_matrix(&res)?;
                 if rows.len() != n_pop {
                     return Err(PyValueError::new_err(format!(
                         "constraints_batch returned {} rows, expected {n_pop}",
