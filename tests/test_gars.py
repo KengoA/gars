@@ -2303,3 +2303,87 @@ def test_adversarial_python_api_contracts():
         ContinuousConfig(mutation_sigma=float("nan"))
     with pytest.raises(ValueError, match="low must be strictly less than high"):
         uniform_bounds(2, float("nan"), 1.0)
+
+
+def test_expr_simd_i64_select_and_const_ops():
+    rng = np.random.default_rng(123)
+    pop = rng.integers(0, 3, size=(70, 4)).tolist()
+    slots = uniform_slots(4, 0, 3)
+    w0 = [1.5, 2.0, 0.5, 3.0]
+    w1 = [0.5, 1.0, 2.5, 1.5]
+    w2 = [2.0, 0.5, 1.5, 2.0]
+    w3 = [1.0, 3.0, 1.0, 0.5]
+    tbl0 = [10.0, 20.0, 30.0]
+    tbl1 = [1.0, 4.0, 9.0]
+    tour_m = [[0.0, 2.0, 5.0], [3.0, 0.0, 4.0], [6.0, 1.0, 0.0]]
+
+    d0, d1, d2, d3 = (
+        genes.dot_nz(w0),
+        genes.dot_nz(w1),
+        genes.dot_nz(w2),
+        genes.dot_nz(w3),
+    )
+    cond = ((d0 <= 4.0) & (d1 <= 4.0)) | ~(d2 > 3.5)
+    fit_e = (
+        when(cond)
+        .then((genes[0] + 1.0) ** 2 + d3 / 2.0)
+        .otherwise(10.0 - d0 - genes[1] / 0.0)
+    )
+    con_e = [
+        genes.sum_lookup(tbl0) + genes.sum_lookup(tbl1) - 85.0,
+        genes.tour_lookup(tour_m) + genes.dot(w0) - 20.0,
+    ]
+
+    def py_fit(ind: list[int]) -> float:
+        v0 = sum(w for g, w in zip(ind, w0) if g != 0)
+        v1 = sum(w for g, w in zip(ind, w1) if g != 0)
+        v2 = sum(w for g, w in zip(ind, w2) if g != 0)
+        v3 = sum(w for g, w in zip(ind, w3) if g != 0)
+        if ((v0 <= 4.0) and (v1 <= 4.0)) or not (v2 > 3.5):
+            return float((ind[0] + 1.0) ** 2 + v3 / 2.0)
+        return float(10.0 - v0)
+
+    def py_con(ind: list[int]) -> list[float]:
+        s_lu = sum(tbl0[g] + tbl1[g] for g in ind) - 85.0
+        t_lu = sum(tour_m[ind[j]][ind[(j + 1) % 4]] for j in range(4))
+        dot0 = sum(g * w for g, w in zip(ind, w0))
+        return [float(s_lu), float(t_lu + dot0 - 20.0)]
+
+    cfg0 = DiscreteConfig(n_pop=70, n_gen=0, n_compound=1)
+    r_expr = DiscreteGA(slots, cfg0).fit(
+        fitness_expr=fit_e, constraints_expr=con_e, initial_population=pop
+    )
+    r_py = DiscreteGA(slots, cfg0).fit(
+        fitness=py_fit, constraints=py_con, initial_population=pop
+    )
+    assert r_expr.scores == pytest.approx(r_py.scores)
+    assert r_expr.constraint_violations == pytest.approx(r_py.constraint_violations)
+
+    # Multi-objective 3-way DotNz + PairExpr Select + 1-gene TourLookup
+    mo_e = DiscreteGA(slots, cfg0).fit_multi(
+        objectives_expr=[
+            d0 + d1 + d2,
+            when((pair.gi == pair.gj) | (pair.i + 1 == pair.j))
+            .then(pair.gj - pair.gi + 2.0)
+            .otherwise(0.5)
+            .pairwise_sum(),
+        ],
+        initial_population=pop,
+    )
+    for ind, obj_row in zip(mo_e.population, mo_e.objectives):
+        exp0 = sum((w0[j] + w1[j] + w2[j]) for j, g in enumerate(ind) if g != 0)
+        exp1 = 0.0
+        for i in range(4):
+            for j in range(i + 1, 4):
+                exp1 += (
+                    float(ind[j] - ind[i] + 2.0)
+                    if (ind[i] == ind[j] or i + 1 == j)
+                    else 0.5
+                )
+        assert obj_row == pytest.approx([exp0, exp1])
+
+    r_1g = DiscreteGA([[1]], DiscreteConfig(n_pop=4, n_gen=0, n_compound=1)).fit(
+        fitness_expr=genes.tour_lookup([[7.0, 8.0], [9.0, 11.0]]),
+        initial_population=[[1], [1], [1], [1]],
+    )
+    assert r_1g.scores == [11.0, 11.0, 11.0, 11.0]

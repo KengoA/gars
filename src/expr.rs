@@ -215,6 +215,214 @@ impl MathOp {
     }
 
     #[inline]
+    fn apply_vec_rhs_const(self, top: &mut [f64], c: f64) {
+        match self {
+            Self::Add => {
+                for x in top {
+                    *x += c;
+                }
+            }
+            Self::Sub => {
+                for x in top {
+                    *x -= c;
+                }
+            }
+            Self::Mul => {
+                for x in top {
+                    *x *= c;
+                }
+            }
+            Self::Div => {
+                if c == 0.0 {
+                    top.fill(0.0);
+                } else {
+                    for x in top {
+                        *x /= c;
+                    }
+                }
+            }
+            Self::Pow => {
+                for x in top {
+                    *x = x.powf(c);
+                }
+            }
+            Self::Min => {
+                for x in top {
+                    *x = x.min(c);
+                }
+            }
+            Self::Max => {
+                for x in top {
+                    *x = x.max(c);
+                }
+            }
+            Self::Lt => {
+                for x in top {
+                    *x = f64::from(*x < c);
+                }
+            }
+            Self::Le => {
+                for x in top {
+                    *x = f64::from(*x <= c);
+                }
+            }
+            Self::Gt => {
+                for x in top {
+                    *x = f64::from(*x > c);
+                }
+            }
+            Self::Ge => {
+                for x in top {
+                    *x = f64::from(*x >= c);
+                }
+            }
+            Self::Eq => {
+                for x in top {
+                    *x = f64::from(*x == c);
+                }
+            }
+            Self::Ne => {
+                for x in top {
+                    *x = f64::from(*x != c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn apply_vec_lhs_const(self, c: f64, top: &mut [f64]) {
+        match self {
+            Self::Add => {
+                for y in top {
+                    *y += c;
+                }
+            }
+            Self::Sub => {
+                for y in top {
+                    *y = c - *y;
+                }
+            }
+            Self::Mul => {
+                for y in top {
+                    *y *= c;
+                }
+            }
+            Self::Div => {
+                for y in top {
+                    *y = if *y == 0.0 { 0.0 } else { c / *y };
+                }
+            }
+            Self::Pow => {
+                for y in top {
+                    *y = c.powf(*y);
+                }
+            }
+            Self::Min => {
+                for y in top {
+                    *y = c.min(*y);
+                }
+            }
+            Self::Max => {
+                for y in top {
+                    *y = c.max(*y);
+                }
+            }
+            Self::Lt => {
+                for y in top {
+                    *y = f64::from(c < *y);
+                }
+            }
+            Self::Le => {
+                for y in top {
+                    *y = f64::from(c <= *y);
+                }
+            }
+            Self::Gt => {
+                for y in top {
+                    *y = f64::from(c > *y);
+                }
+            }
+            Self::Ge => {
+                for y in top {
+                    *y = f64::from(c >= *y);
+                }
+            }
+            Self::Eq => {
+                for y in top {
+                    *y = f64::from(c == *y);
+                }
+            }
+            Self::Ne => {
+                for y in top {
+                    *y = f64::from(c != *y);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn apply_rhs_const(self, a: f64, c: f64) -> f64 {
+        match self {
+            Self::Add => a + c,
+            Self::Sub => a - c,
+            Self::Mul => a * c,
+            Self::Div => {
+                if c == 0.0 {
+                    0.0
+                } else {
+                    a / c
+                }
+            }
+            Self::Pow => a.powf(c),
+            Self::Min => a.min(c),
+            Self::Max => a.max(c),
+            Self::Lt => f64::from(a < c),
+            Self::Le => f64::from(a <= c),
+            Self::Gt => f64::from(a > c),
+            Self::Ge => f64::from(a >= c),
+            Self::Eq => f64::from(a == c),
+            Self::Ne => f64::from(a != c),
+            _ => a,
+        }
+    }
+
+    #[inline]
+    fn apply_lhs_const(self, c: f64, b: f64) -> f64 {
+        match self {
+            Self::Add => c + b,
+            Self::Sub => c - b,
+            Self::Mul => c * b,
+            Self::Div => {
+                if b == 0.0 {
+                    0.0
+                } else {
+                    c / b
+                }
+            }
+            Self::Pow => c.powf(b),
+            Self::Min => c.min(b),
+            Self::Max => c.max(b),
+            Self::Lt => f64::from(c < b),
+            Self::Le => f64::from(c <= b),
+            Self::Gt => f64::from(c > b),
+            Self::Ge => f64::from(c >= b),
+            Self::Eq => f64::from(c == b),
+            Self::Ne => f64::from(c != b),
+            _ => b,
+        }
+    }
+
+    #[inline]
+    fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Eq | Self::Ne
+        )
+    }
+
+    #[inline]
     fn apply(self, stack: &mut EvalStack) {
         match self {
             Self::Neg => {
@@ -410,6 +618,7 @@ enum PairInstr {
         gene_stride: usize,
     },
     Math(MathOp),
+    Select,
     JumpIfZero(usize),
     Jump(usize),
 }
@@ -437,9 +646,89 @@ enum ExprInstr {
     LoadTemp(usize),
     StoreTemp(usize),
     Math(MathOp),
+    MathRhsConst(MathOp, f64),
+    MathLhsConst(MathOp, f64),
+    Select,
     JumpIfZero(usize),
     Jump(usize),
     PairwiseSum(CompiledPairExpr),
+}
+
+fn is_cheap_select_ast(obj: &Bound<'_, PyAny>, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let Ok(t) = obj.cast::<PyTuple>() else {
+        return false;
+    };
+    if t.is_empty() {
+        return false;
+    }
+    let Ok(op_item) = t.get_item(0) else {
+        return false;
+    };
+    let Ok(op) = op_item.extract::<&str>() else {
+        return false;
+    };
+    *budget -= 1;
+    match op {
+        "pairwise_sum" | "sin" | "cos" | "exp" | "log" => false,
+        "const" | "gene" | "sum" | "dot" | "dot_nz" | "sum_lookup" | "tour_lookup" | "idx_i"
+        | "idx_j" | "gene_i" | "gene_j" | "lookup_pos" | "lookup_genes" => true,
+        "neg" | "abs" | "sqrt" => {
+            t.len() == 2
+                && t.get_item(1)
+                    .map(|c| is_cheap_select_ast(&c, budget))
+                    .unwrap_or(false)
+        }
+        "pow" => {
+            if t.len() != 3 {
+                return false;
+            }
+            let is_small_int_pow = t
+                .get_item(2)
+                .ok()
+                .and_then(|e| e.cast::<PyTuple>().ok().cloned())
+                .map(|et| {
+                    et.len() == 2
+                        && et
+                            .get_item(0)
+                            .ok()
+                            .is_some_and(|k| k.extract::<&str>().ok() == Some("const"))
+                        && matches!(
+                            et.get_item(1).and_then(|v| v.extract::<f64>()).ok(),
+                            Some(v) if v == 2.0 || v == 3.0
+                        )
+                })
+                .unwrap_or(false);
+            is_small_int_pow
+                && t.get_item(1)
+                    .map(|c1| is_cheap_select_ast(&c1, budget))
+                    .unwrap_or(false)
+        }
+        "add" | "sub" | "mul" | "div" | "min" | "max" | "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            t.len() == 3
+                && t.get_item(1)
+                    .map(|c1| is_cheap_select_ast(&c1, budget))
+                    .unwrap_or(false)
+                && t.get_item(2)
+                    .map(|c2| is_cheap_select_ast(&c2, budget))
+                    .unwrap_or(false)
+        }
+        "where" => {
+            t.len() == 4
+                && t.get_item(1)
+                    .map(|c| is_cheap_select_ast(&c, budget))
+                    .unwrap_or(false)
+                && t.get_item(2)
+                    .map(|a| is_cheap_select_ast(&a, budget))
+                    .unwrap_or(false)
+                && t.get_item(3)
+                    .map(|b| is_cheap_select_ast(&b, budget))
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }
 }
 
 fn check_len(t: &Bound<'_, PyTuple>, expected: usize, op: &str) -> PyResult<()> {
@@ -600,8 +889,18 @@ impl CompiledPairExpr {
                             let c = t.get_item(1)?;
                             let a = t.get_item(2)?;
                             let b = t.get_item(3)?;
-                            work.push(PairTask::WhereThen { a, b });
-                            work.push(PairTask::Eval(c));
+                            let mut budget = 32usize;
+                            if is_cheap_select_ast(&a, &mut budget)
+                                && is_cheap_select_ast(&b, &mut budget)
+                            {
+                                work.push(PairTask::Emit(PairInstr::Select));
+                                work.push(PairTask::Eval(b));
+                                work.push(PairTask::Eval(a));
+                                work.push(PairTask::Eval(c));
+                            } else {
+                                work.push(PairTask::WhereThen { a, b });
+                                work.push(PairTask::Eval(c));
+                            }
                         }
                         _ => {
                             return Err(PyValueError::new_err(format!(
@@ -639,6 +938,24 @@ impl CompiledPairExpr {
         let mut p = 0usize;
         while p < n {
             old_to_new[p] = out.len();
+            if p + 4 <= n && !is_target[p + 1] && !is_target[p + 2] && !is_target[p + 3] {
+                if let (
+                    PairInstr::Math(mop),
+                    PairInstr::Const(v1),
+                    PairInstr::Const(v0),
+                    PairInstr::Select,
+                ) = (&code[p], &code[p + 1], &code[p + 2], &code[p + 3])
+                {
+                    if mop.is_comparison()
+                        && v1.to_bits() == 1.0f64.to_bits()
+                        && v0.to_bits() == 0.0f64.to_bits()
+                    {
+                        out.push(PairInstr::Math(*mop));
+                        p += 4;
+                        continue;
+                    }
+                }
+            }
             if p + 3 <= n && !is_target[p + 1] && !is_target[p + 2] {
                 let fused3 = match (&code[p], &code[p + 1], &code[p + 2]) {
                     (PairInstr::GeneI, PairInstr::GeneJ, PairInstr::Math(MathOp::Sub)) => {
@@ -731,6 +1048,12 @@ impl CompiledPairExpr {
         for ins in code {
             match ins {
                 PairInstr::Jump(_) | PairInstr::JumpIfZero(_) => return false,
+                PairInstr::Select => {
+                    if depth < 3 {
+                        return false;
+                    }
+                    depth -= 2;
+                }
                 PairInstr::Math(mop) => {
                     if mop.is_unary() {
                         if depth < 1 {
@@ -913,6 +1236,16 @@ impl CompiledPairExpr {
                         sp -= 1;
                     }
                 }
+                PairInstr::Select => {
+                    let (lo, hi) = sbuf.split_at_mut(sp - 2);
+                    let dst_c = &mut lo[sp - 3][..len];
+                    let src_a = &hi[0][..len];
+                    let src_b = &hi[1][..len];
+                    for ((c, &a), &b) in dst_c.iter_mut().zip(src_a).zip(src_b) {
+                        *c = if *c == 0.0 { b } else { a };
+                    }
+                    sp -= 2;
+                }
                 PairInstr::JumpIfZero(_) | PairInstr::Jump(_) => {}
             }
         }
@@ -999,6 +1332,12 @@ impl CompiledPairExpr {
                     stack.push(val);
                 }
                 PairInstr::Math(mop) => mop.apply(stack),
+                PairInstr::Select => {
+                    let b = stack.pop();
+                    let a = stack.pop();
+                    let c = stack.pop();
+                    stack.push(if c == 0.0 { b } else { a });
+                }
                 PairInstr::JumpIfZero(target) => {
                     if stack.pop() == 0.0 {
                         pc = *target;
@@ -1147,6 +1486,7 @@ enum VnKey {
     Pair(usize),
     Unary(MathOp, usize),
     Binary(MathOp, usize, usize),
+    Select(usize, usize, usize),
 }
 
 enum VnNode {
@@ -1156,6 +1496,7 @@ enum VnNode {
     Pair(usize),
     Unary(MathOp, usize),
     Binary(MathOp, usize, usize),
+    Select(usize, usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -1178,7 +1519,7 @@ pub struct CompiledMultiExpr {
     pair_ops: usize,
 }
 
-fn peephole_expr_code(code: Vec<ExprInstr>) -> Vec<ExprInstr> {
+fn peephole_expr_pass(code: Vec<ExprInstr>) -> Vec<ExprInstr> {
     let n = code.len();
     if n < 2 {
         return code;
@@ -1197,6 +1538,24 @@ fn peephole_expr_code(code: Vec<ExprInstr>) -> Vec<ExprInstr> {
     let mut p = 0usize;
     while p < n {
         old_to_new[p] = out.len();
+        if p + 4 <= n && !is_target[p + 1] && !is_target[p + 2] && !is_target[p + 3] {
+            if let (
+                ExprInstr::Math(mop),
+                ExprInstr::Const(v1),
+                ExprInstr::Const(v0),
+                ExprInstr::Select,
+            ) = (&code[p], &code[p + 1], &code[p + 2], &code[p + 3])
+            {
+                if mop.is_comparison()
+                    && v1.to_bits() == 1.0f64.to_bits()
+                    && v0.to_bits() == 0.0f64.to_bits()
+                {
+                    out.push(ExprInstr::Math(*mop));
+                    p += 4;
+                    continue;
+                }
+            }
+        }
         if p + 2 <= n && !is_target[p + 1] {
             let fused = match (&code[p], &code[p + 1]) {
                 (ExprInstr::Const(v), ExprInstr::Math(MathOp::Pow)) if *v == 2.0 => {
@@ -1225,8 +1584,13 @@ fn peephole_expr_code(code: Vec<ExprInstr>) -> Vec<ExprInstr> {
     out
 }
 
-/// Apply bottom-up DAG value-numbering CSE across one or more jump-free expression programs
-/// sharing the same `reductions` table. Leaves programs containing jumps untouched.
+fn peephole_expr_code(code: Vec<ExprInstr>) -> Vec<ExprInstr> {
+    peephole_expr_pass(peephole_expr_pass(code))
+}
+
+/// Apply bottom-up DAG value-numbering CSE and constant-operand specialization across
+/// one or more jump-free expression programs sharing the same `reductions` table.
+/// Leaves programs containing jumps untouched.
 fn cse_programs(programs: Vec<Vec<ExprInstr>>) -> (Vec<Vec<ExprInstr>>, usize) {
     if programs.iter().any(|prog| {
         prog.iter()
@@ -1240,6 +1604,7 @@ fn cse_programs(programs: Vec<Vec<ExprInstr>>) -> (Vec<Vec<ExprInstr>>, usize) {
     let mut pairs: Vec<CompiledPairExpr> = Vec::new();
     let mut ref_counts: Vec<usize> = Vec::new();
     let mut roots: Vec<usize> = Vec::with_capacity(programs.len());
+    let mut has_const_bin = false;
 
     for prog in &programs {
         let mut sym_stack: Vec<usize> = Vec::new();
@@ -1263,10 +1628,29 @@ fn cse_programs(programs: Vec<Vec<ExprInstr>>) -> (Vec<Vec<ExprInstr>>, usize) {
                         let (Some(b), Some(a)) = (sym_stack.pop(), sym_stack.pop()) else {
                             return (programs, 0);
                         };
+                        if matches!(nodes[a], VnNode::Const(_))
+                            || matches!(nodes[b], VnNode::Const(_))
+                        {
+                            has_const_bin = true;
+                        }
                         (VnKey::Binary(*mop, a, b), VnNode::Binary(*mop, a, b), true)
                     }
                 }
-                ExprInstr::LoadTemp(_)
+                ExprInstr::Select => {
+                    let Some(b) = sym_stack.pop() else {
+                        return (programs, 0);
+                    };
+                    let Some(a) = sym_stack.pop() else {
+                        return (programs, 0);
+                    };
+                    let Some(c) = sym_stack.pop() else {
+                        return (programs, 0);
+                    };
+                    (VnKey::Select(c, a, b), VnNode::Select(c, a, b), true)
+                }
+                ExprInstr::MathRhsConst(_, _)
+                | ExprInstr::MathLhsConst(_, _)
+                | ExprInstr::LoadTemp(_)
                 | ExprInstr::StoreTemp(_)
                 | ExprInstr::Jump(_)
                 | ExprInstr::JumpIfZero(_) => return (programs, 0),
@@ -1291,7 +1675,7 @@ fn cse_programs(programs: Vec<Vec<ExprInstr>>) -> (Vec<Vec<ExprInstr>>, usize) {
         roots.push(sym_stack[0]);
     }
 
-    if !ref_counts.iter().any(|&c| c >= 2) {
+    if !has_const_bin && !ref_counts.iter().any(|&c| c >= 2) {
         return (programs, 0);
     }
 
@@ -1337,8 +1721,20 @@ fn cse_programs(programs: Vec<Vec<ExprInstr>>) -> (Vec<Vec<ExprInstr>>, usize) {
                         }
                         VnNode::Binary(_, a, b) => {
                             work.push(EmitStep::Post(vid));
+                            if matches!(nodes[*b], VnNode::Const(_)) {
+                                work.push(EmitStep::Visit(*a));
+                            } else if matches!(nodes[*a], VnNode::Const(_)) {
+                                work.push(EmitStep::Visit(*b));
+                            } else {
+                                work.push(EmitStep::Visit(*b));
+                                work.push(EmitStep::Visit(*a));
+                            }
+                        }
+                        VnNode::Select(c, a, b) => {
+                            work.push(EmitStep::Post(vid));
                             work.push(EmitStep::Visit(*b));
                             work.push(EmitStep::Visit(*a));
+                            work.push(EmitStep::Visit(*c));
                         }
                     }
                 }
@@ -1348,8 +1744,20 @@ fn cse_programs(programs: Vec<Vec<ExprInstr>>) -> (Vec<Vec<ExprInstr>>, usize) {
                         VnNode::Gene(i) => out.push(ExprInstr::Gene(*i)),
                         VnNode::Reduction(r) => out.push(ExprInstr::Reduction(*r)),
                         VnNode::Pair(pid) => out.push(ExprInstr::PairwiseSum(pairs[*pid].clone())),
-                        VnNode::Unary(mop, _) | VnNode::Binary(mop, _, _) => {
+                        VnNode::Unary(mop, _) => {
                             out.push(ExprInstr::Math(*mop));
+                        }
+                        VnNode::Binary(mop, a, b) => {
+                            if let VnNode::Const(cb) = nodes[*b] {
+                                out.push(ExprInstr::MathRhsConst(*mop, cb));
+                            } else if let VnNode::Const(ca) = nodes[*a] {
+                                out.push(ExprInstr::MathLhsConst(*mop, ca));
+                            } else {
+                                out.push(ExprInstr::Math(*mop));
+                            }
+                        }
+                        VnNode::Select(_, _, _) => {
+                            out.push(ExprInstr::Select);
                         }
                     }
                     if let Some(slot) = temp_slot[vid] {
@@ -1374,10 +1782,18 @@ fn check_expr_batch_vec(code: &[ExprInstr]) -> bool {
             ExprInstr::Jump(_) | ExprInstr::JumpIfZero(_) | ExprInstr::PairwiseSum(_) => {
                 return false;
             }
-            ExprInstr::StoreTemp(_) => {
+            ExprInstr::StoreTemp(_)
+            | ExprInstr::MathRhsConst(_, _)
+            | ExprInstr::MathLhsConst(_, _) => {
                 if depth < 1 {
                     return false;
                 }
+            }
+            ExprInstr::Select => {
+                if depth < 3 {
+                    return false;
+                }
+                depth -= 2;
             }
             ExprInstr::Math(mop) => {
                 if mop.is_unary() {
@@ -1410,7 +1826,9 @@ fn expr_work_stats(code: &[ExprInstr]) -> (usize, usize) {
     let mut pair_ops = 0usize;
     for ins in code {
         match ins {
-            ExprInstr::Math(mop) => base += mop.work_cost(),
+            ExprInstr::Math(mop)
+            | ExprInstr::MathRhsConst(mop, _)
+            | ExprInstr::MathLhsConst(mop, _) => base += mop.work_cost(),
             ExprInstr::PairwiseSum(p) => pair_ops += p.code.len().max(1),
             _ => base += 1,
         }
@@ -1466,6 +1884,91 @@ fn exec_expr_vec_code_f64(
                     sp -= 1;
                 }
             }
+            ExprInstr::MathRhsConst(mop, c) => {
+                mop.apply_vec_rhs_const(&mut sbuf[sp - 1][..len], *c);
+            }
+            ExprInstr::MathLhsConst(mop, c) => {
+                mop.apply_vec_lhs_const(*c, &mut sbuf[sp - 1][..len]);
+            }
+            ExprInstr::Select => {
+                let (lo, hi) = sbuf.split_at_mut(sp - 2);
+                let dst_c = &mut lo[sp - 3][..len];
+                let src_a = &hi[0][..len];
+                let src_b = &hi[1][..len];
+                for ((c, &a), &b) in dst_c.iter_mut().zip(src_a).zip(src_b) {
+                    *c = if *c == 0.0 { b } else { a };
+                }
+                sp -= 2;
+            }
+            ExprInstr::Jump(_) | ExprInstr::JumpIfZero(_) | ExprInstr::PairwiseSum(_) => {}
+        }
+    }
+}
+
+fn exec_expr_vec_code_i64(
+    code: &[ExprInstr],
+    pop_chunk: &[i64],
+    n_genes: usize,
+    len: usize,
+    regs: &[[f64; VEC_CHUNK]],
+    temps: &mut [[f64; VEC_CHUNK]],
+    sbuf: &mut [[f64; VEC_CHUNK]; EXPR_VEC_STACK],
+) {
+    let mut sp = 0usize;
+    for ins in code {
+        match ins {
+            ExprInstr::Const(v) => {
+                sbuf[sp][..len].fill(*v);
+                sp += 1;
+            }
+            ExprInstr::Gene(idx) => {
+                let dst = &mut sbuf[sp][..len];
+                let g_idx = *idx;
+                if g_idx < n_genes {
+                    for (k, d) in dst.iter_mut().enumerate() {
+                        *d = pop_chunk[k * n_genes + g_idx] as f64;
+                    }
+                } else {
+                    dst.fill(f64::NAN);
+                }
+                sp += 1;
+            }
+            ExprInstr::Reduction(r) => {
+                sbuf[sp][..len].copy_from_slice(&regs[*r][..len]);
+                sp += 1;
+            }
+            ExprInstr::LoadTemp(t) => {
+                sbuf[sp][..len].copy_from_slice(&temps[*t][..len]);
+                sp += 1;
+            }
+            ExprInstr::StoreTemp(t) => {
+                temps[*t][..len].copy_from_slice(&sbuf[sp - 1][..len]);
+            }
+            ExprInstr::Math(mop) => {
+                if mop.is_unary() {
+                    mop.apply_vec_unary(&mut sbuf[sp - 1][..len]);
+                } else {
+                    let (lo, hi) = sbuf.split_at_mut(sp - 1);
+                    mop.apply_vec_binary(&mut lo[sp - 2][..len], &hi[0][..len]);
+                    sp -= 1;
+                }
+            }
+            ExprInstr::MathRhsConst(mop, c) => {
+                mop.apply_vec_rhs_const(&mut sbuf[sp - 1][..len], *c);
+            }
+            ExprInstr::MathLhsConst(mop, c) => {
+                mop.apply_vec_lhs_const(*c, &mut sbuf[sp - 1][..len]);
+            }
+            ExprInstr::Select => {
+                let (lo, hi) = sbuf.split_at_mut(sp - 2);
+                let dst_c = &mut lo[sp - 3][..len];
+                let src_a = &hi[0][..len];
+                let src_b = &hi[1][..len];
+                for ((c, &a), &b) in dst_c.iter_mut().zip(src_a).zip(src_b) {
+                    *c = if *c == 0.0 { b } else { a };
+                }
+                sp -= 2;
+            }
             ExprInstr::Jump(_) | ExprInstr::JumpIfZero(_) | ExprInstr::PairwiseSum(_) => {}
         }
     }
@@ -1478,25 +1981,346 @@ fn fill_reductions_f64_chunk(
     len: usize,
     regs: &mut [[f64; VEC_CHUNK]],
 ) {
-    for reg in regs.iter_mut() {
-        reg[..len].fill(0.0);
-    }
-    for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
-        for (j, &gf) in ind.iter().enumerate() {
+    match reductions {
+        [Reduction::DotNz(w0), Reduction::DotNz(w1)] => {
+            let (r0, rest) = regs.split_at_mut(1);
+            let dst0 = &mut r0[0][..len];
+            let dst1 = &mut rest[0][..len];
+            for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                for ((&gf, &a0), &a1) in ind.iter().zip(w0.iter()).zip(w1.iter()) {
+                    let m = if gf != 0.0 { 1.0 } else { 0.0 };
+                    s0 += m * a0;
+                    s1 += m * a1;
+                }
+                dst0[k] = s0;
+                dst1[k] = s1;
+            }
+        }
+        [Reduction::DotNz(w0), Reduction::DotNz(w1), Reduction::DotNz(w2), Reduction::DotNz(w3)] => {
+            for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                let mut s2 = 0.0;
+                let mut s3 = 0.0;
+                for ((((&gf, &a0), &a1), &a2), &a3) in ind
+                    .iter()
+                    .zip(w0.iter())
+                    .zip(w1.iter())
+                    .zip(w2.iter())
+                    .zip(w3.iter())
+                {
+                    let m = if gf != 0.0 { 1.0 } else { 0.0 };
+                    s0 += m * a0;
+                    s1 += m * a1;
+                    s2 += m * a2;
+                    s3 += m * a3;
+                }
+                regs[0][k] = s0;
+                regs[1][k] = s1;
+                regs[2][k] = s2;
+                regs[3][k] = s3;
+            }
+        }
+        _ => {
             for (r, reg) in reductions.iter().zip(regs.iter_mut()) {
+                let dst = &mut reg[..len];
                 match r {
-                    Reduction::Sum => reg[k] += gf,
-                    Reduction::Dot(w) => reg[k] += gf * w.get(j).copied().unwrap_or(0.0),
-                    Reduction::DotNz(w) => {
-                        if gf != 0.0 {
-                            reg[k] += w.get(j).copied().unwrap_or(0.0);
+                    Reduction::Sum => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = ind.iter().copied().sum();
                         }
                     }
-                    Reduction::SumLookup(_) | Reduction::TourLookup { .. } => {}
+                    Reduction::Dot(w) => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = ind.iter().zip(w.iter()).map(|(&gf, &wj)| gf * wj).sum();
+                        }
+                    }
+                    Reduction::DotNz(w) => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            let mut acc = 0.0;
+                            for (&gf, &wj) in ind.iter().zip(w.iter()) {
+                                let m = if gf != 0.0 { 1.0 } else { 0.0 };
+                                acc += m * wj;
+                            }
+                            *d = acc;
+                        }
+                    }
+                    Reduction::SumLookup(_) | Reduction::TourLookup { .. } => {
+                        dst.fill(0.0);
+                    }
                 }
             }
         }
     }
+}
+
+fn fill_reductions_i64_chunk(
+    reductions: &[Reduction],
+    pop_chunk: &[i64],
+    n_genes: usize,
+    len: usize,
+    regs: &mut [[f64; VEC_CHUNK]],
+) -> u64 {
+    let mut bad_mask = 0u64;
+    match reductions {
+        [Reduction::SumLookup(t0), Reduction::SumLookup(t1)] => {
+            let (r0, rest) = regs.split_at_mut(1);
+            let dst0 = &mut r0[0][..len];
+            let dst1 = &mut rest[0][..len];
+            for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                let mut ok = true;
+                for &g in ind {
+                    let idx = g as usize;
+                    if let (Some(&v0), Some(&v1)) = (t0.get(idx), t1.get(idx)) {
+                        s0 += v0;
+                        s1 += v1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    dst0[k] = s0;
+                    dst1[k] = s1;
+                } else {
+                    bad_mask |= 1u64 << k;
+                }
+            }
+        }
+        [Reduction::DotNz(w0), Reduction::DotNz(w1)] => {
+            let (r0, rest) = regs.split_at_mut(1);
+            let dst0 = &mut r0[0][..len];
+            let dst1 = &mut rest[0][..len];
+            for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                for ((&g, &a0), &a1) in ind.iter().zip(w0.iter()).zip(w1.iter()) {
+                    let m = if g != 0 { 1.0 } else { 0.0 };
+                    s0 += m * a0;
+                    s1 += m * a1;
+                }
+                dst0[k] = s0;
+                dst1[k] = s1;
+            }
+        }
+        [Reduction::DotNz(w0), Reduction::DotNz(w1), Reduction::DotNz(w2)] => {
+            for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                let mut s2 = 0.0;
+                for (((&g, &a0), &a1), &a2) in
+                    ind.iter().zip(w0.iter()).zip(w1.iter()).zip(w2.iter())
+                {
+                    let m = if g != 0 { 1.0 } else { 0.0 };
+                    s0 += m * a0;
+                    s1 += m * a1;
+                    s2 += m * a2;
+                }
+                regs[0][k] = s0;
+                regs[1][k] = s1;
+                regs[2][k] = s2;
+            }
+        }
+        [Reduction::DotNz(w0), Reduction::DotNz(w1), Reduction::DotNz(w2), Reduction::DotNz(w3)] => {
+            for (k, ind) in pop_chunk.chunks_exact(n_genes).take(len).enumerate() {
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                let mut s2 = 0.0;
+                let mut s3 = 0.0;
+                for ((((&g, &a0), &a1), &a2), &a3) in ind
+                    .iter()
+                    .zip(w0.iter())
+                    .zip(w1.iter())
+                    .zip(w2.iter())
+                    .zip(w3.iter())
+                {
+                    let m = if g != 0 { 1.0 } else { 0.0 };
+                    s0 += m * a0;
+                    s1 += m * a1;
+                    s2 += m * a2;
+                    s3 += m * a3;
+                }
+                regs[0][k] = s0;
+                regs[1][k] = s1;
+                regs[2][k] = s2;
+                regs[3][k] = s3;
+            }
+        }
+        _ => {
+            for (r, reg) in reductions.iter().zip(regs.iter_mut()) {
+                let dst = &mut reg[..len];
+                match r {
+                    Reduction::Sum => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = ind.iter().map(|&g| g as f64).sum();
+                        }
+                    }
+                    Reduction::Dot(w) => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = ind
+                                .iter()
+                                .zip(w.iter())
+                                .map(|(&g, &wj)| (g as f64) * wj)
+                                .sum();
+                        }
+                    }
+                    Reduction::DotNz(w) => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            let mut acc = 0.0;
+                            for (&g, &wj) in ind.iter().zip(w.iter()) {
+                                let m = if g != 0 { 1.0 } else { 0.0 };
+                                acc += m * wj;
+                            }
+                            *d = acc;
+                        }
+                    }
+                    Reduction::SumLookup(t) => {
+                        for (k, (d, ind)) in dst
+                            .iter_mut()
+                            .zip(pop_chunk.chunks_exact(n_genes))
+                            .enumerate()
+                        {
+                            let mut acc = 0.0;
+                            let mut ok = true;
+                            for &g in ind {
+                                if let Some(&v) = t.get(g as usize) {
+                                    acc += v;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                *d = acc;
+                            } else {
+                                bad_mask |= 1u64 << k;
+                            }
+                        }
+                    }
+                    Reduction::TourLookup { table, stride } => {
+                        let s = *stride;
+                        let tbl = &table[..s * s];
+                        for (k, (d, ind)) in dst
+                            .iter_mut()
+                            .zip(pop_chunk.chunks_exact(n_genes))
+                            .enumerate()
+                        {
+                            let first = ind[0] as usize;
+                            if first >= s {
+                                bad_mask |= 1u64 << k;
+                                continue;
+                            }
+                            let mut acc = 0.0;
+                            let mut cur = first;
+                            let mut ok = true;
+                            for &g_next in &ind[1..] {
+                                let nxt = g_next as usize;
+                                if nxt < s {
+                                    acc += tbl[cur * s + nxt];
+                                    cur = nxt;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                acc += tbl[cur * s + first];
+                                *d = acc;
+                            } else {
+                                bad_mask |= 1u64 << k;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bad_mask
+}
+
+#[inline]
+fn fill_reductions_f64_row(reductions: &[Reduction], ind: &[f64], regs: &mut [f64]) {
+    for (r, reg) in reductions.iter().zip(regs.iter_mut()) {
+        match r {
+            Reduction::Sum => *reg = ind.iter().copied().sum(),
+            Reduction::Dot(w) => {
+                *reg = ind.iter().zip(w.iter()).map(|(&gf, &wj)| gf * wj).sum();
+            }
+            Reduction::DotNz(w) => {
+                let mut acc = 0.0;
+                for (&gf, &wj) in ind.iter().zip(w.iter()) {
+                    let m = if gf != 0.0 { 1.0 } else { 0.0 };
+                    acc += m * wj;
+                }
+                *reg = acc;
+            }
+            Reduction::SumLookup(_) | Reduction::TourLookup { .. } => *reg = 0.0,
+        }
+    }
+}
+
+#[inline]
+fn fill_reductions_i64_row(reductions: &[Reduction], ind: &[i64], regs: &mut [f64]) -> bool {
+    if ind.is_empty() {
+        regs.fill(0.0);
+        return true;
+    }
+    for (r, reg) in reductions.iter().zip(regs.iter_mut()) {
+        match r {
+            Reduction::Sum => *reg = ind.iter().map(|&g| g as f64).sum(),
+            Reduction::Dot(w) => {
+                *reg = ind
+                    .iter()
+                    .zip(w.iter())
+                    .map(|(&g, &wj)| (g as f64) * wj)
+                    .sum();
+            }
+            Reduction::DotNz(w) => {
+                let mut acc = 0.0;
+                for (&g, &wj) in ind.iter().zip(w.iter()) {
+                    let m = if g != 0 { 1.0 } else { 0.0 };
+                    acc += m * wj;
+                }
+                *reg = acc;
+            }
+            Reduction::SumLookup(t) => {
+                let mut acc = 0.0;
+                for &g in ind {
+                    let Some(&v) = t.get(g as usize) else {
+                        return false;
+                    };
+                    acc += v;
+                }
+                *reg = acc;
+            }
+            Reduction::TourLookup { table, stride } => {
+                let s = *stride;
+                let tbl = &table[..s * s];
+                let first = ind[0] as usize;
+                if first >= s {
+                    return false;
+                }
+                let mut acc = 0.0;
+                let mut cur = first;
+                for &g_next in &ind[1..] {
+                    let nxt = g_next as usize;
+                    if nxt < s {
+                        acc += tbl[cur * s + nxt];
+                        cur = nxt;
+                    } else {
+                        return false;
+                    }
+                }
+                acc += tbl[cur * s + first];
+                *reg = acc;
+            }
+        }
+    }
+    true
 }
 
 impl CompiledExpr {
@@ -1667,8 +2491,18 @@ impl CompiledExpr {
                             let c = t.get_item(1)?;
                             let a = t.get_item(2)?;
                             let b = t.get_item(3)?;
-                            work.push(ExprTask::WhereThen { a, b });
-                            work.push(ExprTask::Eval(c));
+                            let mut budget = 32usize;
+                            if is_cheap_select_ast(&a, &mut budget)
+                                && is_cheap_select_ast(&b, &mut budget)
+                            {
+                                work.push(ExprTask::Emit(ExprInstr::Select));
+                                work.push(ExprTask::Eval(b));
+                                work.push(ExprTask::Eval(a));
+                                work.push(ExprTask::Eval(c));
+                            } else {
+                                work.push(ExprTask::WhereThen { a, b });
+                                work.push(ExprTask::Eval(c));
+                            }
                         }
                         "pairwise_sum" => {
                             check_len(t, 2, &op)?;
@@ -1689,10 +2523,15 @@ impl CompiledExpr {
 
     #[inline]
     pub fn work_per_ind(&self, n_genes: usize) -> usize {
-        let pairs = n_genes.saturating_mul(n_genes.saturating_sub(1)) / 2;
+        let pair_cost = if self.pair_ops > 0 {
+            let pairs = n_genes.saturating_mul(n_genes.saturating_sub(1)) / 2;
+            self.pair_ops.saturating_add(3).saturating_mul(pairs)
+        } else {
+            0
+        };
         self.base_work
             .saturating_add(self.reductions.len().saturating_mul(n_genes))
-            .saturating_add(self.pair_ops.saturating_mul(pairs))
+            .saturating_add(pair_cost)
             .max(1)
     }
 
@@ -1701,23 +2540,35 @@ impl CompiledExpr {
         n_pop >= par_threshold
             || (n_pop >= 64
                 && n_pop.saturating_mul(self.work_per_ind(n_genes))
-                    >= par_threshold.saturating_mul(4))
+                    >= par_threshold.saturating_mul(64))
     }
 
     pub fn eval_slice_f64(&self, pop: &[f64], n_genes: usize, out: &mut [f64]) {
         if self.can_batch_vec && n_genes > 0 {
             let mut sbuf = [[0.0f64; VEC_CHUNK]; EXPR_VEC_STACK];
-            let mut regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
-            let mut temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+            let mut stack_regs = [[0.0f64; VEC_CHUNK]; 4];
+            let mut heap_regs;
+            let regs: &mut [[f64; VEC_CHUNK]] = if self.reductions.len() <= 4 {
+                &mut stack_regs[..self.reductions.len()]
+            } else {
+                heap_regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
+                &mut heap_regs
+            };
+            let mut stack_temps = [[0.0f64; VEC_CHUNK]; 8];
+            let mut heap_temps;
+            let temps: &mut [[f64; VEC_CHUNK]] = if self.n_temps <= 8 {
+                &mut stack_temps[..self.n_temps]
+            } else {
+                heap_temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+                &mut heap_temps
+            };
             let chunk_elems = VEC_CHUNK * n_genes;
             for (pop_chunk, out_chunk) in pop.chunks(chunk_elems).zip(out.chunks_mut(VEC_CHUNK)) {
                 let len = out_chunk.len();
                 if !self.reductions.is_empty() {
-                    fill_reductions_f64_chunk(&self.reductions, pop_chunk, n_genes, len, &mut regs);
+                    fill_reductions_f64_chunk(&self.reductions, pop_chunk, n_genes, len, regs);
                 }
-                exec_expr_vec_code_f64(
-                    &self.code, pop_chunk, n_genes, len, &regs, &mut temps, &mut sbuf,
-                );
+                exec_expr_vec_code_f64(&self.code, pop_chunk, n_genes, len, regs, temps, &mut sbuf);
                 out_chunk.copy_from_slice(&sbuf[0][..len]);
             }
             return;
@@ -1730,6 +2581,44 @@ impl CompiledExpr {
     }
 
     pub fn eval_slice_i64(&self, pop: &[i64], n_genes: usize, out: &mut [f64]) {
+        if self.can_batch_vec && n_genes > 0 {
+            let mut sbuf = [[0.0f64; VEC_CHUNK]; EXPR_VEC_STACK];
+            let mut stack_regs = [[0.0f64; VEC_CHUNK]; 4];
+            let mut heap_regs;
+            let regs: &mut [[f64; VEC_CHUNK]] = if self.reductions.len() <= 4 {
+                &mut stack_regs[..self.reductions.len()]
+            } else {
+                heap_regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
+                &mut heap_regs
+            };
+            let mut stack_temps = [[0.0f64; VEC_CHUNK]; 8];
+            let mut heap_temps;
+            let temps: &mut [[f64; VEC_CHUNK]] = if self.n_temps <= 8 {
+                &mut stack_temps[..self.n_temps]
+            } else {
+                heap_temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+                &mut heap_temps
+            };
+            let chunk_elems = VEC_CHUNK * n_genes;
+            for (pop_chunk, out_chunk) in pop.chunks(chunk_elems).zip(out.chunks_mut(VEC_CHUNK)) {
+                let len = out_chunk.len();
+                let bad_mask = if !self.reductions.is_empty() {
+                    fill_reductions_i64_chunk(&self.reductions, pop_chunk, n_genes, len, regs)
+                } else {
+                    0
+                };
+                exec_expr_vec_code_i64(&self.code, pop_chunk, n_genes, len, regs, temps, &mut sbuf);
+                out_chunk.copy_from_slice(&sbuf[0][..len]);
+                if bad_mask != 0 {
+                    for (k, dst) in out_chunk.iter_mut().enumerate() {
+                        if (bad_mask >> k) & 1 != 0 {
+                            *dst = f64::NAN;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mut stack = EvalStack::new();
         let mut temps = vec![0.0f64; self.n_temps];
         for (ind, dst) in pop.chunks_exact(n_genes).zip(out.iter_mut()) {
@@ -1750,70 +2639,9 @@ impl CompiledExpr {
             heap_regs = vec![0.0f64; self.reductions.len()];
             &mut heap_regs
         };
-
-        match self.reductions.as_slice() {
-            [Reduction::SumLookup(t0), Reduction::SumLookup(t1)] => {
-                let mut s0 = 0.0;
-                let mut s1 = 0.0;
-                for &g in ind {
-                    let idx = g as usize;
-                    let (Some(&v0), Some(&v1)) = (t0.get(idx), t1.get(idx)) else {
-                        return f64::NAN;
-                    };
-                    s0 += v0;
-                    s1 += v1;
-                }
-                regs[0] = s0;
-                regs[1] = s1;
-            }
-            [Reduction::DotNz(w0), Reduction::DotNz(w1)] => {
-                let mut s0 = 0.0;
-                let mut s1 = 0.0;
-                for (j, &g) in ind.iter().enumerate() {
-                    if g != 0 {
-                        s0 += w0.get(j).copied().unwrap_or(0.0);
-                        s1 += w1.get(j).copied().unwrap_or(0.0);
-                    }
-                }
-                regs[0] = s0;
-                regs[1] = s1;
-            }
-            _ => {
-                let n = ind.len();
-                if n > 0 {
-                    for (j, &g) in ind.iter().enumerate() {
-                        let gf = g as f64;
-                        let gu = g as usize;
-                        let g_next = ind[(j + 1) % n] as usize;
-                        for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
-                            match r {
-                                Reduction::Sum => *reg += gf,
-                                Reduction::Dot(w) => *reg += gf * w.get(j).copied().unwrap_or(0.0),
-                                Reduction::DotNz(w) => {
-                                    if g != 0 {
-                                        *reg += w.get(j).copied().unwrap_or(0.0);
-                                    }
-                                }
-                                Reduction::SumLookup(t) => {
-                                    let Some(&v) = t.get(gu) else {
-                                        return f64::NAN;
-                                    };
-                                    *reg += v;
-                                }
-                                Reduction::TourLookup { table, stride } => {
-                                    if gu < *stride && g_next < *stride {
-                                        *reg += table[gu * stride + g_next];
-                                    } else {
-                                        return f64::NAN;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if !fill_reductions_i64_row(&self.reductions, ind, regs) {
+            return f64::NAN;
         }
-
         self.eval_vm_i64(ind, regs, stack, temps)
     }
 
@@ -1830,20 +2658,7 @@ impl CompiledExpr {
             heap_regs = vec![0.0f64; self.reductions.len()];
             &mut heap_regs
         };
-        for (j, &gf) in ind.iter().enumerate() {
-            for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
-                match r {
-                    Reduction::Sum => *reg += gf,
-                    Reduction::Dot(w) => *reg += gf * w.get(j).copied().unwrap_or(0.0),
-                    Reduction::DotNz(w) => {
-                        if gf != 0.0 {
-                            *reg += w.get(j).copied().unwrap_or(0.0);
-                        }
-                    }
-                    Reduction::SumLookup(_) | Reduction::TourLookup { .. } => {}
-                }
-            }
-        }
+        fill_reductions_f64_row(&self.reductions, ind, regs);
         self.eval_vm_f64(ind, regs, stack, temps)
     }
 
@@ -1880,6 +2695,20 @@ impl CompiledExpr {
                 ExprInstr::LoadTemp(t) => stack.push(temps[*t]),
                 ExprInstr::StoreTemp(t) => temps[*t] = stack.top(),
                 ExprInstr::Math(mop) => mop.apply(stack),
+                ExprInstr::MathRhsConst(mop, c) => {
+                    let a = stack.pop();
+                    stack.push(mop.apply_rhs_const(a, *c));
+                }
+                ExprInstr::MathLhsConst(mop, c) => {
+                    let b = stack.pop();
+                    stack.push(mop.apply_lhs_const(*c, b));
+                }
+                ExprInstr::Select => {
+                    let b = stack.pop();
+                    let a = stack.pop();
+                    let c = stack.pop();
+                    stack.push(if c == 0.0 { b } else { a });
+                }
                 ExprInstr::JumpIfZero(target) => {
                     if stack.pop() == 0.0 {
                         pc = *target;
@@ -1930,6 +2759,20 @@ impl CompiledExpr {
                 ExprInstr::LoadTemp(t) => stack.push(temps[*t]),
                 ExprInstr::StoreTemp(t) => temps[*t] = stack.top(),
                 ExprInstr::Math(mop) => mop.apply(stack),
+                ExprInstr::MathRhsConst(mop, c) => {
+                    let a = stack.pop();
+                    stack.push(mop.apply_rhs_const(a, *c));
+                }
+                ExprInstr::MathLhsConst(mop, c) => {
+                    let b = stack.pop();
+                    stack.push(mop.apply_lhs_const(*c, b));
+                }
+                ExprInstr::Select => {
+                    let b = stack.pop();
+                    let a = stack.pop();
+                    let c = stack.pop();
+                    stack.push(if c == 0.0 { b } else { a });
+                }
                 ExprInstr::JumpIfZero(target) => {
                     if stack.pop() == 0.0 {
                         pc = *target;
@@ -1992,10 +2835,15 @@ impl CompiledMultiExpr {
 
     #[inline]
     pub fn work_per_ind(&self, n_genes: usize) -> usize {
-        let pairs = n_genes.saturating_mul(n_genes.saturating_sub(1)) / 2;
+        let pair_cost = if self.pair_ops > 0 {
+            let pairs = n_genes.saturating_mul(n_genes.saturating_sub(1)) / 2;
+            self.pair_ops.saturating_add(3).saturating_mul(pairs)
+        } else {
+            0
+        };
         self.base_work
             .saturating_add(self.reductions.len().saturating_mul(n_genes))
-            .saturating_add(self.pair_ops.saturating_mul(pairs))
+            .saturating_add(pair_cost)
             .max(1)
     }
 
@@ -2004,30 +2852,44 @@ impl CompiledMultiExpr {
         n_pop >= par_threshold
             || (n_pop >= 64
                 && n_pop.saturating_mul(self.work_per_ind(n_genes))
-                    >= par_threshold.saturating_mul(4))
+                    >= par_threshold.saturating_mul(64))
     }
 
     pub fn eval_rows_f64(&self, pop: &[f64], n_genes: usize, out_rows: &mut [Vec<f64>]) {
         let m = self.programs.len();
         if self.can_batch_vec && n_genes > 0 {
             let mut sbuf = [[0.0f64; VEC_CHUNK]; EXPR_VEC_STACK];
-            let mut regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
-            let mut temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+            let mut stack_regs = [[0.0f64; VEC_CHUNK]; 4];
+            let mut heap_regs;
+            let regs: &mut [[f64; VEC_CHUNK]] = if self.reductions.len() <= 4 {
+                &mut stack_regs[..self.reductions.len()]
+            } else {
+                heap_regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
+                &mut heap_regs
+            };
+            let mut stack_temps = [[0.0f64; VEC_CHUNK]; 8];
+            let mut heap_temps;
+            let temps: &mut [[f64; VEC_CHUNK]] = if self.n_temps <= 8 {
+                &mut stack_temps[..self.n_temps]
+            } else {
+                heap_temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+                &mut heap_temps
+            };
             let chunk_elems = VEC_CHUNK * n_genes;
             for (pop_chunk, rows_chunk) in
                 pop.chunks(chunk_elems).zip(out_rows.chunks_mut(VEC_CHUNK))
             {
                 let len = rows_chunk.len();
                 if !self.reductions.is_empty() {
-                    fill_reductions_f64_chunk(&self.reductions, pop_chunk, n_genes, len, &mut regs);
+                    fill_reductions_f64_chunk(&self.reductions, pop_chunk, n_genes, len, regs);
                 }
                 for row in rows_chunk.iter_mut() {
-                    row.resize(m, 0.0);
+                    if row.len() != m {
+                        row.resize(m, 0.0);
+                    }
                 }
                 for (obj_idx, prog) in self.programs.iter().enumerate() {
-                    exec_expr_vec_code_f64(
-                        prog, pop_chunk, n_genes, len, &regs, &mut temps, &mut sbuf,
-                    );
+                    exec_expr_vec_code_f64(prog, pop_chunk, n_genes, len, regs, temps, &mut sbuf);
                     for (k, row) in rows_chunk.iter_mut().enumerate() {
                         row[obj_idx] = sbuf[0][k];
                     }
@@ -2039,20 +2901,8 @@ impl CompiledMultiExpr {
         let mut temps = vec![0.0f64; self.n_temps];
         let mut regs = vec![0.0f64; self.reductions.len()];
         for (ind, dst_row) in pop.chunks_exact(n_genes).zip(out_rows.iter_mut()) {
-            regs.fill(0.0);
-            for (j, &gf) in ind.iter().enumerate() {
-                for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
-                    match r {
-                        Reduction::Sum => *reg += gf,
-                        Reduction::Dot(w) => *reg += gf * w.get(j).copied().unwrap_or(0.0),
-                        Reduction::DotNz(w) => {
-                            if gf != 0.0 {
-                                *reg += w.get(j).copied().unwrap_or(0.0);
-                            }
-                        }
-                        Reduction::SumLookup(_) | Reduction::TourLookup { .. } => {}
-                    }
-                }
+            if !self.reductions.is_empty() {
+                fill_reductions_f64_row(&self.reductions, ind, &mut regs);
             }
             dst_row.clear();
             dst_row.reserve(m);
@@ -2066,49 +2916,67 @@ impl CompiledMultiExpr {
 
     pub fn eval_rows_i64(&self, pop: &[i64], n_genes: usize, out_rows: &mut [Vec<f64>]) {
         let m = self.programs.len();
-        let mut stack = EvalStack::new();
-        let mut temps = vec![0.0f64; self.n_temps];
-        let mut regs = vec![0.0f64; self.reductions.len()];
-        for (ind, dst_row) in pop.chunks_exact(n_genes).zip(out_rows.iter_mut()) {
-            regs.fill(0.0);
-            let mut bad_lookup = false;
-            if !self.reductions.is_empty() && !ind.is_empty() {
-                let n = ind.len();
-                'red_loop: for (j, &g) in ind.iter().enumerate() {
-                    let gf = g as f64;
-                    let gu = g as usize;
-                    let g_next = ind[(j + 1) % n] as usize;
-                    for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
-                        match r {
-                            Reduction::Sum => *reg += gf,
-                            Reduction::Dot(w) => *reg += gf * w.get(j).copied().unwrap_or(0.0),
-                            Reduction::DotNz(w) => {
-                                if g != 0 {
-                                    *reg += w.get(j).copied().unwrap_or(0.0);
-                                }
-                            }
-                            Reduction::SumLookup(t) => {
-                                let Some(&v) = t.get(gu) else {
-                                    bad_lookup = true;
-                                    break 'red_loop;
-                                };
-                                *reg += v;
-                            }
-                            Reduction::TourLookup { table, stride } => {
-                                if gu < *stride && g_next < *stride {
-                                    *reg += table[gu * stride + g_next];
-                                } else {
-                                    bad_lookup = true;
-                                    break 'red_loop;
-                                }
-                            }
+        if self.can_batch_vec && n_genes > 0 {
+            let mut sbuf = [[0.0f64; VEC_CHUNK]; EXPR_VEC_STACK];
+            let mut stack_regs = [[0.0f64; VEC_CHUNK]; 4];
+            let mut heap_regs;
+            let regs: &mut [[f64; VEC_CHUNK]] = if self.reductions.len() <= 4 {
+                &mut stack_regs[..self.reductions.len()]
+            } else {
+                heap_regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
+                &mut heap_regs
+            };
+            let mut stack_temps = [[0.0f64; VEC_CHUNK]; 8];
+            let mut heap_temps;
+            let temps: &mut [[f64; VEC_CHUNK]] = if self.n_temps <= 8 {
+                &mut stack_temps[..self.n_temps]
+            } else {
+                heap_temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+                &mut heap_temps
+            };
+            let chunk_elems = VEC_CHUNK * n_genes;
+            for (pop_chunk, rows_chunk) in
+                pop.chunks(chunk_elems).zip(out_rows.chunks_mut(VEC_CHUNK))
+            {
+                let len = rows_chunk.len();
+                let bad_mask = if !self.reductions.is_empty() {
+                    fill_reductions_i64_chunk(&self.reductions, pop_chunk, n_genes, len, regs)
+                } else {
+                    0
+                };
+                for row in rows_chunk.iter_mut() {
+                    if row.len() != m {
+                        row.resize(m, 0.0);
+                    }
+                }
+                for (obj_idx, prog) in self.programs.iter().enumerate() {
+                    exec_expr_vec_code_i64(prog, pop_chunk, n_genes, len, regs, temps, &mut sbuf);
+                    for (k, row) in rows_chunk.iter_mut().enumerate() {
+                        row[obj_idx] = sbuf[0][k];
+                    }
+                }
+                if bad_mask != 0 {
+                    for (k, row) in rows_chunk.iter_mut().enumerate() {
+                        if (bad_mask >> k) & 1 != 0 {
+                            row.fill(f64::NAN);
                         }
                     }
                 }
             }
+            return;
+        }
+        let mut stack = EvalStack::new();
+        let mut temps = vec![0.0f64; self.n_temps];
+        let mut regs = vec![0.0f64; self.reductions.len()];
+        for (ind, dst_row) in pop.chunks_exact(n_genes).zip(out_rows.iter_mut()) {
+            let ok = if !self.reductions.is_empty() {
+                fill_reductions_i64_row(&self.reductions, ind, &mut regs)
+            } else {
+                true
+            };
             dst_row.clear();
             dst_row.reserve(m);
-            if bad_lookup {
+            if !ok {
                 dst_row.resize(m, f64::NAN);
                 continue;
             }
@@ -2129,19 +2997,31 @@ impl CompiledMultiExpr {
     ) {
         if self.can_batch_vec && n_genes > 0 {
             let mut sbuf = [[0.0f64; VEC_CHUNK]; EXPR_VEC_STACK];
-            let mut regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
-            let mut temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+            let mut stack_regs = [[0.0f64; VEC_CHUNK]; 4];
+            let mut heap_regs;
+            let regs: &mut [[f64; VEC_CHUNK]] = if self.reductions.len() <= 4 {
+                &mut stack_regs[..self.reductions.len()]
+            } else {
+                heap_regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
+                &mut heap_regs
+            };
+            let mut stack_temps = [[0.0f64; VEC_CHUNK]; 8];
+            let mut heap_temps;
+            let temps: &mut [[f64; VEC_CHUNK]] = if self.n_temps <= 8 {
+                &mut stack_temps[..self.n_temps]
+            } else {
+                heap_temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+                &mut heap_temps
+            };
             let chunk_elems = VEC_CHUNK * n_genes;
             for (pop_chunk, out_chunk) in pop.chunks(chunk_elems).zip(out.chunks_mut(VEC_CHUNK)) {
                 let len = out_chunk.len();
                 out_chunk.fill(0.0);
                 if !self.reductions.is_empty() {
-                    fill_reductions_f64_chunk(&self.reductions, pop_chunk, n_genes, len, &mut regs);
+                    fill_reductions_f64_chunk(&self.reductions, pop_chunk, n_genes, len, regs);
                 }
                 for prog in &self.programs {
-                    exec_expr_vec_code_f64(
-                        prog, pop_chunk, n_genes, len, &regs, &mut temps, &mut sbuf,
-                    );
+                    exec_expr_vec_code_f64(prog, pop_chunk, n_genes, len, regs, temps, &mut sbuf);
                     for (k, dst) in out_chunk.iter_mut().enumerate() {
                         *dst += viol_fn(sbuf[0][k]);
                     }
@@ -2153,20 +3033,8 @@ impl CompiledMultiExpr {
         let mut temps = vec![0.0f64; self.n_temps];
         let mut regs = vec![0.0f64; self.reductions.len()];
         for (ind, dst) in pop.chunks_exact(n_genes).zip(out.iter_mut()) {
-            regs.fill(0.0);
-            for (j, &gf) in ind.iter().enumerate() {
-                for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
-                    match r {
-                        Reduction::Sum => *reg += gf,
-                        Reduction::Dot(w) => *reg += gf * w.get(j).copied().unwrap_or(0.0),
-                        Reduction::DotNz(w) => {
-                            if gf != 0.0 {
-                                *reg += w.get(j).copied().unwrap_or(0.0);
-                            }
-                        }
-                        Reduction::SumLookup(_) | Reduction::TourLookup { .. } => {}
-                    }
-                }
+            if !self.reductions.is_empty() {
+                fill_reductions_f64_row(&self.reductions, ind, &mut regs);
             }
             let mut sum_v = 0.0;
             for prog in &self.programs {
@@ -2185,47 +3053,60 @@ impl CompiledMultiExpr {
         viol_fn: F,
         out: &mut [f64],
     ) {
-        let mut stack = EvalStack::new();
-        let mut temps = vec![0.0f64; self.n_temps];
-        let mut regs = vec![0.0f64; self.reductions.len()];
-        for (ind, dst) in pop.chunks_exact(n_genes).zip(out.iter_mut()) {
-            regs.fill(0.0);
-            let mut bad_lookup = false;
-            if !self.reductions.is_empty() && !ind.is_empty() {
-                let n = ind.len();
-                'red_loop: for (j, &g) in ind.iter().enumerate() {
-                    let gf = g as f64;
-                    let gu = g as usize;
-                    let g_next = ind[(j + 1) % n] as usize;
-                    for (r, reg) in self.reductions.iter().zip(regs.iter_mut()) {
-                        match r {
-                            Reduction::Sum => *reg += gf,
-                            Reduction::Dot(w) => *reg += gf * w.get(j).copied().unwrap_or(0.0),
-                            Reduction::DotNz(w) => {
-                                if g != 0 {
-                                    *reg += w.get(j).copied().unwrap_or(0.0);
-                                }
-                            }
-                            Reduction::SumLookup(t) => {
-                                let Some(&v) = t.get(gu) else {
-                                    bad_lookup = true;
-                                    break 'red_loop;
-                                };
-                                *reg += v;
-                            }
-                            Reduction::TourLookup { table, stride } => {
-                                if gu < *stride && g_next < *stride {
-                                    *reg += table[gu * stride + g_next];
-                                } else {
-                                    bad_lookup = true;
-                                    break 'red_loop;
-                                }
-                            }
+        if self.can_batch_vec && n_genes > 0 {
+            let mut sbuf = [[0.0f64; VEC_CHUNK]; EXPR_VEC_STACK];
+            let mut stack_regs = [[0.0f64; VEC_CHUNK]; 4];
+            let mut heap_regs;
+            let regs: &mut [[f64; VEC_CHUNK]] = if self.reductions.len() <= 4 {
+                &mut stack_regs[..self.reductions.len()]
+            } else {
+                heap_regs = vec![[0.0f64; VEC_CHUNK]; self.reductions.len()];
+                &mut heap_regs
+            };
+            let mut stack_temps = [[0.0f64; VEC_CHUNK]; 8];
+            let mut heap_temps;
+            let temps: &mut [[f64; VEC_CHUNK]] = if self.n_temps <= 8 {
+                &mut stack_temps[..self.n_temps]
+            } else {
+                heap_temps = vec![[0.0f64; VEC_CHUNK]; self.n_temps];
+                &mut heap_temps
+            };
+            let chunk_elems = VEC_CHUNK * n_genes;
+            for (pop_chunk, out_chunk) in pop.chunks(chunk_elems).zip(out.chunks_mut(VEC_CHUNK)) {
+                let len = out_chunk.len();
+                out_chunk.fill(0.0);
+                let bad_mask = if !self.reductions.is_empty() {
+                    fill_reductions_i64_chunk(&self.reductions, pop_chunk, n_genes, len, regs)
+                } else {
+                    0
+                };
+                for prog in &self.programs {
+                    exec_expr_vec_code_i64(prog, pop_chunk, n_genes, len, regs, temps, &mut sbuf);
+                    for (k, dst) in out_chunk.iter_mut().enumerate() {
+                        *dst += viol_fn(sbuf[0][k]);
+                    }
+                }
+                if bad_mask != 0 {
+                    let nan_viol = self.programs.len() as f64 * viol_fn(f64::NAN);
+                    for (k, dst) in out_chunk.iter_mut().enumerate() {
+                        if (bad_mask >> k) & 1 != 0 {
+                            *dst = nan_viol;
                         }
                     }
                 }
             }
-            if bad_lookup {
+            return;
+        }
+        let mut stack = EvalStack::new();
+        let mut temps = vec![0.0f64; self.n_temps];
+        let mut regs = vec![0.0f64; self.reductions.len()];
+        for (ind, dst) in pop.chunks_exact(n_genes).zip(out.iter_mut()) {
+            let ok = if !self.reductions.is_empty() {
+                fill_reductions_i64_row(&self.reductions, ind, &mut regs)
+            } else {
+                true
+            };
+            if !ok {
                 *dst = self.programs.len() as f64 * viol_fn(f64::NAN);
                 continue;
             }
