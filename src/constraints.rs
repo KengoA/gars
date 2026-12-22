@@ -142,6 +142,66 @@ pub fn best_index(scores: &[f64], cvs: Option<&[f64]>) -> Option<usize> {
     Some(best)
 }
 
+fn extract_violations_batch(
+    res: &Bound<'_, PyAny>,
+    n_pop: usize,
+    is_eq: bool,
+    eq_tol: f64,
+) -> PyResult<Vec<f64>> {
+    let py = res.py();
+    if is_eq && res.is(py.Ellipsis()) {
+        return Ok(vec![0.0; n_pop]);
+    }
+    if let Some(buf_res) = crate::extract_f64_2d_flat(res) {
+        let (flat, n_rows, n_cols) = buf_res?;
+        if n_rows != n_pop {
+            return Err(PyValueError::new_err(format!(
+                "constraints_batch returned {n_rows} rows, expected {n_pop}"
+            )));
+        }
+        if n_cols == 0 {
+            return Ok(vec![0.0; n_pop]);
+        }
+        return Ok(flat
+            .chunks_exact(n_cols)
+            .map(|r| sum_violation(r, is_eq, eq_tol))
+            .collect());
+    }
+    if let Ok(list) = res.cast::<pyo3::types::PyList>() {
+        if list.len() != n_pop {
+            return Err(PyValueError::new_err(format!(
+                "constraints_batch returned {} rows, expected {n_pop}",
+                list.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(n_pop);
+        for row_obj in list.iter() {
+            if let Ok(row_list) = row_obj.cast::<pyo3::types::PyList>() {
+                let mut s = 0.0;
+                for item in row_list.iter() {
+                    s += val_violation(item.extract::<f64>()?, is_eq, eq_tol);
+                }
+                out.push(s);
+            } else {
+                let row = crate::extract_f64_vec(&row_obj)?;
+                out.push(sum_violation(&row, is_eq, eq_tol));
+            }
+        }
+        return Ok(out);
+    }
+    let rows = crate::extract_f64_matrix(res)?;
+    if rows.len() != n_pop {
+        return Err(PyValueError::new_err(format!(
+            "constraints_batch returned {} rows, expected {n_pop}",
+            rows.len()
+        )));
+    }
+    Ok(rows
+        .iter()
+        .map(|r| sum_violation(r, is_eq, eq_tol))
+        .collect())
+}
+
 enum ConstraintMode {
     Expr {
         multi: CompiledMultiExpr,
@@ -245,19 +305,9 @@ impl ConstraintMode {
                 Ok(out)
             }
             Self::Batch(cb) => {
-                let pop_list = crate::flat_i64_to_pylist(py, pop, n_genes)?;
-                let res = cb.bind(py).call1((pop_list,))?;
-                let rows = crate::extract_f64_matrix(&res)?;
-                if rows.len() != n_pop {
-                    return Err(PyValueError::new_err(format!(
-                        "constraints_batch returned {} rows, expected {n_pop}",
-                        rows.len()
-                    )));
-                }
-                Ok(rows
-                    .iter()
-                    .map(|r| sum_violation(r, is_eq, eq_tol))
-                    .collect())
+                let pop_batch = crate::flat_i64_to_py_batch(py, pop, n_genes)?;
+                let res = cb.bind(py).call1((pop_batch,))?;
+                extract_violations_batch(&res, n_pop, is_eq, eq_tol)
             }
             Self::Single(cb) => {
                 let bound = cb.bind(py);
@@ -308,19 +358,9 @@ impl ConstraintMode {
                 Ok(out)
             }
             Self::Batch(cb) => {
-                let pop_list = crate::flat_f64_to_pylist(py, pop, n_genes)?;
-                let res = cb.bind(py).call1((pop_list,))?;
-                let rows = crate::extract_f64_matrix(&res)?;
-                if rows.len() != n_pop {
-                    return Err(PyValueError::new_err(format!(
-                        "constraints_batch returned {} rows, expected {n_pop}",
-                        rows.len()
-                    )));
-                }
-                Ok(rows
-                    .iter()
-                    .map(|r| sum_violation(r, is_eq, eq_tol))
-                    .collect())
+                let pop_batch = crate::flat_f64_to_py_batch(py, pop, n_genes)?;
+                let res = cb.bind(py).call1((pop_batch,))?;
+                extract_violations_batch(&res, n_pop, is_eq, eq_tol)
             }
             Self::Single(cb) => {
                 let bound = cb.bind(py);
@@ -349,17 +389,7 @@ impl ConstraintMode {
             Self::Batch(cb) => {
                 let py_pop = crate::mixed::pop_to_py(py, vars, pop)?;
                 let res = cb.bind(py).call1((py_pop,))?;
-                let rows = crate::extract_f64_matrix(&res)?;
-                if rows.len() != n_pop {
-                    return Err(PyValueError::new_err(format!(
-                        "constraints_batch returned {} rows, expected {n_pop}",
-                        rows.len()
-                    )));
-                }
-                Ok(rows
-                    .iter()
-                    .map(|r| sum_violation(r, is_eq, eq_tol))
-                    .collect())
+                extract_violations_batch(&res, n_pop, is_eq, eq_tol)
             }
             Self::Single(cb) => {
                 let bound = cb.bind(py);
@@ -396,6 +426,16 @@ fn combine_cvs(a: Option<Vec<f64>>, b: Option<Vec<f64>>, n: usize) -> Vec<f64> {
 }
 
 impl ConstraintScorer {
+    pub(crate) fn is_expr(&self) -> bool {
+        self.ineq
+            .as_ref()
+            .is_none_or(|m| matches!(m, ConstraintMode::Expr { .. }))
+            && self
+                .eq
+                .as_ref()
+                .is_none_or(|m| matches!(m, ConstraintMode::Expr { .. }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_py_discrete(
         slots: &[Vec<i64>],

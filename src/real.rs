@@ -66,7 +66,7 @@ impl RealScorer {
                 Ok(out)
             }
             Self::Batch(cb) => {
-                let py_pop = crate::flat_f64_to_pylist(py, pop, n_genes)?;
+                let py_pop = crate::flat_f64_to_py_batch(py, pop, n_genes)?;
                 let res = cb.bind(py).call1((py_pop,))?;
                 let scores = crate::extract_f64_vec(&res)?;
                 if scores.len() != n_pop {
@@ -1151,43 +1151,90 @@ fn run_pso(
 
     let use_lbest = pso_topology == "lbest" && n_particles >= 3;
     let total_gens = n_compound * n_gen;
+    let stag_limit = (25 + 2 * n_genes).max(35);
+    let stag_tol = tol.max(1e-9);
+    let mut stag_best_score = gbest_score;
+    let mut stag_best_cv = gbest_cv;
+    let mut stag_count = 0usize;
+
     for g in 0..total_gens {
-        for p in 0..n_particles {
-            let base = p * n_genes;
-            let best_neighbor = if use_lbest {
-                let left = (p + n_particles - 1) % n_particles;
-                let right = (p + 1) % n_particles;
-                let mut bn = left;
-                let bn_cv = if has_c { pbest_cvs[bn] } else { 0.0 };
-                let p_cv = if has_c { pbest_cvs[p] } else { 0.0 };
-                if crate::constraints::deb_better(pbest_scores[p], p_cv, pbest_scores[bn], bn_cv) {
-                    bn = p;
+        if stopper.budget_exhausted(session.eval_count) {
+            break;
+        }
+        let redisperse =
+            !use_lbest && stag_count >= stag_limit && n_particles >= 2 && g + 1 < total_gens;
+        if redisperse {
+            stag_count = 0;
+            session.pop[..n_genes].copy_from_slice(&gbest_pos);
+            vel[..n_genes].fill(0.0);
+            let half = (n_particles / 2).max(1);
+            for p in 1..n_particles {
+                let base = p * n_genes;
+                let global_explore = p <= half;
+                for (j, &(lo, hi)) in session.bounds.iter().enumerate() {
+                    let span = hi - lo;
+                    if global_explore {
+                        session.pop[base + j] = lo + session.rng.f64() * span;
+                        vel[base + j] = (2.0 * session.rng.f64() - 1.0) * 0.2 * span;
+                    } else {
+                        let jitter = (2.0 * session.rng.f64() - 1.0) * 0.05 * span;
+                        session.pop[base + j] = (gbest_pos[j] + jitter).clamp(lo, hi);
+                        vel[base + j] = (2.0 * session.rng.f64() - 1.0) * 0.05 * span;
+                    }
                 }
-                let bn_cv2 = if has_c { pbest_cvs[bn] } else { 0.0 };
-                let r_cv = if has_c { pbest_cvs[right] } else { 0.0 };
-                if crate::constraints::deb_better(
-                    pbest_scores[right],
-                    r_cv,
-                    pbest_scores[bn],
-                    bn_cv2,
-                ) {
-                    bn = right;
+            }
+        } else {
+            for p in 0..n_particles {
+                let base = p * n_genes;
+                let best_neighbor = if use_lbest {
+                    let left = (p + n_particles - 1) % n_particles;
+                    let right = (p + 1) % n_particles;
+                    let mut bn = left;
+                    let bn_cv = if has_c { pbest_cvs[bn] } else { 0.0 };
+                    let p_cv = if has_c { pbest_cvs[p] } else { 0.0 };
+                    if crate::constraints::deb_better(
+                        pbest_scores[p],
+                        p_cv,
+                        pbest_scores[bn],
+                        bn_cv,
+                    ) {
+                        bn = p;
+                    }
+                    let bn_cv2 = if has_c { pbest_cvs[bn] } else { 0.0 };
+                    let r_cv = if has_c { pbest_cvs[right] } else { 0.0 };
+                    if crate::constraints::deb_better(
+                        pbest_scores[right],
+                        r_cv,
+                        pbest_scores[bn],
+                        bn_cv2,
+                    ) {
+                        bn = right;
+                    }
+                    &pbest_pos[bn * n_genes..(bn + 1) * n_genes]
+                } else {
+                    gbest_pos.as_slice()
+                };
+                for j in 0..n_genes {
+                    let (lo, hi) = session.bounds[j];
+                    let r1 = session.rng.f64();
+                    let r2 = session.rng.f64();
+                    let v_new = w * vel[base + j]
+                        + c1 * r1 * (pbest_pos[base + j] - session.pop[base + j])
+                        + c2 * r2 * (best_neighbor[j] - session.pop[base + j]);
+                    let v_max = 0.5 * (hi - lo);
+                    let v_clamped = v_new.clamp(-v_max, v_max);
+                    let raw_pos = session.pop[base + j] + v_clamped;
+                    if raw_pos < lo {
+                        session.pop[base + j] = lo;
+                        vel[base + j] = -0.5 * v_clamped;
+                    } else if raw_pos > hi {
+                        session.pop[base + j] = hi;
+                        vel[base + j] = -0.5 * v_clamped;
+                    } else {
+                        session.pop[base + j] = raw_pos;
+                        vel[base + j] = v_clamped;
+                    }
                 }
-                &pbest_pos[bn * n_genes..(bn + 1) * n_genes]
-            } else {
-                gbest_pos.as_slice()
-            };
-            for j in 0..n_genes {
-                let (lo, hi) = session.bounds[j];
-                let r1 = session.rng.f64();
-                let r2 = session.rng.f64();
-                let v_new = w * vel[base + j]
-                    + c1 * r1 * (pbest_pos[base + j] - session.pop[base + j])
-                    + c2 * r2 * (best_neighbor[j] - session.pop[base + j]);
-                let v_max = 0.5 * (hi - lo);
-                let v_clamped = v_new.clamp(-v_max, v_max);
-                vel[base + j] = v_clamped;
-                session.pop[base + j] = (session.pop[base + j] + v_clamped).clamp(lo, hi);
             }
         }
         crate::repair_real_pop(
@@ -1202,7 +1249,9 @@ fn run_pso(
             let sc = session.scores[p];
             let cv = if has_c { session.cvs[p] } else { 0.0 };
             let pb_cv = if has_c { pbest_cvs[p] } else { 0.0 };
-            if crate::constraints::deb_better(sc, cv, pbest_scores[p], pb_cv) {
+            let accept_pbest = (redisperse && p > 0)
+                || crate::constraints::deb_better(sc, cv, pbest_scores[p], pb_cv);
+            if accept_pbest {
                 let base = p * n_genes;
                 pbest_pos[base..base + n_genes].copy_from_slice(&session.pop[base..base + n_genes]);
                 pbest_scores[p] = sc;
@@ -1215,6 +1264,20 @@ fn run_pso(
                     gbest_pos.copy_from_slice(&session.pop[base..base + n_genes]);
                 }
             }
+        }
+
+        if crate::constraints::deb_better_tol(
+            gbest_score,
+            gbest_cv,
+            stag_best_score,
+            stag_best_cv,
+            stag_tol,
+        ) {
+            stag_best_score = gbest_score;
+            stag_best_cv = gbest_cv;
+            stag_count = 0;
+        } else {
+            stag_count += 1;
         }
 
         let rep_score = if session.minimize {

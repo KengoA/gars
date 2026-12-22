@@ -69,6 +69,10 @@ impl MultiScorer {
         }
     }
 
+    fn is_expr(&self) -> bool {
+        matches!(self, Self::Expr { .. })
+    }
+
     fn eval_discrete(
         &self,
         py: Python<'_>,
@@ -97,7 +101,7 @@ impl MultiScorer {
                 out
             }
             Self::Batch(cb) => {
-                let py_pop = crate::flat_i64_to_pylist(py, pop, n_genes)?;
+                let py_pop = crate::flat_i64_to_py_batch(py, pop, n_genes)?;
                 let res_obj = cb.bind(py).call1((py_pop,))?;
                 let res = crate::extract_f64_matrix(&res_obj)?;
                 if res.len() != n_pop {
@@ -148,7 +152,7 @@ impl MultiScorer {
                 Ok(out)
             }
             Self::Batch(cb) => {
-                let py_pop = crate::flat_f64_to_pylist(py, pop, n_genes)?;
+                let py_pop = crate::flat_f64_to_py_batch(py, pop, n_genes)?;
                 let res_obj = cb.bind(py).call1((py_pop,))?;
                 let res = crate::extract_f64_matrix(&res_obj)?;
                 if res.len() != n_pop {
@@ -420,25 +424,6 @@ fn crowding_distance(front: &[usize], objs: &[Vec<f64>]) -> Vec<f64> {
     dist
 }
 
-pub(crate) fn crowd_from_sorted_ranks(
-    kept: &[usize],
-    kept_ranks: &[usize],
-    objs: &[Vec<f64>],
-) -> Vec<f64> {
-    let mut crowd = Vec::with_capacity(kept.len());
-    let mut start = 0usize;
-    while start < kept.len() {
-        let r = kept_ranks[start];
-        let mut end = start + 1;
-        while end < kept.len() && kept_ranks[end] == r {
-            end += 1;
-        }
-        crowd.extend(crowding_distance(&kept[start..end], objs));
-        start = end;
-    }
-    crowd
-}
-
 pub(crate) fn nsga2_select_survivors(
     objs: &[Vec<f64>],
     cvs: Option<&[f64]>,
@@ -665,6 +650,7 @@ pub(crate) fn moead_replace_neighbors<T: Copy, F: Fn(&[T], &[T]) -> bool>(
     off: &[T],
     off_objs: &[Vec<f64>],
     off_cvs: &[f64],
+    sub_indices: &[usize],
     n_genes: usize,
     weights: &[Vec<f64>],
     neighbors: &[Vec<usize>],
@@ -676,7 +662,7 @@ pub(crate) fn moead_replace_neighbors<T: Copy, F: Fn(&[T], &[T]) -> bool>(
     moead_update_ideal(ideal, off_objs, off_cvs);
     let n_pop = objs.len();
     let n_children = off_objs.len();
-    let max_replace = if eliminate_duplicates { 1 } else { 2 };
+    let mut order = Vec::new();
     for i in 0..n_children {
         let cand_slice = &off[i * n_genes..(i + 1) * n_genes];
         if eliminate_duplicates
@@ -684,12 +670,19 @@ pub(crate) fn moead_replace_neighbors<T: Copy, F: Fn(&[T], &[T]) -> bool>(
         {
             continue;
         }
-        let nb = &neighbors[i % neighbors.len()];
-        let mut order = nb.to_vec();
+        let sub_idx = sub_indices[i];
+        let nb = &neighbors[sub_idx % neighbors.len()];
+        let max_replace = if eliminate_duplicates {
+            1
+        } else {
+            (nb.len() / 4).max(2)
+        };
+        order.clear();
+        order.extend_from_slice(nb);
         rng.shuffle(&mut order);
         let c_cv = if has_c { off_cvs[i] } else { 0.0 };
         let mut replaced = 0usize;
-        for j in order {
+        for &j in &order {
             if j >= n_pop {
                 continue;
             }
@@ -734,7 +727,11 @@ pub(crate) fn nsga2_tournament(rng: &mut fastrand::Rng, ranks: &[usize], crowd: 
         a
     } else if ranks[b] < ranks[a] {
         b
-    } else if crowd[a] >= crowd[b] {
+    } else if crowd[a] > crowd[b] {
+        a
+    } else if crowd[b] > crowd[a] {
+        b
+    } else if rng.bool() {
         a
     } else {
         b
@@ -744,13 +741,16 @@ pub(crate) fn nsga2_tournament(rng: &mut fastrand::Rng, ranks: &[usize], crowd: 
 pub(crate) fn compute_ranks_and_crowd(
     objs: &[Vec<f64>],
     cvs: Option<&[f64]>,
+    need_crowd: bool,
 ) -> (Vec<usize>, Vec<f64>) {
     let (fronts, ranks) = non_dominated_sort(objs, cvs);
     let mut crowd = vec![0.0f64; objs.len()];
-    for front in fronts {
-        let d = crowding_distance(&front, objs);
-        for (idx, val) in front.into_iter().zip(d) {
-            crowd[idx] = val;
+    if need_crowd {
+        for front in fronts {
+            let d = crowding_distance(&front, objs);
+            for (idx, val) in front.into_iter().zip(d) {
+                crowd[idx] = val;
+            }
         }
     }
     (ranks, crowd)
@@ -902,8 +902,11 @@ pub fn run_discrete_nsga2(
     } else {
         vec![]
     };
-    let (mut ranks, mut crowd) =
-        compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
+    let (mut ranks, mut crowd) = compute_ranks_and_crowd(
+        &objs,
+        constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+        algorithm == "nsga2",
+    );
 
     let mut child = vec![0i64; n_genes];
     for g in 0..n_gen {
@@ -919,63 +922,79 @@ pub fn run_discrete_nsga2(
         }
         if is_moead {
             let cur_n = pop.len() / n_genes;
-            let mut off = Vec::with_capacity(cur_n * n_genes);
-            for i in 0..cur_n {
-                let (i1, i2) = moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-                let before = off.len();
-                crate::crossover_discrete_pair(
-                    &mut rng, p1, p2, &slots, &domain, unique, &crossover, &mut child, &mut off,
-                );
-                off.truncate(before + n_genes);
-                if rng.f64() < 0.5 && n_genes > 0 {
-                    let pos = rng.usize(..n_genes);
-                    if unique {
-                        crate::mutate_unique_gene(
-                            &mut rng,
-                            &mut off[before..before + n_genes],
-                            &slots,
-                            &domain,
-                            pos,
-                        );
-                    } else {
-                        let slot = &slots[pos];
-                        off[before + pos] = slot[rng.usize(..slot.len())];
+            let chunk_sz = if scorer.is_expr()
+                && constraint_scorer.as_ref().is_none_or(|cs| cs.is_expr())
+                && repair_py.is_none()
+            {
+                64
+            } else {
+                cur_n.max(1)
+            };
+            let mut sub_order: Vec<usize> = (0..cur_n).collect();
+            rng.shuffle(&mut sub_order);
+            let mut off = Vec::with_capacity(chunk_sz.min(cur_n) * n_genes);
+            for sub_chunk in sub_order.chunks(chunk_sz) {
+                off.clear();
+                for &i in sub_chunk {
+                    let (i1, i2) =
+                        moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                    let before = off.len();
+                    crate::crossover_discrete_pair(
+                        &mut rng, p1, p2, &slots, &domain, unique, &crossover, &mut child, &mut off,
+                    );
+                    off.truncate(before + n_genes);
+                    if rng.f64() < 0.5 && n_genes > 0 {
+                        let pos = rng.usize(..n_genes);
+                        if unique {
+                            crate::mutate_unique_gene(
+                                &mut rng,
+                                &mut off[before..before + n_genes],
+                                &slots,
+                                &domain,
+                                pos,
+                            );
+                        } else {
+                            let slot = &slots[pos];
+                            off[before + pos] = slot[rng.usize(..slot.len())];
+                        }
                     }
                 }
+                crate::repair_discrete_pop(py, repair_py.as_ref(), &mut off, &slots, unique)?;
+                eval_count += off.len() / n_genes;
+                let mut off_objs = scorer.eval_discrete(py, &off, n_genes)?;
+                validate_objectives(&off_objs, Some(n_obj))?;
+                if minimize {
+                    negate_objs(&mut off_objs);
+                }
+                let off_cvs = match &constraint_scorer {
+                    Some(cs) => cs.eval_discrete(py, &off, n_genes)?,
+                    None => vec![],
+                };
+                moead_replace_neighbors(
+                    &mut rng,
+                    &mut pop,
+                    &mut objs,
+                    &mut cvs,
+                    &off,
+                    &off_objs,
+                    &off_cvs,
+                    sub_chunk,
+                    n_genes,
+                    &weights,
+                    &neighbors,
+                    &mut ideal,
+                    constraint_scorer.is_some(),
+                    eliminate_duplicates,
+                    |a, b| a == b,
+                );
             }
-            crate::repair_discrete_pop(py, repair_py.as_ref(), &mut off, &slots, unique)?;
-            eval_count += off.len() / n_genes;
-            let mut off_objs = scorer.eval_discrete(py, &off, n_genes)?;
-            validate_objectives(&off_objs, Some(n_obj))?;
-            if minimize {
-                negate_objs(&mut off_objs);
-            }
-            let off_cvs = match &constraint_scorer {
-                Some(cs) => cs.eval_discrete(py, &off, n_genes)?,
-                None => vec![],
-            };
-            moead_replace_neighbors(
-                &mut rng,
-                &mut pop,
-                &mut objs,
-                &mut cvs,
-                &off,
-                &off_objs,
-                &off_cvs,
-                n_genes,
-                &weights,
-                &neighbors,
-                &mut ideal,
-                constraint_scorer.is_some(),
-                eliminate_duplicates,
-                |a, b| a == b,
-            );
             if on_generation.is_some() || g + 1 == n_gen {
                 (ranks, crowd) = compute_ranks_and_crowd(
                     &objs,
                     constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+                    false,
                 );
             }
             if let Some(ref cb) = on_generation {
@@ -1228,8 +1247,11 @@ pub fn run_continuous_nsga2(
     } else {
         vec![]
     };
-    let (mut ranks, mut crowd) =
-        compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
+    let (mut ranks, mut crowd) = compute_ranks_and_crowd(
+        &objs,
+        constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+        algorithm == "nsga2",
+    );
 
     for g in 0..n_gen {
         if let Some(limit) = max_evals {
@@ -1244,79 +1266,89 @@ pub fn run_continuous_nsga2(
         }
         if is_moead {
             let cur_n = pop.len() / n_genes;
-            let mut off = Vec::with_capacity(cur_n * n_genes);
-            for i in 0..cur_n {
-                let before = off.len();
-                if crossover == "de" {
-                    let (i1, i2, i3) =
-                        moead_pick_3_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                    let p0 = &pop[i * n_genes..(i + 1) * n_genes];
-                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-                    let p3 = &pop[i3 * n_genes..(i3 + 1) * n_genes];
-                    let j_rand = rng.usize(..n_genes);
-                    for (j, &(lo, hi)) in bounds.iter().enumerate() {
-                        let val = if j == j_rand || rng.f64() < 0.9 {
-                            (p1[j] + 0.5 * (p2[j] - p3[j])).clamp(lo, hi)
-                        } else {
-                            p0[j]
-                        };
-                        off.push(val);
-                    }
-                } else {
-                    let (i1, i2) =
-                        moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-                    crate::real::crossover_real_pair(
-                        &mut rng, p1, p2, &bounds, &crossover, &mut off,
-                    );
-                    off.truncate(before + n_genes);
-                }
-                for (j, &(lo, hi)) in bounds.iter().enumerate() {
-                    if rng.f64() < 1.0 / (n_genes as f64).max(1.0) {
-                        let span = hi - lo;
-                        let u = rng.f64();
-                        let delta = if u < 0.5 {
-                            (2.0 * u).powf(1.0 / 21.0) - 1.0
-                        } else {
-                            1.0 - (2.0 * (1.0 - u)).powf(1.0 / 21.0)
-                        };
-                        off[before + j] = (off[before + j] + delta * span).clamp(lo, hi);
-                    }
-                }
-            }
-            crate::repair_real_pop(py, repair_py.as_ref(), &mut off, &bounds)?;
-            eval_count += off.len() / n_genes;
-            let mut off_objs = scorer.eval_real(py, &off, n_genes)?;
-            validate_objectives(&off_objs, Some(n_obj))?;
-            if minimize {
-                negate_objs(&mut off_objs);
-            }
-            let off_cvs = match &constraint_scorer {
-                Some(cs) => cs.eval_real(py, &off, n_genes)?,
-                None => vec![],
+            let chunk_sz = if scorer.is_expr()
+                && constraint_scorer.as_ref().is_none_or(|cs| cs.is_expr())
+                && repair_py.is_none()
+            {
+                64
+            } else {
+                cur_n.max(1)
             };
-            moead_replace_neighbors(
-                &mut rng,
-                &mut pop,
-                &mut objs,
-                &mut cvs,
-                &off,
-                &off_objs,
-                &off_cvs,
-                n_genes,
-                &weights,
-                &neighbors,
-                &mut ideal,
-                constraint_scorer.is_some(),
-                eliminate_duplicates,
-                |a, b| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-            );
+            let mut sub_order: Vec<usize> = (0..cur_n).collect();
+            rng.shuffle(&mut sub_order);
+            let mut off = Vec::with_capacity(chunk_sz.min(cur_n) * n_genes);
+            let mut_prob = 1.0 / (n_genes as f64).max(1.0);
+            for sub_chunk in sub_order.chunks(chunk_sz) {
+                off.clear();
+                for &i in sub_chunk {
+                    let before = off.len();
+                    if crossover == "de" {
+                        let (i1, i2, i3) =
+                            moead_pick_3_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                        let p0 = &pop[i * n_genes..(i + 1) * n_genes];
+                        let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                        let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                        let p3 = &pop[i3 * n_genes..(i3 + 1) * n_genes];
+                        let j_rand = rng.usize(..n_genes);
+                        for (j, &(lo, hi)) in bounds.iter().enumerate() {
+                            let val = if j == j_rand || rng.f64() < 0.9 {
+                                (p1[j] + 0.5 * (p2[j] - p3[j])).clamp(lo, hi)
+                            } else {
+                                p0[j]
+                            };
+                            off.push(val);
+                        }
+                    } else {
+                        let (i1, i2) =
+                            moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                        let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                        let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                        crate::real::crossover_real_pair(
+                            &mut rng, p1, p2, &bounds, &crossover, &mut off,
+                        );
+                        off.truncate(before + n_genes);
+                    }
+                    for (j, &(lo, hi)) in bounds.iter().enumerate() {
+                        if rng.f64() < mut_prob {
+                            off[before + j] =
+                                crate::real::poly_mutate_gene(&mut rng, off[before + j], lo, hi);
+                        }
+                    }
+                }
+                crate::repair_real_pop(py, repair_py.as_ref(), &mut off, &bounds)?;
+                eval_count += off.len() / n_genes;
+                let mut off_objs = scorer.eval_real(py, &off, n_genes)?;
+                validate_objectives(&off_objs, Some(n_obj))?;
+                if minimize {
+                    negate_objs(&mut off_objs);
+                }
+                let off_cvs = match &constraint_scorer {
+                    Some(cs) => cs.eval_real(py, &off, n_genes)?,
+                    None => vec![],
+                };
+                moead_replace_neighbors(
+                    &mut rng,
+                    &mut pop,
+                    &mut objs,
+                    &mut cvs,
+                    &off,
+                    &off_objs,
+                    &off_cvs,
+                    sub_chunk,
+                    n_genes,
+                    &weights,
+                    &neighbors,
+                    &mut ideal,
+                    constraint_scorer.is_some(),
+                    eliminate_duplicates,
+                    |a, b| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                );
+            }
             if on_generation.is_some() || g + 1 == n_gen {
                 (ranks, crowd) = compute_ranks_and_crowd(
                     &objs,
                     constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+                    false,
                 );
             }
             if let Some(ref cb) = on_generation {
@@ -1806,7 +1838,8 @@ mod tests {
                 let (kept, k_ranks, k_crowd) = nsga2_select_survivors(&objs, cvs, n_keep);
                 let sub_objs: Vec<Vec<f64>> = kept.iter().map(|&i| objs[i].clone()).collect();
                 let sub_cvs: Option<Vec<f64>> = cvs.map(|c| kept.iter().map(|&i| c[i]).collect());
-                let (exp_ranks, exp_crowd) = compute_ranks_and_crowd(&sub_objs, sub_cvs.as_deref());
+                let (exp_ranks, exp_crowd) =
+                    compute_ranks_and_crowd(&sub_objs, sub_cvs.as_deref(), true);
                 assert_eq!(k_ranks, exp_ranks, "survivor ranks m={m} trial={trial}");
                 for (a, b) in k_crowd.iter().zip(exp_crowd.iter()) {
                     assert_eq!(

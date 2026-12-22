@@ -468,6 +468,10 @@ impl MixedMultiScorer {
         }
     }
 
+    fn is_expr(&self) -> bool {
+        matches!(self, Self::Expr { .. })
+    }
+
     fn eval(&self, py: Python<'_>, pop: &[f64], vars: &[VarKind]) -> PyResult<Vec<Vec<f64>>> {
         let n_genes = vars.len();
         if pop.is_empty() || n_genes == 0 {
@@ -1278,8 +1282,11 @@ pub fn run_mixed_nsga2(
     } else {
         vec![]
     };
-    let (mut ranks, mut crowd) =
-        compute_ranks_and_crowd(&objs, constraint_scorer.as_ref().map(|_| cvs.as_slice()));
+    let (mut ranks, mut crowd) = compute_ranks_and_crowd(
+        &objs,
+        constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+        algorithm == "nsga2",
+    );
 
     for g in 0..n_gen {
         if let Some(limit) = max_evals {
@@ -1294,92 +1301,107 @@ pub fn run_mixed_nsga2(
         }
         if is_moead {
             let cur_n = pop.len() / n_genes;
-            let mut off = Vec::with_capacity(cur_n * n_genes);
-            for i in 0..cur_n {
-                let before = off.len();
-                if crossover == "de" {
-                    let (i1, i2, i3) =
-                        moead_pick_3_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                    let p0 = &pop[i * n_genes..(i + 1) * n_genes];
-                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-                    let p3 = &pop[i3 * n_genes..(i3 + 1) * n_genes];
-                    let j_rand = rng.usize(..n_genes);
-                    for (j, vk) in vars.iter().enumerate() {
-                        let val = match vk {
-                            VarKind::Discrete(_) => {
-                                if rng.bool() {
-                                    p0[j]
-                                } else {
-                                    p1[j]
+            let chunk_sz = if scorer.is_expr()
+                && constraint_scorer.as_ref().is_none_or(|cs| cs.is_expr())
+                && repair_py.is_none()
+            {
+                64
+            } else {
+                cur_n.max(1)
+            };
+            let mut sub_order: Vec<usize> = (0..cur_n).collect();
+            rng.shuffle(&mut sub_order);
+            let mut off = Vec::with_capacity(chunk_sz.min(cur_n) * n_genes);
+            for sub_chunk in sub_order.chunks(chunk_sz) {
+                off.clear();
+                for &i in sub_chunk {
+                    let before = off.len();
+                    if crossover == "de" {
+                        let (i1, i2, i3) =
+                            moead_pick_3_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                        let p0 = &pop[i * n_genes..(i + 1) * n_genes];
+                        let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                        let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                        let p3 = &pop[i3 * n_genes..(i3 + 1) * n_genes];
+                        let j_rand = rng.usize(..n_genes);
+                        for (j, vk) in vars.iter().enumerate() {
+                            let val = match vk {
+                                VarKind::Discrete(_) => {
+                                    if rng.bool() {
+                                        p0[j]
+                                    } else {
+                                        p1[j]
+                                    }
                                 }
-                            }
-                            VarKind::Continuous(lo, hi) => {
-                                if j == j_rand || rng.f64() < 0.9 {
-                                    (p1[j] + 0.5 * (p2[j] - p3[j])).clamp(*lo, *hi)
-                                } else {
-                                    p0[j]
+                                VarKind::Continuous(lo, hi) => {
+                                    if j == j_rand || rng.f64() < 0.9 {
+                                        (p1[j] + 0.5 * (p2[j] - p3[j])).clamp(*lo, *hi)
+                                    } else {
+                                        p0[j]
+                                    }
                                 }
-                            }
-                        };
-                        off.push(val);
+                            };
+                            off.push(val);
+                        }
+                    } else {
+                        let (i1, i2) =
+                            moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
+                        let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
+                        let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
+                        crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut off);
                     }
-                } else {
-                    let (i1, i2) =
-                        moead_pick_parents(&mut rng, &neighbors[i % neighbors.len()], cur_n);
-                    let p1 = &pop[i1 * n_genes..(i1 + 1) * n_genes];
-                    let p2 = &pop[i2 * n_genes..(i2 + 1) * n_genes];
-                    crossover_mixed_pair(&mut rng, p1, p2, &vars, &crossover, &mut off);
-                }
-                for (j, vk) in vars.iter().enumerate() {
-                    if rng.f64() < 1.0 / (n_genes as f64).max(1.0) {
-                        match vk {
-                            VarKind::Discrete(choices) => {
-                                off[before + j] = choices[rng.usize(..choices.len())] as f64;
-                            }
-                            VarKind::Continuous(lo, hi) => {
-                                off[before + j] =
-                                    poly_mutate_gene(&mut rng, off[before + j], *lo, *hi);
+                    for (j, vk) in vars.iter().enumerate() {
+                        if rng.f64() < 1.0 / (n_genes as f64).max(1.0) {
+                            match vk {
+                                VarKind::Discrete(choices) => {
+                                    off[before + j] = choices[rng.usize(..choices.len())] as f64;
+                                }
+                                VarKind::Continuous(lo, hi) => {
+                                    off[before + j] =
+                                        poly_mutate_gene(&mut rng, off[before + j], *lo, *hi);
+                                }
                             }
                         }
                     }
                 }
-            }
-            repair_mixed_pop(py, repair_py.as_ref(), &mut off, &vars)?;
-            eval_count += off.len() / n_genes;
-            let mut off_objs = scorer.eval(py, &off, &vars)?;
-            validate_objectives(&off_objs, Some(n_obj))?;
-            if minimize {
-                for row in &mut off_objs {
-                    for v in row.iter_mut() {
-                        *v = -*v;
+                repair_mixed_pop(py, repair_py.as_ref(), &mut off, &vars)?;
+                eval_count += off.len() / n_genes;
+                let mut off_objs = scorer.eval(py, &off, &vars)?;
+                validate_objectives(&off_objs, Some(n_obj))?;
+                if minimize {
+                    for row in &mut off_objs {
+                        for v in row.iter_mut() {
+                            *v = -*v;
+                        }
                     }
                 }
+                let off_cvs = match &constraint_scorer {
+                    Some(cs) => cs.eval_mixed(py, &off, &vars)?,
+                    None => vec![],
+                };
+                moead_replace_neighbors(
+                    &mut rng,
+                    &mut pop,
+                    &mut objs,
+                    &mut cvs,
+                    &off,
+                    &off_objs,
+                    &off_cvs,
+                    sub_chunk,
+                    n_genes,
+                    &weights,
+                    &neighbors,
+                    &mut ideal,
+                    constraint_scorer.is_some(),
+                    eliminate_duplicates,
+                    |a, b| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                );
             }
-            let off_cvs = match &constraint_scorer {
-                Some(cs) => cs.eval_mixed(py, &off, &vars)?,
-                None => vec![],
-            };
-            moead_replace_neighbors(
-                &mut rng,
-                &mut pop,
-                &mut objs,
-                &mut cvs,
-                &off,
-                &off_objs,
-                &off_cvs,
-                n_genes,
-                &weights,
-                &neighbors,
-                &mut ideal,
-                constraint_scorer.is_some(),
-                eliminate_duplicates,
-                |a, b| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-            );
             if on_generation.is_some() || g + 1 == n_gen {
                 (ranks, crowd) = compute_ranks_and_crowd(
                     &objs,
                     constraint_scorer.as_ref().map(|_| cvs.as_slice()),
+                    false,
                 );
             }
             if let Some(ref cb) = on_generation {

@@ -4,9 +4,10 @@ Full benchmark tables are maintained in [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## What Is Measured
 
-1. **Equal-generation suites** (`n_pop=500, n_gen=32, runs=5`): measures wall-clock time and solution quality across discrete, continuous, constrained, mixed-variable, and multi-objective problems.
-2. **Fixed evaluation budget** (`max_evals=16,000`): compares convergence quality when every solver (`ga`, `pso`, `lbest-pso`, `ipop-cmaes`, `pymoo`) gets the exact same number of function evaluations.
-3. **Multi-objective quality (Hypervolume)**: ZDT1 (`ref=[1.1, 1.1]`) and 4-objective DTLZ2 (`ref=[1.2, 1.2, 1.2, 1.2]`) are scored by exact Hypervolume (`ParetoResult.hypervolume()`), not front size.
+1. **Equal-generation suites** (`n_pop=500, n_gen=32, runs=5`): measures wall-clock time and solution quality across discrete, continuous, constrained, mixed-variable, and multi-objective problems using deterministic per-run seeds (`100..104`) across all frameworks.
+2. **Evaluation backends**: compares `gars (capsule)`, `gars (expr)` (SIMD bytecode), `gars (batch)` / `gars (eval_batch)` (zero-copy 2D PEP 3118 buffer to NumPy), and scalar `gars (python)`.
+3. **Fixed evaluation budget** (`max_evals=16,000`): compares convergence quality when every solver (`ga`, `pso`, `lbest-pso`, `ipop-cmaes`, `pymoo`) gets the exact same number of function evaluations.
+4. **Multi-objective quality (Hypervolume)**: ZDT1 (`ref=[1.1, 1.1]`) and 4-objective DTLZ2 (`ref=[1.2, 1.2, 1.2, 1.2]`) are scored by exact Hypervolume (`ParetoResult.hypervolume()`), not front size.
 
 ## Reproducing Locally
 

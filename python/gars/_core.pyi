@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 class GASession:
@@ -17,17 +17,17 @@ class GASession:
         parallel_threshold: int = 4096,
         fitness_capsule: Any | None = None,
         fitness_expr: tuple[Any, ...] | None = None,
-        fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None = None,
+        fitness_batch: Callable[[list[list[int]]], Iterable[float]] | None = None,
         fitness_fn: Callable[[list[int]], float] | None = None,
         init_pop: bool = True,
         constraints_expr: list[tuple[Any, ...]] | None = None,
-        constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
         constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
         initial_population: list[list[int]] | None = None,
         minimize: bool = False,
         eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
         eq_constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
         eq_tol: float = 1e-6,
@@ -67,18 +67,18 @@ class ContinuousSession:
         seed: int | None = None,
         parallel_threshold: int = 4096,
         fitness_expr: tuple[Any, ...] | None = None,
-        fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None = None,
+        fitness_batch: Callable[[list[list[float]]], Iterable[float]] | None = None,
         fitness_fn: Callable[[list[float]], float] | None = None,
         init_pop: bool = True,
         constraints_expr: list[tuple[Any, ...]] | None = None,
-        constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
         constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
         mutation: str = "gaussian",
         initial_population: list[list[float]] | None = None,
         minimize: bool = False,
         eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
         eq_constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
         eq_tol: float = 1e-6,
@@ -120,11 +120,11 @@ def run_ga(
     parallel_threshold: int,
     fitness_capsule: Any | None,
     fitness_expr: tuple[Any, ...] | None,
-    fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None,
+    fitness_batch: Callable[[list[list[int]]], Iterable[float]] | None,
     fitness_fn: Callable[[list[int]], float] | None,
     on_generation: Callable[[int, float], bool | None] | None = None,
     constraints_expr: list[tuple[Any, ...]] | None = None,
-    constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+    constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
     | None = None,
     constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
     patience: int | None = None,
@@ -133,7 +133,7 @@ def run_ga(
     initial_population: list[list[int]] | None = None,
     minimize: bool = False,
     eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-    eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+    eq_constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
     | None = None,
     eq_constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
@@ -156,11 +156,11 @@ def run_real_ga(
     seed: int | None,
     parallel_threshold: int,
     fitness_expr: tuple[Any, ...] | None,
-    fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None,
+    fitness_batch: Callable[[list[list[float]]], Iterable[float]] | None,
     fitness_fn: Callable[[list[float]], float] | None,
     on_generation: Callable[[int, float], bool | None] | None = None,
     constraints_expr: list[tuple[Any, ...]] | None = None,
-    constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+    constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
     | None = None,
     constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
     mutation: str = "gaussian",
@@ -170,7 +170,7 @@ def run_real_ga(
     initial_population: list[list[float]] | None = None,
     minimize: bool = False,
     eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-    eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+    eq_constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
     | None = None,
     eq_constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
@@ -193,17 +193,17 @@ def run_discrete_nsga2(
     seed: int | None,
     parallel_threshold: int,
     objectives_expr: list[tuple[Any, ...]] | None,
-    objectives_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]] | None,
+    objectives_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]] | None,
     objectives_fn: Callable[[list[int]], Sequence[float]] | None,
     on_generation: Callable[[int, int], bool | None] | None = None,
     constraints_expr: list[tuple[Any, ...]] | None = None,
-    constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+    constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
     | None = None,
     constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
     initial_population: list[list[int]] | None = None,
     minimize: bool = False,
     eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-    eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+    eq_constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
     | None = None,
     eq_constraints_fn: Callable[[list[int]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
@@ -225,18 +225,18 @@ def run_continuous_nsga2(
     seed: int | None,
     parallel_threshold: int,
     objectives_expr: list[tuple[Any, ...]] | None,
-    objectives_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]] | None,
+    objectives_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]] | None,
     objectives_fn: Callable[[list[float]], Sequence[float]] | None,
     on_generation: Callable[[int, int], bool | None] | None = None,
     constraints_expr: list[tuple[Any, ...]] | None = None,
-    constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+    constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
     | None = None,
     constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
     mutation: str = "gaussian",
     initial_population: list[list[float]] | None = None,
     minimize: bool = False,
     eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-    eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+    eq_constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
     | None = None,
     eq_constraints_fn: Callable[[list[float]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
@@ -262,13 +262,13 @@ class MixedSession:
         seed: int | None = None,
         parallel_threshold: int = 4096,
         fitness_expr: tuple[Any, ...] | None = None,
-        fitness_batch: Callable[[list[list[int | float]]], Sequence[float]]
+        fitness_batch: Callable[[list[list[int | float]]], Iterable[float]]
         | None = None,
         fitness_fn: Callable[[list[int | float]], float] | None = None,
         init_pop: bool = True,
         constraints_expr: list[tuple[Any, ...]] | None = None,
         constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
         constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
@@ -277,7 +277,7 @@ class MixedSession:
         minimize: bool = False,
         eq_constraints_expr: list[tuple[Any, ...]] | None = None,
         eq_constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
         eq_constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
@@ -318,11 +318,11 @@ def run_mixed_ga(
     seed: int | None,
     parallel_threshold: int,
     fitness_expr: tuple[Any, ...] | None,
-    fitness_batch: Callable[[list[list[int | float]]], Sequence[float]] | None,
+    fitness_batch: Callable[[list[list[int | float]]], Iterable[float]] | None,
     fitness_fn: Callable[[list[int | float]], float] | None,
     on_generation: Callable[[int, float], bool | None] | None = None,
     constraints_expr: list[tuple[Any, ...]] | None = None,
-    constraints_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    constraints_batch: Callable[[list[list[int | float]]], Iterable[Iterable[float]]]
     | None = None,
     constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
     mutation: str = "gaussian",
@@ -332,7 +332,7 @@ def run_mixed_ga(
     initial_population: list[list[float]] | None = None,
     minimize: bool = False,
     eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-    eq_constraints_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    eq_constraints_batch: Callable[[list[list[int | float]]], Iterable[Iterable[float]]]
     | None = None,
     eq_constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,
@@ -352,19 +352,19 @@ def run_mixed_nsga2(
     seed: int | None,
     parallel_threshold: int,
     objectives_expr: list[tuple[Any, ...]] | None,
-    objectives_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    objectives_batch: Callable[[list[list[int | float]]], Iterable[Iterable[float]]]
     | None,
     objectives_fn: Callable[[list[int | float]], Sequence[float]] | None,
     on_generation: Callable[[int, int], bool | None] | None = None,
     constraints_expr: list[tuple[Any, ...]] | None = None,
-    constraints_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    constraints_batch: Callable[[list[list[int | float]]], Iterable[Iterable[float]]]
     | None = None,
     constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
     mutation: str = "gaussian",
     initial_population: list[list[float]] | None = None,
     minimize: bool = False,
     eq_constraints_expr: list[tuple[Any, ...]] | None = None,
-    eq_constraints_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+    eq_constraints_batch: Callable[[list[list[int | float]]], Iterable[Iterable[float]]]
     | None = None,
     eq_constraints_fn: Callable[[list[int | float]], Sequence[float]] | None = None,
     eq_tol: float = 1e-6,

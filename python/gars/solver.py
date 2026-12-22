@@ -24,7 +24,7 @@ T = TypeVar("T")
 
 @dataclass
 class ParetoResult(Generic[T]):
-    """Multi-objective NSGA-II / NSGA-III result returned by ``fit_multi()``.
+    """Multi-objective result (NSGA-II, NSGA-III, or MOEA/D) returned by ``fit_multi()``.
 
     Attributes:
         population: Final population of individuals.
@@ -138,43 +138,37 @@ def _adapt_evaluate_args(
             "Cannot combine evaluate/evaluate_batch with separate fitness/objectives or constraint arguments"
         )
     if evaluate_batch is not None:
-        last: dict[str, Any] = {}
+        state: list[Any] = [None, ...]
 
-        def ensure_batch(pop: list[list[Any]], *, force: bool = False) -> None:
-            if force or last.get("pop") != pop:
-                snap = [list(r) for r in pop]
-                res = evaluate_batch([list(r) for r in snap])
-                if not isinstance(res, tuple) or len(res) not in (2, 3):
-                    raise ValueError(
-                        "evaluate_batch must return (scores, g_constraints) or (scores, g_constraints, h_constraints)"
-                    )
-                raw_p = list(res[0])
-                last["pop"] = snap
-                last["primary"] = [
-                    list(r)
-                    if isinstance(r, Iterable) and not isinstance(r, str | bytes)
-                    else r
-                    for r in raw_p
-                ]
-                last["g"] = [list(r) for r in res[1]]
-                last["h"] = (
-                    [list(r) for r in res[2]]
-                    if len(res) == 3 and res[2] is not None
-                    else None
-                )
+        def _mat(seq: Any) -> Any:
+            if hasattr(seq, "__array_interface__"):
+                return seq
+            rows = seq if isinstance(seq, list | tuple) else list(seq)
+            if (
+                rows
+                and isinstance(rows[0], Iterable)
+                and not isinstance(rows[0], list | tuple | str | bytes)
+                and not hasattr(rows[0], "__array_interface__")
+            ):
+                return [list(r) for r in rows]
+            return rows
 
         def primary_batch(pop: list[list[Any]]) -> Any:
-            ensure_batch(pop, force=True)
-            return last["primary"]
+            res = evaluate_batch(pop)
+            if not isinstance(res, tuple) or len(res) not in (2, 3):
+                raise ValueError(
+                    "evaluate_batch must return (scores, g_constraints) or (scores, g_constraints, h_constraints)"
+                )
+            p = _mat(res[0])
+            state[0] = _mat(res[1])
+            state[1] = _mat(res[2]) if len(res) == 3 and res[2] is not None else ...
+            return p
 
-        def g_batch(pop: list[list[Any]]) -> Any:
-            ensure_batch(pop)
-            return last["g"]
+        def g_batch(_pop: list[list[Any]]) -> Any:
+            return state[0]
 
-        def h_batch(pop: list[list[Any]]) -> Any:
-            ensure_batch(pop)
-            h = last["h"]
-            return h if h is not None else [[] for _ in pop]
+        def h_batch(_pop: list[list[Any]]) -> Any:
+            return state[1]
 
         return None, primary_batch, None, g_batch, None, h_batch
 
@@ -214,10 +208,17 @@ def _adapt_evaluate_args(
     return primary_single, None, g_single, None, h_single, None
 
 
+ExprLike = Expr | int | float
+
+
+def _expr_node(expr: ExprLike) -> tuple[Any, ...]:
+    return expr.node if isinstance(expr, Expr) else ("const", float(expr))
+
+
 def _validate_constraint_args(
     constraints: Callable[[list[Any]], Sequence[float]] | None,
-    constraints_batch: Callable[[list[list[Any]]], Sequence[Sequence[float]]] | None,
-    constraints_expr: Sequence[Expr] | None,
+    constraints_batch: Callable[[list[list[Any]]], Iterable[Iterable[float]]] | None,
+    constraints_expr: Sequence[ExprLike] | None,
 ) -> list[tuple[Any, ...]] | None:
     provided = sum(
         x is not None for x in (constraints, constraints_batch, constraints_expr)
@@ -227,27 +228,27 @@ def _validate_constraint_args(
             "Provide at most one of constraints, constraints_batch, or constraints_expr"
         )
     if constraints_expr is not None:
-        return [e.node for e in constraints_expr]
+        return [_expr_node(e) for e in constraints_expr]
     return None
 
 
 def _validate_real_fitness_args(
     fitness: Callable[[list[Any]], float] | None,
-    fitness_batch: Callable[[list[list[Any]]], Sequence[float]] | None,
-    fitness_expr: Expr | None,
+    fitness_batch: Callable[[list[list[Any]]], Iterable[float]] | None,
+    fitness_expr: ExprLike | None,
 ) -> tuple[Any, ...] | None:
     provided = sum(x is not None for x in (fitness, fitness_batch, fitness_expr))
     if provided != 1:
         raise ValueError(
             "Provide exactly one of fitness, fitness_batch, or fitness_expr"
         )
-    return fitness_expr.node if fitness_expr is not None else None
+    return _expr_node(fitness_expr) if fitness_expr is not None else None
 
 
 def _validate_objectives_args(
     objectives: Callable[[list[Any]], Sequence[float]] | None,
-    objectives_batch: Callable[[list[list[Any]]], Sequence[Sequence[float]]] | None,
-    objectives_expr: Sequence[Expr] | None,
+    objectives_batch: Callable[[list[list[Any]]], Iterable[Iterable[float]]] | None,
+    objectives_expr: Sequence[ExprLike] | None,
 ) -> list[tuple[Any, ...]] | None:
     provided = sum(
         x is not None for x in (objectives, objectives_batch, objectives_expr)
@@ -256,7 +257,11 @@ def _validate_objectives_args(
         raise ValueError(
             "Provide exactly one of objectives, objectives_batch, or objectives_expr"
         )
-    return [e.node for e in objectives_expr] if objectives_expr is not None else None
+    return (
+        [_expr_node(e) for e in objectives_expr]
+        if objectives_expr is not None
+        else None
+    )
 
 
 def _validate_multi_args(algorithm: str, n_partitions: int) -> None:
@@ -488,12 +493,12 @@ class DiscreteResult(_BaseResult[int]):
 
     @property
     def best_individual(self) -> list[int]:
-        """Highest-scoring individual in ``population``."""
+        """Best (feasible-first) individual in ``population``."""
         return self.top_n(1, min_diff=0)[0][0]
 
     @property
     def best_score(self) -> float:
-        """Highest fitness score in ``scores``."""
+        """Best (feasible-first) score in ``scores``."""
         return self.top_n(1, min_diff=0)[1][0]
 
     def top_n(
@@ -567,8 +572,8 @@ class DiscreteGA:
     def _validate_fitness_args(
         self,
         fitness: Callable[[list[int]], float] | None,
-        fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None,
-        fitness_expr: Expr | None,
+        fitness_batch: Callable[[list[list[int]]], Iterable[float]] | None,
+        fitness_expr: ExprLike | None,
         fitness_capsule: Any | None,
     ) -> tuple[Any, ...] | None:
         provided = sum(
@@ -580,25 +585,25 @@ class DiscreteGA:
                 "Provide exactly one of fitness, fitness_batch, "
                 "fitness_expr, or fitness_capsule"
             )
-        return fitness_expr.node if fitness_expr is not None else None
+        return _expr_node(fitness_expr) if fitness_expr is not None else None
 
     def session(
         self,
         *,
         fitness: Callable[[list[int]], float] | None = None,
-        fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None = None,
-        fitness_expr: Expr | None = None,
+        fitness_batch: Callable[[list[list[int]]], Iterable[float]] | None = None,
+        fitness_expr: ExprLike | None = None,
         fitness_capsule: Any | None = None,
         init_pop: bool = True,
         constraints: Callable[[list[int]], Sequence[float]] | None = None,
-        constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[int]] | None = None,
         eq_constraints: Callable[[list[int]], Sequence[float]] | None = None,
-        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[int]], Sequence[int]] | None = None,
         evaluate: Callable[[list[int]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
@@ -682,19 +687,19 @@ class DiscreteGA:
         self,
         *,
         fitness: Callable[[list[int]], float] | None = None,
-        fitness_batch: Callable[[list[list[int]]], Sequence[float]] | None = None,
-        fitness_expr: Expr | None = None,
+        fitness_batch: Callable[[list[list[int]]], Iterable[float]] | None = None,
+        fitness_expr: ExprLike | None = None,
         fitness_capsule: Any | None = None,
         on_generation: Callable[[int, float], bool | None] | None = None,
         constraints: Callable[[list[int]], Sequence[float]] | None = None,
-        constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[int]] | None = None,
         eq_constraints: Callable[[list[int]], Sequence[float]] | None = None,
-        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[int]], Sequence[int]] | None = None,
         evaluate: Callable[[list[int]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
@@ -703,8 +708,10 @@ class DiscreteGA:
 
         Args:
             fitness: Per-individual Python callback ``(ind) -> float``.
-            fitness_batch: Batched Python callback ``(population) -> scores``
-                (recommended for NumPy, PyTorch, or JAX).
+            fitness_batch: Batched Python callback ``(population) -> scores``.
+                ``population`` exposes a zero-copy 2D PEP 3118 buffer for
+                ``np.asarray(population)`` and accepts 1D ``ndarray`` or sequence
+                returns directly.
             fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
                 evaluated natively in Rust.
             fitness_capsule: ``PyCapsule`` named ``"gars.batch_scorer"`` wrapping
@@ -816,26 +823,26 @@ class DiscreteGA:
         self,
         *,
         objectives: Callable[[list[int]], Sequence[float]] | None = None,
-        objectives_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        objectives_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        objectives_expr: Sequence[Expr] | None = None,
+        objectives_expr: Sequence[ExprLike] | None = None,
         on_generation: Callable[[int, int], bool | None] | None = None,
         constraints: Callable[[list[int]], Sequence[float]] | None = None,
-        constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[int]] | None = None,
         eq_constraints: Callable[[list[int]], Sequence[float]] | None = None,
-        eq_constraints_batch: Callable[[list[list[int]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[int]], Sequence[int]] | None = None,
         algorithm: str = "nsga2",
         n_partitions: int = 12,
         evaluate: Callable[[list[int]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
     ) -> ParetoResult[int]:
-        """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
+        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a :class:`ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
         if evaluate is not None or evaluate_batch is not None:
             (
@@ -924,10 +931,11 @@ class ContinuousConfig(_BaseConfig):
     """Configuration for continuous optimization runs (:class:`ContinuousGA`).
 
     Attributes:
-        algorithm: Continuous solver (``"ga"``, ``"pso"``, or ``"cmaes"``).
+        algorithm: Continuous solver (``"ga"``, ``"pso"``, ``"cmaes"``, or ``"sep-cmaes"``).
+        pso_topology: PSO neighborhood topology (``"gbest"`` or ``"lbest"``).
         crossover: Crossover operator (``"sbx"``, ``"blend"``, ``"uniform"``, or ``"de"``).
         mutation: Mutation operator (``"gaussian"`` or ``"polynomial"``).
-        mutation_sigma: Gaussian std dev (or CMA-ES initial step size) as a fraction of ``(high - low)``.
+        mutation_sigma: Gaussian std dev (or CMA-ES initial normalized step size) as a fraction of ``(high - low)``.
     """
 
     crossover: str = "sbx"
@@ -972,18 +980,18 @@ class ContinuousGA:
         self,
         *,
         fitness: Callable[[list[float]], float] | None = None,
-        fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None = None,
-        fitness_expr: Expr | None = None,
+        fitness_batch: Callable[[list[list[float]]], Iterable[float]] | None = None,
+        fitness_expr: ExprLike | None = None,
         init_pop: bool = True,
         constraints: Callable[[list[float]], Sequence[float]] | None = None,
-        constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[float]] | None = None,
         eq_constraints: Callable[[list[float]], Sequence[float]] | None = None,
-        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
         evaluate: Callable[[list[float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
@@ -1059,27 +1067,30 @@ class ContinuousGA:
         self,
         *,
         fitness: Callable[[list[float]], float] | None = None,
-        fitness_batch: Callable[[list[list[float]]], Sequence[float]] | None = None,
-        fitness_expr: Expr | None = None,
+        fitness_batch: Callable[[list[list[float]]], Iterable[float]] | None = None,
+        fitness_expr: ExprLike | None = None,
         on_generation: Callable[[int, float], bool | None] | None = None,
         constraints: Callable[[list[float]], Sequence[float]] | None = None,
-        constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[float]] | None = None,
         eq_constraints: Callable[[list[float]], Sequence[float]] | None = None,
-        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
         evaluate: Callable[[list[float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ContinuousResult:
-        """Run the continuous GA and return the final population and scores.
+        """Run the continuous solver and return the final population and scores.
 
         Args:
             fitness: Per-individual Python callback ``(ind) -> float``.
             fitness_batch: Batched Python callback ``(population) -> scores``.
+                ``population`` exposes a zero-copy 2D PEP 3118 buffer for
+                ``np.asarray(population)`` and accepts 1D ``ndarray`` or sequence
+                returns directly.
             fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
                 evaluated natively in Rust.
             on_generation: Optional callback ``(gen, best_score) -> bool | None``.
@@ -1182,26 +1193,26 @@ class ContinuousGA:
         self,
         *,
         objectives: Callable[[list[float]], Sequence[float]] | None = None,
-        objectives_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        objectives_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        objectives_expr: Sequence[Expr] | None = None,
+        objectives_expr: Sequence[ExprLike] | None = None,
         on_generation: Callable[[int, int], bool | None] | None = None,
         constraints: Callable[[list[float]], Sequence[float]] | None = None,
-        constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[float]] | None = None,
         eq_constraints: Callable[[list[float]], Sequence[float]] | None = None,
-        eq_constraints_batch: Callable[[list[list[float]]], Sequence[Sequence[float]]]
+        eq_constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
         algorithm: str = "nsga2",
         n_partitions: int = 12,
         evaluate: Callable[[list[float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ParetoResult[float]:
-        """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
+        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a :class:`ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
         if evaluate is not None or evaluate_batch is not None:
             (
@@ -1337,23 +1348,23 @@ class MixedGA:
         self,
         *,
         fitness: Callable[[list[int | float]], float] | None = None,
-        fitness_batch: Callable[[list[list[int | float]]], Sequence[float]]
+        fitness_batch: Callable[[list[list[int | float]]], Iterable[float]]
         | None = None,
-        fitness_expr: Expr | None = None,
+        fitness_expr: ExprLike | None = None,
         init_pop: bool = True,
         constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
         constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[int | float]] | None = None,
         eq_constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
         eq_constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
         evaluate: Callable[[list[int | float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
@@ -1429,23 +1440,23 @@ class MixedGA:
         self,
         *,
         fitness: Callable[[list[int | float]], float] | None = None,
-        fitness_batch: Callable[[list[list[int | float]]], Sequence[float]]
+        fitness_batch: Callable[[list[list[int | float]]], Iterable[float]]
         | None = None,
-        fitness_expr: Expr | None = None,
+        fitness_expr: ExprLike | None = None,
         on_generation: Callable[[int, float], bool | None] | None = None,
         constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
         constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[int | float]] | None = None,
         eq_constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
         eq_constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
         evaluate: Callable[[list[int | float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
@@ -1529,30 +1540,30 @@ class MixedGA:
         self,
         *,
         objectives: Callable[[list[int | float]], Sequence[float]] | None = None,
-        objectives_batch: Callable[[list[list[int | float]]], Sequence[Sequence[float]]]
+        objectives_batch: Callable[[list[list[int | float]]], Iterable[Iterable[float]]]
         | None = None,
-        objectives_expr: Sequence[Expr] | None = None,
+        objectives_expr: Sequence[ExprLike] | None = None,
         on_generation: Callable[[int, int], bool | None] | None = None,
         constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
         constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
-        constraints_expr: Sequence[Expr] | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
         initial_population: Sequence[Sequence[int | float]] | None = None,
         eq_constraints: Callable[[list[int | float]], Sequence[float]] | None = None,
         eq_constraints_batch: Callable[
-            [list[list[int | float]]], Sequence[Sequence[float]]
+            [list[list[int | float]]], Iterable[Iterable[float]]
         ]
         | None = None,
-        eq_constraints_expr: Sequence[Expr] | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
         repair: Callable[[list[int | float]], Sequence[int | float]] | None = None,
         algorithm: str = "nsga2",
         n_partitions: int = 12,
         evaluate: Callable[[list[int | float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
     ) -> ParetoResult[int | float]:
-        """Run multi-objective NSGA-II / NSGA-III and return a :class:`ParetoResult`."""
+        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a :class:`ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
         if evaluate is not None or evaluate_batch is not None:
             (

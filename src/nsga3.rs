@@ -1,4 +1,4 @@
-use crate::nsga2::{crowd_from_sorted_ranks, non_dominated_sort};
+use crate::nsga2::non_dominated_sort;
 
 /// Generate Das-Dennis uniform reference points on the `(n_obj - 1)`-simplex.
 /// Uses a two-layer Deb-Jain construction automatically when `n_obj > 5` and
@@ -142,13 +142,13 @@ pub(crate) fn nsga3_select_survivors(
     }
 
     let Some((split_rank, last_front)) = split_front else {
-        let crowd = crowd_from_sorted_ranks(&kept, &kept_ranks, objs_max);
-        return (kept, kept_ranks, crowd);
+        let n_kept = kept.len();
+        return (kept, kept_ranks, vec![0.0; n_kept]);
     };
     let need = n_keep - kept.len();
     if need == 0 || last_front.is_empty() || ref_points.is_empty() {
-        let crowd = crowd_from_sorted_ranks(&kept, &kept_ranks, objs_max);
-        return (kept, kept_ranks, crowd);
+        let n_kept = kept.len();
+        return (kept, kept_ranks, vec![0.0; n_kept]);
     }
 
     // Pool = kept (F_0..F_{l-1}) + last_front (F_l)
@@ -360,6 +360,6 @@ pub(crate) fn nsga3_select_survivors(
         selected += 1;
     }
 
-    let crowd = crowd_from_sorted_ranks(&kept, &kept_ranks, objs_max);
-    (kept, kept_ranks, crowd)
+    let n_kept = kept.len();
+    (kept, kept_ranks, vec![0.0; n_kept])
 }

@@ -1,7 +1,7 @@
 lint:
 	uv run ruff check .
 	uv run ruff format --check .
-	uv run mypy python/
+	uv run mypy python/ examples/
 	cargo fmt --check
 	cargo clippy --workspace --all-targets -- -D warnings
 

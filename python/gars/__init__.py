@@ -47,7 +47,7 @@ from gars.solver import (
     uniform_slots,
 )
 
-__version__ = "0.10.4"
+__version__ = "0.11.0"
 
 __all__ = [
     "ContinuousConfig",

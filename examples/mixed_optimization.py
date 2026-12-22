@@ -6,14 +6,12 @@ and a discrete rib count (1..4) subject to a weight constraint.
 
 from gars import MixedConfig, MixedGA, genes
 
-variables = [
-    [0, 1, 2],  # discrete material ID
-    (0.1, 5.0),  # continuous thickness
-    range(1, 5),  # discrete rib count (1, 2, 3, 4)
-]
-
 result = MixedGA(
-    variables,
+    [
+        [0, 1, 2],  # discrete material ID
+        (0.1, 5.0),  # continuous thickness
+        range(1, 5),  # discrete rib count (1, 2, 3, 4)
+    ],
     MixedConfig(n_pop=80, n_gen=40, n_breed=32, n_mutate=32, seed=42),
 ).fit(
     fitness_expr=genes[0] * 4.0 + genes[1] * 2.5 + genes[2] * 1.5,

@@ -93,13 +93,17 @@ best_ind, best_obj = pareto.pseudo_weights([0.5, 0.5])
 
 ## 5. Single-Pass Constraints (`evaluate_batch`) & Custom Loops (`.session()`)
 
-Use `evaluate` / `evaluate_batch` when computing fitness and constraints in one simulation pass:
+Use `evaluate` / `evaluate_batch` when computing fitness and constraints in one simulation pass. On `DiscreteGA` and `ContinuousGA`, `pop` exposes a zero-copy 2D PEP 3118 buffer for `np.asarray(pop)` and accepts 1D/2D NumPy `ndarray` returns directly:
 
 ```python
+import numpy as np
+
+
 def eval_batch(pop):
-    scores = [-(x[0] ** 2 + x[1] ** 2) for x in pop]
-    g = [[-x[0]] for x in pop]  # g(x) <= 0
-    h = [[x[0] + x[1] - 1.0] for x in pop]  # |h(x)| <= eq_tol
+    x = np.asarray(pop)
+    scores = -(x[:, 0] ** 2 + x[:, 1] ** 2)
+    g = -x[:, 0:1]  # g(x) <= 0
+    h = (x[:, 0] + x[:, 1] - 1.0)[:, None]  # |h(x)| <= eq_tol
     return scores, g, h
 ```
 

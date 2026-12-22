@@ -8,13 +8,6 @@ import math
 
 from gars import MixedConfig, MixedGA, genes
 
-variables = [
-    range(1, 100),  # x0: Ts = 0.0625 * x0 (discrete)
-    range(1, 100),  # x1: Th = 0.0625 * x1 (discrete)
-    (10.0, 200.0),  # x2: inner radius R (continuous)
-    (10.0, 200.0),  # x3: cylindrical length L (continuous)
-]
-
 ts = 0.0625 * genes[0]
 th = 0.0625 * genes[1]
 r, l_len = genes[2], genes[3]
@@ -32,7 +25,12 @@ constraints = [
 ]
 
 result = MixedGA(
-    variables,
+    [
+        range(1, 100),  # x0: Ts = 0.0625 * x0 (discrete)
+        range(1, 100),  # x1: Th = 0.0625 * x1 (discrete)
+        (10.0, 200.0),  # x2: inner radius R (continuous)
+        (10.0, 200.0),  # x3: cylindrical length L (continuous)
+    ],
     MixedConfig(
         n_pop=400,
         n_gen=50,

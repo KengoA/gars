@@ -108,7 +108,7 @@ from gars import DiscreteConfig, DiscreteGA, uniform_slots
 
 weights = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
 res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
-    fitness_batch=lambda pop: (np.asarray(pop) * weights).sum(axis=1).tolist()
+    fitness_batch=lambda pop: (np.asarray(pop) * weights).sum(axis=1)
 )
 ```
 

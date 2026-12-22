@@ -101,8 +101,13 @@ pub(crate) fn run_cmaes(
     let chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
 
     let mut rng = crate::make_rng(seed);
-    let spans: Vec<f64> = bounds.iter().map(|&(lo, hi)| hi - lo).collect();
-    let init_sigma = (mutation_sigma * spans.iter().sum::<f64>() / nf).max(1e-6);
+    let spans: Vec<f64> = bounds
+        .iter()
+        .map(|&(lo, hi)| (hi - lo).max(1e-30))
+        .collect();
+    // Operate in unitless box-normalized [0, 1]^n coordinates u_i = (x_i - lo_i) / span_i
+    // so covariance C is scale-invariant across heterogeneous variable bounds.
+    let init_sigma = mutation_sigma.max(1e-6);
 
     let internal_target = target_score.map(|t| if minimize { -t } else { t });
     let mut stopper = EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
@@ -112,8 +117,14 @@ pub(crate) fn run_cmaes(
     let has_init = initial_population
         .as_ref()
         .is_some_and(|rows| !rows.is_empty());
-    let mut mean: Vec<f64> = bounds.iter().map(|&(lo, hi)| 0.5 * (lo + hi)).collect();
-    let mut best_overall_ind = mean.clone();
+    let mut mean: Vec<f64> = if has_init {
+        vec![0.5; n]
+    } else {
+        (0..n).map(|_| 0.2 + 0.6 * rng.f64()).collect()
+    };
+    let mut best_overall_ind: Vec<f64> = (0..n)
+        .map(|i| (bounds[i].0 + spans[i] * mean[i]).clamp(bounds[i].0, bounds[i].1))
+        .collect();
     let mut best_overall_score = f64::NEG_INFINITY;
     let mut best_overall_cv = 0.0f64;
     let mut has_evaluated = false;
@@ -147,7 +158,9 @@ pub(crate) fn run_cmaes(
             best_overall_score = scores[best_i];
             best_overall_cv = cvs_opt.map(|c| c[best_i]).unwrap_or(0.0);
             best_overall_ind = init_pop[best_i * n..(best_i + 1) * n].to_vec();
-            mean.copy_from_slice(&best_overall_ind);
+            for i in 0..n {
+                mean[i] = ((best_overall_ind[i] - bounds[i].0) / spans[i]).clamp(0.0, 1.0);
+            }
         }
         eval_count += n_init;
         last_pop = init_pop;
@@ -180,8 +193,8 @@ pub(crate) fn run_cmaes(
             (2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0).powi(2) + mu_eff)).min(1.0 - c_1);
 
         if round > 0 {
-            for (j, &(lo, hi)) in bounds.iter().enumerate() {
-                mean[j] = lo + rng.f64() * (hi - lo);
+            for m in &mut mean {
+                *m = rng.f64();
             }
         }
         let mut sigma = init_sigma;
@@ -205,6 +218,7 @@ pub(crate) fn run_cmaes(
         let mut y_mean = vec![0.0f64; n];
         let mut order: Vec<usize> = (0..lambda).collect();
         let mut pop_buf = Vec::with_capacity(lambda * n);
+        let mut u_pop = Vec::with_capacity(lambda * n);
         let stag_limit = (20 + (30 * n) / lambda).max(25);
         let mut round_best_score = f64::NEG_INFINITY;
         let mut round_best_cv = f64::INFINITY;
@@ -215,8 +229,9 @@ pub(crate) fn run_cmaes(
             if stopper.budget_exhausted(eval_count) {
                 break 'outer;
             }
-            // Sample lambda candidates into reusable pop_buf & z_buf.
+            // Sample lambda candidates in normalized [0, 1]^n into u_pop and map to bounds in pop_buf.
             pop_buf.clear();
+            u_pop.clear();
             for _ in 0..lambda {
                 for zv in &mut z_buf {
                     *zv = normal_sample(&mut rng);
@@ -232,11 +247,20 @@ pub(crate) fn run_cmaes(
                         }
                         s
                     };
+                    let u_val = (mean[i] + sigma * step).clamp(0.0, 1.0);
                     let (lo, hi) = bounds[i];
-                    pop_buf.push((mean[i] + sigma * step).clamp(lo, hi));
+                    u_pop.push(u_val);
+                    pop_buf.push((lo + spans[i] * u_val).clamp(lo, hi));
                 }
             }
-            repair_real_pop(py, repair.as_ref(), &mut pop_buf, &bounds)?;
+            if repair.is_some() {
+                repair_real_pop(py, repair.as_ref(), &mut pop_buf, &bounds)?;
+                for (k, row) in pop_buf.chunks_exact(n).enumerate() {
+                    for i in 0..n {
+                        u_pop[k * n + i] = ((row[i] - bounds[i].0) / spans[i]).clamp(0.0, 1.0);
+                    }
+                }
+            }
 
             let mut scores = scorer.evaluate(py, &pop_buf, n)?;
             if minimize {
@@ -320,12 +344,12 @@ pub(crate) fn run_cmaes(
                 }
             }
 
-            // Update mean.
+            // Update mean in normalized [0, 1]^n coordinates.
             old_mean.copy_from_slice(&mean);
             mean.fill(0.0);
             for (rank_i, &idx) in order.iter().take(mu).enumerate() {
                 let w = weights[rank_i];
-                let row = &last_pop[idx * n..(idx + 1) * n];
+                let row = &u_pop[idx * n..(idx + 1) * n];
                 for j in 0..n {
                     mean[j] += w * row[j];
                 }
@@ -371,7 +395,7 @@ pub(crate) fn run_cmaes(
                 for i in 0..n {
                     let mut rank_mu = 0.0;
                     for (rank_i, &idx) in order.iter().take(mu).enumerate() {
-                        let yi = (last_pop[idx * n + i] - old_mean[i]) / sigma;
+                        let yi = (u_pop[idx * n + i] - old_mean[i]) / sigma;
                         rank_mu += weights[rank_i] * yi * yi;
                     }
                     c_diag[i] =
@@ -385,8 +409,8 @@ pub(crate) fn run_cmaes(
                         let mut rank_mu = 0.0;
                         for (rank_i, &idx) in order.iter().take(mu).enumerate() {
                             let base = idx * n;
-                            let yi = (last_pop[base + i] - old_mean[i]) * inv_sigma;
-                            let yj = (last_pop[base + j] - old_mean[j]) * inv_sigma;
+                            let yi = (u_pop[base + i] - old_mean[i]) * inv_sigma;
+                            let yj = (u_pop[base + j] - old_mean[j]) * inv_sigma;
                             rank_mu += weights[rank_i] * yi * yj;
                         }
                         let val =
@@ -397,10 +421,10 @@ pub(crate) fn run_cmaes(
                 }
             }
 
-            // Update step-size sigma.
+            // Update step-size sigma in normalized [0, 1]^n coordinates.
             sigma =
-                (sigma * ((c_sigma / d_sigma) * (ps_norm / chi_n - 1.0)).exp()).clamp(1e-12, 1e6);
-            if sigma <= 1e-12 {
+                (sigma * ((c_sigma / d_sigma) * (ps_norm / chi_n - 1.0)).exp()).clamp(1e-15, 10.0);
+            if sigma <= 1e-15 {
                 break;
             }
 
@@ -425,6 +449,12 @@ pub(crate) fn run_cmaes(
                             inv_sqrt_c[j * n + i] = s;
                         }
                     }
+                }
+            }
+            if n_compound > 1 {
+                let max_d = d_vec.iter().copied().fold(0.0_f64, f64::max);
+                if sigma * max_d < 1e-6 * init_sigma {
+                    break;
                 }
             }
         }

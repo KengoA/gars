@@ -49,7 +49,7 @@ Solver-specific fields:
   - `pso_topology` (`"gbest"`): `"gbest"` or `"lbest"` (ring neighborhood for multimodal PSO)
   - `crossover` (`"sbx"`): `"sbx"`, `"blend"`, `"uniform"`, or `"de"` (Differential Evolution)
   - `mutation` (`"gaussian"`): `"gaussian"` or `"polynomial"`
-  - `mutation_sigma` (`0.1`): Gaussian std dev as a fraction of `(high - low)` (also used as initial step-size fraction for `"cmaes"` / `"sep-cmaes"`)
+  - `mutation_sigma` (`0.1`): Gaussian std dev as a fraction of `(high - low)` (also used as initial normalized `[0, 1]^d` step size for scale-invariant `"cmaes"` / `"sep-cmaes"`)
 - **`MixedConfig`** (inherits `ContinuousConfig`):
   - `crossover`, `mutation`, and `mutation_sigma` apply to continuous `(low, high)` genes; discrete genes automatically use uniform crossover and random-choice mutation.
 
@@ -58,6 +58,8 @@ Solver-specific fields:
 Pass inequality constraints (`g(x) <= 0`) via `constraints`, `constraints_batch`, or `constraints_expr`, and equality constraints (`|h(x)| <= eq_tol`) via `eq_constraints`, `eq_constraints_batch`, or `eq_constraints_expr`.
 
 Or pass `evaluate` / `evaluate_batch`, returning `(score, g)` or `(score, g, h)` in one call.
+
+> **Zero-copy NumPy batching**: On `DiscreteGA` and `ContinuousGA`, batched callbacks (`fitness_batch`, `objectives_batch`, `constraints_batch`, `eq_constraints_batch`, `evaluate_batch`) receive a 2D PEP 3118 buffer view—so `np.asarray(pop)` is zero-copy while `for ind in pop:` still yields `list` rows—and accept 1D/2D `numpy.ndarray` return values directly without `.tolist()`.
 
 Constraints use Deb's feasibility rules:
 1. Feasible solutions beat infeasible ones.
@@ -105,10 +107,13 @@ For custom Rust scoring logic with zero FFI overhead per generation, use `crates
 ```rust
 #[pyfunction]
 fn make_knapsack(py: Python<'_>, weights: Vec<f64>, values: Vec<f64>, cap: f64) -> PyResult<Py<PyCapsule>> {
-    gars_capsule::stateful(py, (weights, values, cap), |(w, v, cap), ind| {
+    let packed: Vec<[f64; 2]> = weights.into_iter().zip(values).map(|(w, v)| [w, v]).collect();
+    gars_capsule::stateful(py, (packed, cap), |(wv, cap), ind| {
         let (mut wt, mut val) = (0.0, 0.0);
-        for (j, &g) in ind.iter().enumerate() {
-            if g != 0 { wt += w[j]; val += v[j]; }
+        for (&g, &[w, v]) in ind.iter().zip(wv.iter()) {
+            let m = if g != 0 { 1.0 } else { 0.0 };
+            wt += m * w;
+            val += m * v;
         }
         if wt <= *cap { val } else { cap - wt }
     })

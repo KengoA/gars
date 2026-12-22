@@ -4,6 +4,8 @@ import argparse
 import math
 import random
 import time
+from dataclasses import replace
+from typing import TypeVar
 
 import numpy as np
 from gars import (
@@ -113,12 +115,28 @@ FAN_FPTS = np.array([p[2] for p in _FAN_PLAYERS], dtype=float)
 FAN_CAP = 50000.0
 
 
+_CfgT = TypeVar("_CfgT", GAConfig, ContinuousConfig, MixedConfig)
+
+
+def _seeded(cfg: _CfgT, runs: int) -> dict[int, _CfgT]:
+    return {100 + r: replace(cfg, seed=100 + r) for r in range(runs)}
+
+
 def _bench_loop(warmup_fn, run_fn, runs: int) -> tuple[list[float], list[float]]:
+    try:
+        import radiate as _rd_mod
+    except ImportError:
+        _rd_mod = None
     warmup_fn()
     times, scores = [], []
-    for _ in range(runs):
+    for run_idx in range(runs):
+        seed = 100 + run_idx
+        random.seed(seed)
+        np.random.seed(seed)
+        if _rd_mod is not None:
+            _rd_mod.random.seed(seed)
         t0 = time.perf_counter()
-        best = run_fn()
+        best = run_fn(seed)
         times.append((time.perf_counter() - t0) * 1000)
         scores.append(float(best))
     return times, scores
@@ -130,13 +148,14 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
     mc = GAConfig(
         n_pop=n_pop, n_gen=n_gen, n_breed=n_pop // 2, n_mutate=n_pop // 2, n_compound=1
     )
-    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    mc_s = _seeded(mc, runs)
+    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0)
     cap = make_sum_scorer_capsule()
 
     def _gars_cap():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
-            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_capsule=cap).best_score,
             runs,
         )
 
@@ -144,15 +163,15 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
         expr = genes.sum()
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_expr=expr),
-            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_expr=expr).best_score,
             runs,
         )
 
     def _gars_batch():
-        fn = lambda pop: np.asarray(pop, dtype=float).sum(axis=1).tolist()  # noqa: E731
+        fn = lambda pop: np.asarray(pop, dtype=float).sum(axis=1)  # noqa: E731
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=fn),
-            lambda: GA(slots, mc).fit(fitness_batch=fn).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_batch=fn).best_score,
             runs,
         )
 
@@ -160,7 +179,7 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
         fn = lambda ind: float(sum(ind))  # noqa: E731
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness=fn),
-            lambda: GA(slots, mc).fit(fitness=fn).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness=fn).best_score,
             runs,
         )
 
@@ -205,7 +224,7 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pygad():
         import pygad
@@ -228,7 +247,7 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -248,7 +267,7 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.sum(x, axis=1)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(
                 pop_size=pn,
                 sampling=IntegerRandomSampling(),
@@ -256,9 +275,13 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 mutation=PolynomialMutation(repair=RoundingRepair()),
                 eliminate_duplicates=False,
             )
-            return float(-minimize(SumProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(SumProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -276,7 +299,7 @@ def run_sum_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"Integer Sum ({SUM_GENES} ints in [{SUM_LOW}, {SUM_HIGH}) | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -299,7 +322,8 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
     mc = GAConfig(
         n_pop=n_pop, n_gen=n_gen, n_breed=n_pop // 2, n_mutate=n_pop // 2, n_compound=1
     )
-    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    mc_s = _seeded(mc, runs)
+    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0)
     w_list = KP_WEIGHTS.tolist()
     v_list = KP_VALUES.tolist()
 
@@ -313,13 +337,13 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
         arr = np.asarray(pop, dtype=float)
         wts = arr @ KP_WEIGHTS
         vals = arr @ KP_VALUES
-        return np.where(wts <= KP_CAP, vals, KP_CAP - wts).tolist()
+        return np.where(wts <= KP_CAP, vals, KP_CAP - wts)
 
     def _gars_cap():
         cap = make_knapsack_scorer_capsule(w_list, v_list, KP_CAP)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
-            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_capsule=cap).best_score,
             runs,
         )
 
@@ -329,21 +353,21 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
         expr = when(wt <= KP_CAP).then(val).otherwise(KP_CAP - wt)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_expr=expr),
-            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_expr=expr).best_score,
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_kp_batch),
-            lambda: GA(slots, mc).fit(fitness_batch=_kp_batch).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_batch=_kp_batch).best_score,
             runs,
         )
 
     def _gars_py():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness=_kp_single),
-            lambda: GA(slots, mc).fit(fitness=_kp_single).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness=_kp_single).best_score,
             runs,
         )
 
@@ -382,7 +406,7 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pygad():
         import pygad
@@ -405,7 +429,7 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -425,7 +449,7 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 vals = arr @ KP_VALUES
                 out["F"] = -np.where(wts <= KP_CAP, vals, KP_CAP - wts)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(
                 pop_size=pn,
                 sampling=BinaryRandomSampling(),
@@ -433,9 +457,13 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 mutation=BitflipMutation(),
                 eliminate_duplicates=False,
             )
-            return float(-minimize(KpProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(KpProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -449,7 +477,7 @@ def run_knapsack_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"0/1 Knapsack ({KP_ITEMS} items, cap={int(KP_CAP)} | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -477,9 +505,12 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
         n_compound=1,
         unique=True,
     )
+    mc_s = _seeded(mc, runs)
     w_mc = GAConfig(
-        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True, seed=0
     )
+    iu0, iu1 = np.triu_indices(NQ_N, k=1)
+    col_diff = iu1 - iu0
 
     def _nq_single(ind):
         conflicts = 0
@@ -491,20 +522,16 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
 
     def _nq_batch(pop):
         arr = np.asarray(pop, dtype=int)
-        cols = np.arange(NQ_N)
-        d1 = arr - cols
-        d2 = arr + cols
-        scores = []
-        for r in range(arr.shape[0]):
-            c = (NQ_N - len(np.unique(d1[r]))) + (NQ_N - len(np.unique(d2[r])))
-            scores.append(float(-c))
-        return scores
+        conflicts = (np.abs(arr[:, iu0] - arr[:, iu1]) == col_diff).sum(
+            axis=1, dtype=float
+        )
+        return -conflicts
 
     def _gars_cap():
         cap = make_nqueens_scorer_capsule()
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
-            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_capsule=cap).best_score,
             runs,
         )
 
@@ -512,21 +539,21 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
         expr = -((pair.gi - pair.gj).abs() == (pair.j - pair.i)).pairwise_sum()
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_expr=expr),
-            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_expr=expr).best_score,
             runs,
         )
 
     def _gars_py():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness=_nq_single),
-            lambda: GA(slots, mc).fit(fitness=_nq_single).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness=_nq_single).best_score,
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_nq_batch),
-            lambda: GA(slots, mc).fit(fitness_batch=_nq_batch).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_batch=_nq_batch).best_score,
             runs,
         )
 
@@ -565,7 +592,7 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -582,7 +609,7 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_nq_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(
                 pop_size=pn,
                 sampling=PermutationRandomSampling(),
@@ -590,9 +617,13 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 mutation=InversionMutation(),
                 eliminate_duplicates=False,
             )
-            return float(-minimize(NqProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(NqProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -606,15 +637,15 @@ def run_nqueens_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"N-Queens (N={NQ_N}, unique=True, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
         [
             ("gars (capsule)", _gars_cap),
             ("gars (expr)", _gars_expr),
-            ("gars (python)", _gars_py),
             ("gars (batch)", _gars_batch),
+            ("gars (python)", _gars_py),
             ("radiate", _radiate),
             ("deap", _deap),
             ("pymoo", _pymoo),
@@ -627,10 +658,12 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
     mc = GAConfig(
         n_pop=n_pop, n_gen=n_gen, n_breed=n_pop // 2, n_mutate=n_pop // 2, n_compound=1
     )
-    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    mc_s = _seeded(mc, runs)
+    w_mc = GAConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0)
     w_lists = MKP_WEIGHTS.tolist()
     v_list = MKP_VALUES.tolist()
     caps = MKP_CAPS
+    caps_arr = np.asarray(caps, dtype=float)
 
     def _mkp_single(ind):
         excess = 0.0
@@ -646,14 +679,14 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
         arr = np.asarray(pop, dtype=float)
         wts = arr @ MKP_WEIGHTS.T
         vals = arr @ MKP_VALUES
-        excess = np.maximum(wts - np.asarray(caps), 0.0).sum(axis=1)
-        return np.where(excess == 0.0, vals, -excess).tolist()
+        excess = np.maximum(wts - caps_arr, 0.0).sum(axis=1)
+        return np.where(excess == 0.0, vals, -excess)
 
     def _gars_cap():
         cap = make_mkp_scorer_capsule(w_lists, v_list, caps)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
-            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_capsule=cap).best_score,
             runs,
         )
 
@@ -672,21 +705,21 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
         )
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_expr=expr),
-            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_expr=expr).best_score,
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_mkp_batch),
-            lambda: GA(slots, mc).fit(fitness_batch=_mkp_batch).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_batch=_mkp_batch).best_score,
             runs,
         )
 
     def _gars_py():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness=_mkp_single),
-            lambda: GA(slots, mc).fit(fitness=_mkp_single).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness=_mkp_single).best_score,
             runs,
         )
 
@@ -725,7 +758,7 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pygad():
         import pygad
@@ -744,7 +777,7 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
             inst.run()
             return float(inst.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -761,7 +794,7 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_mkp_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(
                 pop_size=pn,
                 sampling=BinaryRandomSampling(),
@@ -769,9 +802,13 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 mutation=BitflipMutation(),
                 eliminate_duplicates=False,
             )
-            return float(-minimize(MkpProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(MkpProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -785,7 +822,7 @@ def run_mkp_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"Multi-dim Knapsack ({MKP_ITEMS} items, 3 constraints | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -812,8 +849,9 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
         n_compound=1,
         unique=True,
     )
+    mc_s = _seeded(mc, runs)
     w_mc = GAConfig(
-        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True, seed=0
     )
     dist_list = TSP_DIST.tolist()
 
@@ -826,13 +864,13 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
     def _tsp_batch(pop):
         arr = np.asarray(pop, dtype=int)
         nxt = np.roll(arr, -1, axis=1)
-        return (-TSP_DIST[arr, nxt].sum(axis=1)).tolist()
+        return -TSP_DIST[arr, nxt].sum(axis=1)
 
     def _gars_cap():
         cap = make_tsp_scorer_capsule(dist_list)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
-            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_capsule=cap).best_score,
             runs,
         )
 
@@ -840,21 +878,21 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
         expr = -genes.tour_lookup(dist_list)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_expr=expr),
-            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_expr=expr).best_score,
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_tsp_batch),
-            lambda: GA(slots, mc).fit(fitness_batch=_tsp_batch).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_batch=_tsp_batch).best_score,
             runs,
         )
 
     def _gars_py():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness=_tsp_single),
-            lambda: GA(slots, mc).fit(fitness=_tsp_single).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness=_tsp_single).best_score,
             runs,
         )
 
@@ -893,7 +931,7 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -910,7 +948,7 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_tsp_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(
                 pop_size=pn,
                 sampling=PermutationRandomSampling(),
@@ -918,9 +956,13 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 mutation=InversionMutation(),
                 eliminate_duplicates=False,
             )
-            return float(-minimize(TspProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(TspProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -934,7 +976,7 @@ def run_tsp_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"TSP (N={TSP_N} cities, unique=True | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -961,8 +1003,9 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
         n_compound=1,
         unique=True,
     )
+    mc_s = _seeded(mc, runs)
     w_mc = GAConfig(
-        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, unique=True, seed=0
     )
     sal_list = FAN_SALARIES.tolist()
     fpts_list = FAN_FPTS.tolist()
@@ -980,16 +1023,15 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
         sal = FAN_SALARIES[arr].sum(axis=1)
         pts = FAN_FPTS[arr].sum(axis=1)
         scores = np.where(sal <= FAN_CAP, pts, FAN_CAP - sal)
-        for r in range(arr.shape[0]):
-            if len(set(arr[r].tolist())) < n_slots:
-                scores[r] = -1e6
-        return scores.tolist()
+        s_arr = np.sort(arr, axis=1)
+        has_dup = (s_arr[:, 1:] == s_arr[:, :-1]).any(axis=1)
+        return np.where(has_dup, -1e6, scores)
 
     def _gars_cap():
         cap = make_fantasy_scorer_capsule(sal_list, fpts_list, FAN_CAP)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_capsule=cap),
-            lambda: GA(slots, mc).fit(fitness_capsule=cap).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_capsule=cap).best_score,
             runs,
         )
 
@@ -999,21 +1041,21 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
         expr = when(sal <= FAN_CAP).then(pts).otherwise(FAN_CAP - sal)
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_expr=expr),
-            lambda: GA(slots, mc).fit(fitness_expr=expr).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_expr=expr).best_score,
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness_batch=_fan_batch),
-            lambda: GA(slots, mc).fit(fitness_batch=_fan_batch).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness_batch=_fan_batch).best_score,
             runs,
         )
 
     def _gars_py():
         return _bench_loop(
             lambda: GA(slots, w_mc).fit(fitness=_fan_single),
-            lambda: GA(slots, mc).fit(fitness=_fan_single).best_score,
+            lambda s: GA(slots, mc_s[s]).fit(fitness=_fan_single).best_score,
             runs,
         )
 
@@ -1064,7 +1106,7 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pygad():
         import pygad
@@ -1083,7 +1125,7 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -1107,7 +1149,7 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 ]
                 out["F"] = -np.asarray(_fan_batch(mapped), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(
                 pop_size=pn,
                 sampling=IntegerRandomSampling(),
@@ -1115,9 +1157,13 @@ def run_fantasy_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 mutation=PolynomialMutation(repair=RoundingRepair()),
                 eliminate_duplicates=False,
             )
-            return float(-minimize(FanProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(FanProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     _print_table(
         f"Fantasy NBA Lineup (60 players, 8 slots, unique=True | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -1145,12 +1191,15 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation_sigma=0.05,
     )
-    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    rc_s = _seeded(rc, runs)
+    w_rc = ContinuousConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0
+    )
 
     def _rastrigin_batch(pop):
         arr = np.asarray(pop, dtype=float)
         vals = 10.0 * n_dim + np.sum(arr**2 - 10.0 * np.cos(2.0 * np.pi * arr), axis=1)
-        return (-vals).tolist()
+        return -vals
 
     def _gars_expr():
         rast_expr = (
@@ -1162,15 +1211,19 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
         )
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit(fitness_expr=rast_expr),
-            lambda: ContinuousGA(bounds, rc).fit(fitness_expr=rast_expr).best_score,
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s]).fit(fitness_expr=rast_expr).best_score
+            ),
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit(fitness_batch=_rastrigin_batch),
-            lambda: (
-                ContinuousGA(bounds, rc).fit(fitness_batch=_rastrigin_batch).best_score
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
+                .fit(fitness_batch=_rastrigin_batch)
+                .best_score
             ),
             runs,
         )
@@ -1179,7 +1232,10 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
         pso_cfg = ContinuousConfig(
             n_pop=n_pop, n_gen=n_gen, n_compound=1, algorithm="pso"
         )
-        w_pso = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="pso")
+        pso_s = _seeded(pso_cfg, runs)
+        w_pso = ContinuousConfig(
+            n_pop=20, n_gen=2, n_compound=1, algorithm="pso", seed=0
+        )
         rast_expr = (
             -sum(
                 (genes[i] ** 2 - 10.0 * Cos(2.0 * math.pi * genes[i]))
@@ -1189,8 +1245,8 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
         )
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_pso).fit(fitness_expr=rast_expr),
-            lambda: (
-                ContinuousGA(bounds, pso_cfg).fit(fitness_expr=rast_expr).best_score
+            lambda s: (
+                ContinuousGA(bounds, pso_s[s]).fit(fitness_expr=rast_expr).best_score
             ),
             runs,
         )
@@ -1203,7 +1259,10 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
             mutation_sigma=0.3,
             algorithm="cmaes",
         )
-        w_cma = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="cmaes")
+        cma_s = _seeded(cma_cfg, runs)
+        w_cma = ContinuousConfig(
+            n_pop=20, n_gen=2, n_compound=1, algorithm="cmaes", seed=0
+        )
         rast_expr = (
             -sum(
                 (genes[i] ** 2 - 10.0 * Cos(2.0 * math.pi * genes[i]))
@@ -1213,8 +1272,8 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
         )
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_cma).fit(fitness_expr=rast_expr),
-            lambda: (
-                ContinuousGA(bounds, cma_cfg).fit(fitness_expr=rast_expr).best_score
+            lambda s: (
+                ContinuousGA(bounds, cma_s[s]).fit(fitness_expr=rast_expr).best_score
             ),
             runs,
         )
@@ -1256,7 +1315,7 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -1270,11 +1329,15 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_rastrigin_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(pop_size=pn, eliminate_duplicates=False)
-            return float(-minimize(RastProb(), algo, ("n_gen", gn), verbose=False).F[0])
+            return float(
+                -minimize(RastProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
+            )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -1297,7 +1360,7 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pygad():
         import pygad
@@ -1318,7 +1381,7 @@ def run_rastrigin_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"10D Rastrigin (continuous, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -1346,14 +1409,15 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation_sigma=0.05,
     )
-    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10)
+    rc_s = _seeded(rc, runs)
+    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, seed=0)
 
     def _zdt1_batch(pop):
         arr = np.asarray(pop, dtype=float)
         f1 = arr[:, 0]
         g = 1.0 + 9.0 * np.mean(arr[:, 1:], axis=1)
         f2 = g * (1.0 - np.sqrt(f1 / g))
-        return np.column_stack([-f1, -f2]).tolist()
+        return np.column_stack([-f1, -f2])
 
     def _gars_expr():
         f1 = genes[0]
@@ -1362,8 +1426,8 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
         zdt1_expr = [-f1, -f2]
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit_multi(objectives_expr=zdt1_expr),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit_multi(objectives_expr=zdt1_expr)
                 .hypervolume([-1.1, -1.1])
             ),
@@ -1373,8 +1437,8 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
     def _gars_batch():
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit_multi(objectives_batch=_zdt1_batch),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit_multi(objectives_batch=_zdt1_batch)
                 .hypervolume([-1.1, -1.1])
             ),
@@ -1390,8 +1454,8 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit_multi(
                 objectives_expr=zdt1_expr, algorithm="moead"
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit_multi(objectives_expr=zdt1_expr, algorithm="moead")
                 .hypervolume([-1.1, -1.1])
             ),
@@ -1408,7 +1472,7 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
         tb.register("attr", random.uniform, 0.0, 1.0)
         tb.register("ind", tools.initRepeat, creator.ZdtInd, tb.attr, n_dim)
         tb.register("pop", tools.initRepeat, list, tb.ind)
-        tb.register("eval", lambda ind: tuple(_zdt1_batch([ind])[0]))
+        tb.register("eval", lambda ind: tuple(_zdt1_batch([ind])[0].tolist()))
         tb.register("mate", tools.cxSimulatedBinaryBounded, low=0.0, up=1.0, eta=15.0)
         tb.register(
             "mut",
@@ -1447,7 +1511,7 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 ranks=[0] * len(front),
             ).hypervolume([-1.1, -1.1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.moo.nsga2 import NSGA2
@@ -1461,9 +1525,9 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_zdt1_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = NSGA2(pop_size=pn, eliminate_duplicates=False)
-            res = minimize(Zdt1Prob(), algo, ("n_gen", gn), verbose=False)
+            res = minimize(Zdt1Prob(), algo, ("n_gen", gn), seed=s, verbose=False)
             return ParetoResult(
                 population=res.X.tolist(),
                 objectives=res.F.tolist(),
@@ -1471,7 +1535,9 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 minimize=True,
             ).hypervolume([1.1, 1.1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _pymoo_moead():
         from pymoo.algorithms.moo.moead import MOEAD
@@ -1486,12 +1552,12 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_zdt1_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             ref_dirs = get_reference_directions(
                 "uniform", 2, n_partitions=max(1, pn - 1)
             )
             algo = MOEAD(ref_dirs)
-            res = minimize(Zdt1Prob(), algo, ("n_gen", gn), verbose=False)
+            res = minimize(Zdt1Prob(), algo, ("n_gen", gn), seed=s, verbose=False)
             return ParetoResult(
                 population=res.X.tolist(),
                 objectives=res.F.tolist(),
@@ -1499,7 +1565,9 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 minimize=True,
             ).hypervolume([1.1, 1.1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -1526,7 +1594,7 @@ def run_zdt1_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 ranks=[0] * len(objs),
             ).hypervolume([-1.1, -1.1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"10D ZDT1 NSGA-II (Avg Score = Hypervolume ref=[1.1, 1.1] | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -1554,15 +1622,18 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation_sigma=0.05,
     )
-    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    rc_s = _seeded(rc, runs)
+    w_rc = ContinuousConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0
+    )
 
     def _fit_batch(pop):
         arr = np.asarray(pop, dtype=float)
-        return arr.sum(axis=1).tolist()
+        return arr.sum(axis=1)
 
     def _con_batch(pop):
         arr = np.asarray(pop, dtype=float)
-        return ((np.sum(arr**2, axis=1) - 1.0)[:, None]).tolist()
+        return (np.sum(arr**2, axis=1) - 1.0)[:, None]
 
     def _gars_expr():
         fit_e = genes.sum()
@@ -1571,8 +1642,8 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit(
                 fitness_expr=fit_e, constraints_expr=con_e
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit(fitness_expr=fit_e, constraints_expr=con_e)
                 .best_score
             ),
@@ -1584,8 +1655,8 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit(
                 fitness_batch=_fit_batch, constraints_batch=_con_batch
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit(fitness_batch=_fit_batch, constraints_batch=_con_batch)
                 .best_score
             ),
@@ -1641,7 +1712,7 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
             pool = feas or pop
             return max(i.fitness.values[0] for i in pool)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -1656,12 +1727,14 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 out["F"] = -np.sum(x, axis=1)
                 out["G"] = np.sum(x**2, axis=1) - 1.0
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(pop_size=pn, eliminate_duplicates=False)
-            res = minimize(ConProb(), algo, ("n_gen", gn), verbose=False)
+            res = minimize(ConProb(), algo, ("n_gen", gn), seed=s, verbose=False)
             return float(-res.F[0]) if res.F is not None else 0.0
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _radiate():
         import radiate as rd
@@ -1679,7 +1752,7 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pygad():
         import pygad
@@ -1702,7 +1775,7 @@ def run_constrained_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"10D Unit-Ball Constrained (optimal={math.sqrt(n_dim):.2f} | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -1728,7 +1801,8 @@ def run_mixed_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation_sigma=0.05,
     )
-    w_mc = MixedConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    mc_s = _seeded(mc, runs)
+    w_mc = MixedConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0)
 
     def _fit_batch(pop):
         return [r[0] * 4.0 + r[1] * 2.5 + r[2] * 1.5 + r[3] * 3.0 for r in pop]
@@ -1743,8 +1817,8 @@ def run_mixed_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: MixedGA(variables, w_mc).fit(
                 fitness_expr=fit_e, constraints_expr=con_e
             ),
-            lambda: (
-                MixedGA(variables, mc)
+            lambda s: (
+                MixedGA(variables, mc_s[s])
                 .fit(fitness_expr=fit_e, constraints_expr=con_e)
                 .best_score
             ),
@@ -1756,8 +1830,8 @@ def run_mixed_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: MixedGA(variables, w_mc).fit(
                 fitness_batch=_fit_batch, constraints_batch=_con_batch
             ),
-            lambda: (
-                MixedGA(variables, mc)
+            lambda s: (
+                MixedGA(variables, mc_s[s])
                 .fit(fitness_batch=_fit_batch, constraints_batch=_con_batch)
                 .best_score
             ),
@@ -1786,12 +1860,14 @@ def run_mixed_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 )
                 out["G"] = x["x1"] * 1.8 + x["x2"] * 0.9 + x["x3"] * 1.5 - 12.0
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = MixedVariableGA(pop_size=pn)
-            res = minimize(MixedProb(), algo, ("n_gen", gn), verbose=False)
+            res = minimize(MixedProb(), algo, ("n_gen", gn), seed=s, verbose=False)
             return float(-res.F[0]) if res.F is not None else 0.0
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _pygad():
         import pygad
@@ -1820,7 +1896,7 @@ def run_mixed_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"Mixed-Variable Constrained (n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -1845,7 +1921,10 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation="polynomial",
     )
-    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    rc_s = _seeded(rc, runs)
+    w_rc = ContinuousConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0
+    )
 
     def _rosen_batch(pop):
         arr = np.asarray(pop, dtype=float)
@@ -1853,7 +1932,7 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
             100.0 * (arr[:, 1:] - arr[:, :-1] ** 2) ** 2 + (1.0 - arr[:, :-1]) ** 2,
             axis=1,
         )
-        return (-vals).tolist()
+        return -vals
 
     def _gars_expr():
         rosen_expr = -sum(
@@ -1862,14 +1941,18 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
         )
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit(fitness_expr=rosen_expr),
-            lambda: ContinuousGA(bounds, rc).fit(fitness_expr=rosen_expr).best_score,
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s]).fit(fitness_expr=rosen_expr).best_score
+            ),
             runs,
         )
 
     def _gars_batch():
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit(fitness_batch=_rosen_batch),
-            lambda: ContinuousGA(bounds, rc).fit(fitness_batch=_rosen_batch).best_score,
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s]).fit(fitness_batch=_rosen_batch).best_score
+            ),
             runs,
         )
 
@@ -1877,15 +1960,18 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
         pso_cfg = ContinuousConfig(
             n_pop=n_pop, n_gen=n_gen, n_compound=1, algorithm="pso"
         )
-        w_pso = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="pso")
+        pso_s = _seeded(pso_cfg, runs)
+        w_pso = ContinuousConfig(
+            n_pop=20, n_gen=2, n_compound=1, algorithm="pso", seed=0
+        )
         rosen_expr = -sum(
             100.0 * (genes[i + 1] - genes[i] ** 2) ** 2 + (1.0 - genes[i]) ** 2
             for i in range(n_dim - 1)
         )
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_pso).fit(fitness_expr=rosen_expr),
-            lambda: (
-                ContinuousGA(bounds, pso_cfg).fit(fitness_expr=rosen_expr).best_score
+            lambda s: (
+                ContinuousGA(bounds, pso_s[s]).fit(fitness_expr=rosen_expr).best_score
             ),
             runs,
         )
@@ -1898,15 +1984,18 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
             mutation_sigma=0.2,
             algorithm="cmaes",
         )
-        w_cma = ContinuousConfig(n_pop=20, n_gen=2, n_compound=1, algorithm="cmaes")
+        cma_s = _seeded(cma_cfg, runs)
+        w_cma = ContinuousConfig(
+            n_pop=20, n_gen=2, n_compound=1, algorithm="cmaes", seed=0
+        )
         rosen_expr = -sum(
             100.0 * (genes[i + 1] - genes[i] ** 2) ** 2 + (1.0 - genes[i]) ** 2
             for i in range(n_dim - 1)
         )
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_cma).fit(fitness_expr=rosen_expr),
-            lambda: (
-                ContinuousGA(bounds, cma_cfg).fit(fitness_expr=rosen_expr).best_score
+            lambda s: (
+                ContinuousGA(bounds, cma_s[s]).fit(fitness_expr=rosen_expr).best_score
             ),
             runs,
         )
@@ -1931,7 +2020,7 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _deap():
         from deap import base, creator, tools
@@ -1975,7 +2064,7 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 pop[:] = off
             return max(i.fitness.values[0] for i in pop)
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -1989,13 +2078,15 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
             def _evaluate(self, x, out, *args, **kwargs):
                 out["F"] = -np.asarray(_rosen_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(pop_size=pn, eliminate_duplicates=False)
             return float(
-                -minimize(RosenProb(), algo, ("n_gen", gn), verbose=False).F[0]
+                -minimize(RosenProb(), algo, ("n_gen", gn), seed=s, verbose=False).F[0]
             )
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _pygad():
         import pygad
@@ -2018,7 +2109,7 @@ def run_rosenbrock_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"10D Rosenbrock (continuous, optimal=0 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -2046,12 +2137,15 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation="polynomial",
     )
-    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    rc_s = _seeded(rc, runs)
+    w_rc = ContinuousConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0
+    )
 
     def _spring_fit_batch(pop):
         arr = np.asarray(pop, dtype=float)
         d, cap_d, n_c = arr[:, 0], arr[:, 1], arr[:, 2]
-        return (-((n_c + 2.0) * cap_d * (d**2))).tolist()
+        return -((n_c + 2.0) * cap_d * (d**2))
 
     def _spring_con_batch(pop):
         arr = np.asarray(pop, dtype=float)
@@ -2064,27 +2158,31 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
         )
         g3 = 1.0 - (140.45 * d) / ((cap_d**2) * n_c)
         g4 = (cap_d + d) / 1.5 - 1.0
-        return np.column_stack([g1, g2, g3, g4]).tolist()
+        return np.column_stack([g1, g2, g3, g4])
 
     def _spring_eval_batch(pop):
         arr = np.asarray(pop, dtype=float)
         d, cap_d, n_c = arr[:, 0], arr[:, 1], arr[:, 2]
-        scores = (-((n_c + 2.0) * cap_d * (d**2))).tolist()
-        g1 = 1.0 - ((cap_d**3) * n_c) / (71785.0 * (d**4))
+        d2 = d * d
+        d3 = d2 * d
+        d4 = d2 * d2
+        cd2 = cap_d * cap_d
+        scores = -((n_c + 2.0) * cap_d * d2)
+        g1 = 1.0 - (cd2 * cap_d * n_c) / (71785.0 * d4)
         g2 = (
-            (4.0 * (cap_d**2) - d * cap_d) / (12566.0 * (cap_d * (d**3) - (d**4)))
-            + 1.0 / (5108.0 * (d**2))
+            (4.0 * cd2 - d * cap_d) / (12566.0 * (cap_d * d3 - d4))
+            + 1.0 / (5108.0 * d2)
             - 1.0
         )
-        g3 = 1.0 - (140.45 * d) / ((cap_d**2) * n_c)
+        g3 = 1.0 - (140.45 * d) / (cd2 * n_c)
         g4 = (cap_d + d) / 1.5 - 1.0
-        return scores, np.column_stack([g1, g2, g3, g4]).tolist()
+        return scores, np.column_stack([g1, g2, g3, g4])
 
     def _gars_eval_batch():
         return _bench_loop(
             lambda: ContinuousGA(bounds, w_rc).fit(evaluate_batch=_spring_eval_batch),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit(evaluate_batch=_spring_eval_batch)
                 .best_score
             ),
@@ -2106,8 +2204,8 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit(
                 fitness_expr=fit_e, constraints_expr=con_e
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit(fitness_expr=fit_e, constraints_expr=con_e)
                 .best_score
             ),
@@ -2119,8 +2217,8 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit(
                 fitness_batch=_spring_fit_batch, constraints_batch=_spring_con_batch
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit(
                     fitness_batch=_spring_fit_batch,
                     constraints_batch=_spring_con_batch,
@@ -2133,22 +2231,23 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
     def _radiate():
         import radiate as rd
 
-        def _spring_single(ind):
-            f = _spring_fit_batch([ind])[0]
+        def _spring_single(u):
+            ind = [0.05 + u[0] * 1.95, 0.25 + u[1] * 1.05, 2.0 + u[2] * 13.0]
+            f = float(_spring_fit_batch([ind])[0])
             gs = _spring_con_batch([ind])[0]
-            viol = sum(max(0.0, g) for g in gs)
-            return float(f) if viol <= 0.0 else -1e6 - viol
+            viol = sum(max(0.0, float(g)) for g in gs)
+            return f if viol <= 0.0 else -1e6 - viol
 
         def _once(pn, gn):
             eng = (
-                rd.Engine.float(3, init_range=(0.05, 2.0), bounds=(0.05, 15.0))
+                rd.Engine.float(3, init_range=(0.0, 1.0), bounds=(0.0, 1.0))
                 .fitness(_spring_single)
                 .size(pn)
                 .limit(rd.Limit.generations(gn))
             )
             return float(eng.run().score[0])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     def _pymoo():
         from pymoo.algorithms.soo.nonconvex.ga import GA as PymooGA
@@ -2169,21 +2268,23 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 out["F"] = -np.asarray(_spring_fit_batch(x), dtype=float)
                 out["G"] = np.asarray(_spring_con_batch(x), dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = PymooGA(pop_size=pn, eliminate_duplicates=False)
-            res = minimize(SpringProb(), algo, ("n_gen", gn), verbose=False)
+            res = minimize(SpringProb(), algo, ("n_gen", gn), seed=s, verbose=False)
             return float(-res.F[0]) if res.F is not None else -1.0
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _pygad():
         import pygad
 
         def _fit(_g, sol, _idx):
-            f = _spring_fit_batch([sol])[0]
+            f = float(_spring_fit_batch([sol])[0])
             gs = _spring_con_batch([sol])[0]
-            viol = sum(max(0.0, g_val) for g_val in gs)
-            return float(f) if viol <= 0.0 else -1e6 - viol
+            viol = sum(max(0.0, float(g_val)) for g_val in gs)
+            return f if viol <= 0.0 else -1e6 - viol
 
         def _once(pn, gn):
             g = pygad.GA(
@@ -2203,7 +2304,7 @@ def run_spring_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"Tension/Compression Spring (3D, 4 constraints | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -2229,7 +2330,8 @@ def run_pressure_vessel_suite(n_pop: int, n_gen: int, runs: int) -> None:
         crossover="sbx",
         mutation="polynomial",
     )
-    w_mc = MixedConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1)
+    mc_s = _seeded(mc, runs)
+    w_mc = MixedConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, n_compound=1, seed=0)
 
     def _pv_fit_batch(pop):
         out = []
@@ -2275,8 +2377,8 @@ def run_pressure_vessel_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: MixedGA(variables, w_mc).fit(
                 fitness_expr=fit_e, constraints_expr=con_e
             ),
-            lambda: (
-                MixedGA(variables, mc)
+            lambda s: (
+                MixedGA(variables, mc_s[s])
                 .fit(fitness_expr=fit_e, constraints_expr=con_e)
                 .best_score
             ),
@@ -2288,8 +2390,8 @@ def run_pressure_vessel_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: MixedGA(variables, w_mc).fit(
                 fitness_batch=_pv_fit_batch, constraints_batch=_pv_con_batch
             ),
-            lambda: (
-                MixedGA(variables, mc)
+            lambda s: (
+                MixedGA(variables, mc_s[s])
                 .fit(fitness_batch=_pv_fit_batch, constraints_batch=_pv_con_batch)
                 .best_score
             ),
@@ -2317,12 +2419,14 @@ def run_pressure_vessel_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 out["F"] = -_pv_fit_batch([row])[0]
                 out["G"] = np.asarray(_pv_con_batch([row])[0], dtype=float)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = MixedVariableGA(pop_size=pn)
-            res = minimize(PvProb(), algo, ("n_gen", gn), verbose=False)
+            res = minimize(PvProb(), algo, ("n_gen", gn), seed=s, verbose=False)
             return float(-res.F[0]) if res.F is not None else -1e9
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     def _pygad():
         import pygad
@@ -2352,7 +2456,7 @@ def run_pressure_vessel_suite(n_pop: int, n_gen: int, runs: int) -> None:
             g.run()
             return float(g.best_solution()[1])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(lambda: _once(20, 2), lambda _s: _once(n_pop, n_gen), runs)
 
     _print_table(
         f"Pressure Vessel (Mixed 4D, 3 constraints | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -2377,7 +2481,10 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
         mutation="polynomial",
         minimize=True,
     )
-    w_rc = ContinuousConfig(n_pop=20, n_gen=2, n_breed=10, n_mutate=10, minimize=True)
+    rc_s = _seeded(rc, runs)
+    w_rc = ContinuousConfig(
+        n_pop=20, n_gen=2, n_breed=10, n_mutate=10, minimize=True, seed=0
+    )
 
     def _dtlz2_batch(pop):
         arr = np.asarray(pop, dtype=float)
@@ -2390,7 +2497,7 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
             if m > 0:
                 val = val * np.sin(0.5 * math.pi * arr[:, n_obj - 1 - m])
             cols.append(val)
-        return np.column_stack(cols).tolist()
+        return np.column_stack(cols)
 
     def _gars_expr():
         g_e = sum((genes[i] - 0.5) ** 2 for i in range(n_obj - 1, n_var))
@@ -2406,8 +2513,8 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit_multi(
                 objectives_expr=objs, algorithm="nsga3", n_partitions=6
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit_multi(objectives_expr=objs, algorithm="nsga3", n_partitions=6)
                 .hypervolume([1.2, 1.2, 1.2, 1.2])
             ),
@@ -2419,8 +2526,8 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
             lambda: ContinuousGA(bounds, w_rc).fit_multi(
                 objectives_batch=_dtlz2_batch, algorithm="nsga3", n_partitions=6
             ),
-            lambda: (
-                ContinuousGA(bounds, rc)
+            lambda s: (
+                ContinuousGA(bounds, rc_s[s])
                 .fit_multi(
                     objectives_batch=_dtlz2_batch,
                     algorithm="nsga3",
@@ -2440,9 +2547,9 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
         prob = get_problem("dtlz2", n_var=n_var, n_obj=n_obj)
         ref_dirs = get_reference_directions("das-dennis", n_obj, n_partitions=6)
 
-        def _once(pn, gn):
+        def _once(pn, gn, s):
             algo = NSGA3(ref_dirs=ref_dirs, pop_size=max(pn, len(ref_dirs)))
-            res = minimize(prob, algo, ("n_gen", gn), verbose=False)
+            res = minimize(prob, algo, ("n_gen", gn), seed=s, verbose=False)
             return ParetoResult(
                 population=res.X.tolist(),
                 objectives=res.F.tolist(),
@@ -2450,7 +2557,9 @@ def run_dtlz2_suite(n_pop: int, n_gen: int, runs: int) -> None:
                 minimize=True,
             ).hypervolume([1.2, 1.2, 1.2, 1.2])
 
-        return _bench_loop(lambda: _once(20, 2), lambda: _once(n_pop, n_gen), runs)
+        return _bench_loop(
+            lambda: _once(20, 2, 0), lambda s: _once(n_pop, n_gen, s), runs
+        )
 
     _print_table(
         f"4-Obj DTLZ2 NSGA-III (Avg Score = Hypervolume ref=1.2 | n_pop={n_pop}, n_gen={n_gen}, runs={runs})",
@@ -2510,12 +2619,13 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 minimize=True,
                 max_evals=max_evals,
             )
+            cfg_s = _seeded(cfg, runs)
             w = ContinuousConfig(
-                n_pop=20, n_gen=2, n_breed=10, n_mutate=10, minimize=True
+                n_pop=20, n_gen=2, n_breed=10, n_mutate=10, minimize=True, seed=0
             )
             return _bench_loop(
                 lambda: ContinuousGA(b, w).fit(fitness_expr=e),
-                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                lambda s: ContinuousGA(b, cfg_s[s]).fit(fitness_expr=e).best_score,
                 runs,
             )
 
@@ -2528,10 +2638,13 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 minimize=True,
                 max_evals=max_evals,
             )
-            w = ContinuousConfig(n_pop=20, n_gen=2, algorithm="pso", minimize=True)
+            cfg_s = _seeded(cfg, runs)
+            w = ContinuousConfig(
+                n_pop=20, n_gen=2, algorithm="pso", minimize=True, seed=0
+            )
             return _bench_loop(
                 lambda: ContinuousGA(b, w).fit(fitness_expr=e),
-                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                lambda s: ContinuousGA(b, cfg_s[s]).fit(fitness_expr=e).best_score,
                 runs,
             )
 
@@ -2545,12 +2658,18 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 minimize=True,
                 max_evals=max_evals,
             )
+            cfg_s = _seeded(cfg, runs)
             w = ContinuousConfig(
-                n_pop=20, n_gen=2, algorithm="pso", pso_topology="lbest", minimize=True
+                n_pop=20,
+                n_gen=2,
+                algorithm="pso",
+                pso_topology="lbest",
+                minimize=True,
+                seed=0,
             )
             return _bench_loop(
                 lambda: ContinuousGA(b, w).fit(fitness_expr=e),
-                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                lambda s: ContinuousGA(b, cfg_s[s]).fit(fitness_expr=e).best_score,
                 runs,
             )
 
@@ -2564,10 +2683,13 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 minimize=True,
                 max_evals=max_evals,
             )
-            w = ContinuousConfig(n_pop=10, n_gen=2, algorithm="cmaes", minimize=True)
+            cfg_s = _seeded(cfg, runs)
+            w = ContinuousConfig(
+                n_pop=10, n_gen=2, algorithm="cmaes", minimize=True, seed=0
+            )
             return _bench_loop(
                 lambda: ContinuousGA(b, w).fit(fitness_expr=e),
-                lambda: ContinuousGA(b, cfg).fit(fitness_expr=e).best_score,
+                lambda s: ContinuousGA(b, cfg_s[s]).fit(fitness_expr=e).best_score,
                 runs,
             )
 
@@ -2586,14 +2708,14 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 def _evaluate(self, x, out, *args, **kwargs):
                     out["F"] = fn(x)
 
-            def _once(pn, ev):
+            def _once(pn, ev, s):
                 res = minimize(
-                    Prob(), PymooGA(pop_size=pn), ("n_eval", ev), verbose=False
+                    Prob(), PymooGA(pop_size=pn), ("n_eval", ev), seed=s, verbose=False
                 )
                 return float(res.F[0])
 
             return _bench_loop(
-                lambda: _once(20, 40), lambda: _once(200, max_evals), runs
+                lambda: _once(20, 40, 0), lambda s: _once(200, max_evals, s), runs
             )
 
         def _pymoo_cmaes(b=bounds, fn=batch_fn):
@@ -2611,11 +2733,15 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
                 def _evaluate(self, x, out, *args, **kwargs):
                     out["F"] = fn(x)
 
-            def _once(ev):
-                res = minimize(Prob(), CMAES(restarts=5), ("n_eval", ev), verbose=False)
+            def _once(ev, s):
+                res = minimize(
+                    Prob(), CMAES(restarts=5), ("n_eval", ev), seed=s, verbose=False
+                )
                 return float(res.F[0])
 
-            return _bench_loop(lambda: _once(40), lambda: _once(max_evals), runs)
+            return _bench_loop(
+                lambda: _once(40, 0), lambda s: _once(max_evals, s), runs
+            )
 
         _print_table(
             title,

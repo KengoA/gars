@@ -19,14 +19,18 @@ fn make_knapsack_scorer_capsule(
             "weights and values must have same length",
         ));
     }
-    gars_capsule::stateful(py, (weights, values, capacity), |(w, v, cap), ind| {
+    let packed: Vec<[f64; 2]> = weights
+        .into_iter()
+        .zip(values)
+        .map(|(w, v)| [w, v])
+        .collect();
+    gars_capsule::stateful(py, (packed, capacity), |(wv, cap), ind| {
         let mut wt = 0.0;
         let mut val = 0.0;
-        for (j, &g) in ind.iter().enumerate() {
-            if g != 0 {
-                wt += w[j];
-                val += v[j];
-            }
+        for (&g, &[w, v]) in ind.iter().zip(wv.iter()) {
+            let m = if g != 0 { 1.0 } else { 0.0 };
+            wt += m * w;
+            val += m * v;
         }
         if wt <= *cap {
             val
@@ -59,32 +63,68 @@ fn make_mkp_scorer_capsule(
     values: Vec<f64>,
     capacities: Vec<f64>,
 ) -> PyResult<Py<PyCapsule>> {
-    if weights.len() != capacities.len() {
+    let n_constr = capacities.len();
+    if weights.len() != n_constr {
         return Err(PyValueError::new_err(
             "weights and capacities must have same length",
         ));
     }
-    gars_capsule::stateful(py, (weights, values, capacities), |(ws, vs, caps), ind| {
-        let mut val = 0.0;
-        for (j, &g) in ind.iter().enumerate() {
-            if g != 0 {
-                val += vs[j];
+    let n_items = values.len();
+    if weights.iter().any(|r| r.len() != n_items) {
+        return Err(PyValueError::new_err(
+            "each weights row must match values length",
+        ));
+    }
+    if n_constr == 3 {
+        let packed: Vec<[f64; 4]> = (0..n_items)
+            .map(|j| [values[j], weights[0][j], weights[1][j], weights[2][j]])
+            .collect();
+        let caps = [capacities[0], capacities[1], capacities[2]];
+        return gars_capsule::stateful(py, (packed, caps), |(p, c), ind| {
+            let mut val = 0.0;
+            let mut w0 = 0.0;
+            let mut w1 = 0.0;
+            let mut w2 = 0.0;
+            for (&g, &[v, a0, a1, a2]) in ind.iter().zip(p.iter()) {
+                let m = if g != 0 { 1.0 } else { 0.0 };
+                val += m * v;
+                w0 += m * a0;
+                w1 += m * a1;
+                w2 += m * a2;
             }
+            let excess = (w0 - c[0]).max(0.0) + (w1 - c[1]).max(0.0) + (w2 - c[2]).max(0.0);
+            if excess == 0.0 {
+                val
+            } else {
+                -excess
+            }
+        });
+    }
+    let stride = 1 + n_constr;
+    let mut flat = Vec::with_capacity(n_items * stride);
+    for (j, &v) in values.iter().enumerate() {
+        flat.push(v);
+        for w_row in &weights {
+            flat.push(w_row[j]);
         }
-        let mut excess = 0.0;
-        for (w_row, &cap) in ws.iter().zip(caps.iter()) {
-            let mut wt = 0.0;
-            for (j, &g) in ind.iter().enumerate() {
-                if g != 0 {
-                    wt += w_row[j];
+    }
+    gars_capsule::stateful(py, (flat, capacities, stride), |(fl, caps, st), ind| {
+        let k = caps.len();
+        let mut acc = vec![0.0f64; *st];
+        for (&g, row) in ind.iter().zip(fl.chunks_exact(*st)) {
+            if g != 0 {
+                for (a, &rv) in acc.iter_mut().zip(row.iter()) {
+                    *a += rv;
                 }
             }
-            if wt > cap {
-                excess += wt - cap;
-            }
         }
+        let excess: f64 = acc[1..=k]
+            .iter()
+            .zip(caps.iter())
+            .map(|(&w, &c)| (w - c).max(0.0))
+            .sum();
         if excess == 0.0 {
-            val
+            acc[0]
         } else {
             -excess
         }
@@ -93,13 +133,22 @@ fn make_mkp_scorer_capsule(
 
 #[pyfunction]
 fn make_tsp_scorer_capsule(py: Python<'_>, dist: Vec<Vec<f64>>) -> PyResult<Py<PyCapsule>> {
-    gars_capsule::stateful(py, dist, |d, ind| {
+    let n_cities = dist.len();
+    if dist.iter().any(|r| r.len() != n_cities) {
+        return Err(PyValueError::new_err("dist matrix must be square"));
+    }
+    let flat: Vec<f64> = dist.into_iter().flatten().collect();
+    gars_capsule::stateful(py, (flat, n_cities), |(d, nc), ind| {
         let n = ind.len();
+        if n == 0 {
+            return 0.0;
+        }
         let mut total = 0.0;
-        for i in 0..n {
-            let a = ind[i] as usize;
-            let b = ind[(i + 1) % n] as usize;
-            total += d[a][b];
+        let mut prev = ind[n - 1] as usize;
+        for &city in ind {
+            let cur = city as usize;
+            total += d[prev * (*nc) + cur];
+            prev = cur;
         }
         -total
     })

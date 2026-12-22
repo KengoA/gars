@@ -4,7 +4,7 @@
 
 ## Why `gars`
 
-- **Low evaluation overhead**: When objectives can be written in `gars.expr`, batched NumPy/PyTorch, or a Rust `PyCapsule`, `gars` removes Python per-individual loop overhead and runs 10x–40x faster than pure-Python GA libraries.
+- **Low evaluation overhead**: When objectives are written in `gars.expr`, batched NumPy/PyTorch/JAX (zero-copy 2D PEP 3118 buffers), or a Rust `PyCapsule`, `gars` eliminates per-individual Python loop overhead—running 4x–80x faster than Rust-backed `radiate`, 10x–3,000x faster than `pymoo`, and 40x–800x faster than pure-Python GA libraries ([BENCHMARKS.md](../BENCHMARKS.md)).
 - **One consistent API across problem types**: `DiscreteGA`, `ContinuousGA`, and `MixedGA` share `.fit()`, `.fit_multi()`, `.session()`, Deb's constraint handling (`g(x) <= 0`, `h(x) = 0`), `minimize=True`, `max_evals` / `max_time`, and `evaluate_batch`.
 - **Built-in modern solvers**: Single-objective (`ga`, `de`, `pso`, `cmaes`, `sep-cmaes`) and multi-objective (`nsga2`, `nsga3`, `moead`) with exact Rust `hypervolume()`.
 

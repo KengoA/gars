@@ -2181,10 +2181,17 @@ def test_adversarial_python_api_contracts():
     def mutating_gen_batch(pop):
         nonlocal batch_calls
         batch_calls += 1
+        assert pop[0] == pop.tolist()[0]
+        assert pop[-1] == pop.tolist()[-1]
+        assert len(pop[:2]) == 2
+        assert pop == pop.tolist()
+        assert repr(pop).startswith("[")
         scores = (float(sum(r)) for r in list(pop))
-        g = ((float(sum(r) - 2),) for r in list(pop))
+        g = ((float(sum(r) - 2) for _ in (0,)) for r in list(pop))
         h = ((0.0,) for _ in list(pop))
         pop.clear()
+        assert len(pop) == 0
+        assert np.asarray(pop).shape == (0, 2)
         return scores, g, h
 
     res_eb = DiscreteGA(
@@ -2193,6 +2200,78 @@ def test_adversarial_python_api_contracts():
     ).fit(evaluate_batch=mutating_gen_batch)
     assert res_eb.is_feasible
     assert batch_calls == 3
+
+    # Direct numpy ndarray returns (1D/2D float64, int64, float32, Fortran-ordered) + dimension checks
+    def np_eval_batch(pop):
+        assert memoryview(pop).ndim == 2
+        assert pop[0] == pop.tolist()[0]
+        assert pop[-1] == pop.tolist()[-1]
+        assert len(pop[:2]) == 2
+        assert pop == pop.tolist()
+        assert repr(pop).startswith("[")
+        arr = np.asarray(pop)
+        scores = arr.sum(axis=1).astype(np.float32)
+        g = np.column_stack([arr[:, 0] - 0.8, arr[:, 1] - 0.8])
+        return scores, g
+
+    res_np_eb = ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(n_pop=8, n_gen=2, n_breed=4, n_mutate=4, n_compound=1, seed=1),
+    ).fit(evaluate_batch=np_eval_batch)
+    assert res_np_eb.is_feasible
+
+    res_np_int = DiscreteGA(
+        uniform_slots(2, 0, 4),
+        DiscreteConfig(n_pop=8, n_gen=2, n_breed=4, n_mutate=4, n_compound=1, seed=1),
+    ).fit(fitness_batch=lambda pop: np.asarray(pop).sum(axis=1))
+    assert res_np_int.best_score <= 6.0
+
+    res_np_mo = ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(n_pop=8, n_gen=2, n_breed=4, n_mutate=4, seed=1),
+    ).fit_multi(
+        objectives_batch=lambda pop: np.column_stack(
+            [np.asarray(pop)[:, 0], np.asarray(pop)[:, 1]]
+        )
+    )
+    assert len(res_np_mo.pareto_front[0]) >= 1
+
+    with pytest.raises(TypeError, match="Expected 1D"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=4, n_gen=1, n_compound=1)).fit(
+            fitness_batch=lambda pop: np.zeros((len(pop), 2))
+        )
+    with pytest.raises(TypeError, match="Expected 2D"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=4, n_gen=1, n_compound=1)).fit_multi(
+            objectives_batch=lambda pop: np.zeros(len(pop))
+        )
+    with pytest.raises(TypeError, match="Expected 2D"):
+        DiscreteGA([[0, 1]], DiscreteConfig(n_pop=4, n_gen=1, n_compound=1)).fit(
+            fitness_batch=lambda pop: np.zeros(len(pop)),
+            constraints_batch=lambda pop: np.zeros(len(pop)),
+        )
+
+    # Multi-scale CMA-ES & sep-CMA-ES scale invariance across 1e8 bound-span ratio
+    ms_bounds = [(1e-5, 1e-4), (1e3, 1e4)]
+    ms_expr = ((genes[0] - 4.2e-5) / 1e-5) ** 2 + ((genes[1] - 7300.0) / 1e3) ** 2
+    for cma_alg in ("cmaes", "sep-cmaes"):
+        res_ms = ContinuousGA(
+            ms_bounds,
+            ContinuousConfig(
+                n_pop=16,
+                n_gen=80,
+                n_compound=1,
+                algorithm=cma_alg,
+                minimize=True,
+                seed=7,
+            ),
+        ).fit(fitness_expr=ms_expr)
+        assert res_ms.best_score < 1e-8
+
+    # Constant scalar fitness_expr (e.g. degenerated sum() -> 0) works cleanly
+    res_const = DiscreteGA(
+        [[0, 1]], DiscreteConfig(n_pop=4, n_gen=1, n_compound=1)
+    ).fit(fitness_expr=2.5)
+    assert res_const.best_score == 2.5
 
     res_es = DiscreteGA(
         [[0, 1], [0, 1]],

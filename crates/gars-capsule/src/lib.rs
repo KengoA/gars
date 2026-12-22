@@ -63,6 +63,12 @@ unsafe fn validate_slices<'a>(
     Some((flat, out))
 }
 
+#[inline]
+fn should_parallelize(n_pop: usize, n_genes: usize, par_threshold: usize) -> bool {
+    n_pop >= par_threshold
+        || (n_pop >= 64 && n_pop.saturating_mul(n_genes) >= par_threshold.saturating_mul(64))
+}
+
 unsafe extern "C" fn stateless_trampoline<F>(
     rows: *const i64,
     n_pop: usize,
@@ -77,11 +83,14 @@ unsafe extern "C" fn stateless_trampoline<F>(
     };
     let boxed = &*(user_data as *const StatelessBox<F>);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if n_pop >= boxed.par_threshold {
-            out.par_iter_mut()
-                .zip(flat.par_chunks_exact(n_genes))
-                .for_each(|(score, ind)| {
-                    *score = (boxed.func)(ind);
+        if should_parallelize(n_pop, n_genes, boxed.par_threshold) {
+            let chunk = (n_pop / 16).clamp(1, 64);
+            out.par_chunks_mut(chunk)
+                .zip(flat.par_chunks(chunk * n_genes))
+                .for_each(|(out_chunk, pop_chunk)| {
+                    for (score, ind) in out_chunk.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                        *score = (boxed.func)(ind);
+                    }
                 });
         } else {
             for (score, ind) in out.iter_mut().zip(flat.chunks_exact(n_genes)) {
@@ -109,11 +118,14 @@ unsafe extern "C" fn stateful_trampoline<S, F>(
     };
     let boxed = &*(user_data as *const StatefulBox<S, F>);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if n_pop >= boxed.par_threshold {
-            out.par_iter_mut()
-                .zip(flat.par_chunks_exact(n_genes))
-                .for_each(|(score, ind)| {
-                    *score = (boxed.func)(&boxed.state, ind);
+        if should_parallelize(n_pop, n_genes, boxed.par_threshold) {
+            let chunk = (n_pop / 16).clamp(1, 64);
+            out.par_chunks_mut(chunk)
+                .zip(flat.par_chunks(chunk * n_genes))
+                .for_each(|(out_chunk, pop_chunk)| {
+                    for (score, ind) in out_chunk.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                        *score = (boxed.func)(&boxed.state, ind);
+                    }
                 });
         } else {
             for (score, ind) in out.iter_mut().zip(flat.chunks_exact(n_genes)) {
