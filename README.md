@@ -114,7 +114,7 @@ res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
 
 ## Documentation & Examples
 
-- **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](docs/README.md)
-- **Full Reference** (configs, constraints, Expression DSL, `.session()`, `PyCapsule`): [python/gars/README.md](python/gars/README.md)
-- **Runnable Examples**: [examples/README.md](examples/README.md)
-- **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`): [BENCHMARKS.md](BENCHMARKS.md)
+- **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](https://github.com/KengoA/gars/blob/main/docs/README.md)
+- **Full Reference** (configs, constraints, Expression DSL, `.session()`, `PyCapsule`): [python/gars/README.md](https://github.com/KengoA/gars/blob/main/python/gars/README.md)
+- **Runnable Examples**: [examples/README.md](https://github.com/KengoA/gars/blob/main/examples/README.md)
+- **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`): [BENCHMARKS.md](https://github.com/KengoA/gars/blob/main/BENCHMARKS.md)
