@@ -189,6 +189,25 @@ class _GenesNamespace:
     def tour_lookup(self, matrix: Sequence[Sequence[float]]) -> Expr:
         return TourLookup(matrix)
 
+    def count_distinct(self, lookup: Sequence[int] | None = None) -> Expr:
+        return CountDistinct(lookup)
+
+    def group_count_max(self, lookup: Sequence[int] | None = None) -> Expr:
+        return GroupCountMax(lookup)
+
+    def group_sum_max(
+        self,
+        slot_groups: Sequence[int],
+        weights: Sequence[float] | None = None,
+    ) -> Expr:
+        return GroupSumMax(slot_groups, weights)
+
+    def bin_load_max(self, weights: Sequence[float]) -> Expr:
+        return BinLoadMax(weights)
+
+    def quad_form(self, matrix: Sequence[Sequence[float]]) -> Expr:
+        return QuadForm(matrix)
+
 
 class _PairNamespace:
     """Polars-style namespace for pairwise `(i, j)` gene expressions."""
@@ -238,6 +257,34 @@ def SumLookup(table: Sequence[float]) -> Expr:
 
 def TourLookup(matrix: Sequence[Sequence[float]]) -> Expr:
     return Expr(("tour_lookup", [[float(x) for x in row] for row in matrix]))
+
+
+def CountDistinct(lookup: Sequence[int] | None = None) -> Expr:
+    if lookup is None:
+        return Expr(("count_distinct",))
+    return Expr(("count_distinct_lookup", [int(v) for v in lookup]))
+
+
+def GroupCountMax(lookup: Sequence[int] | None = None) -> Expr:
+    if lookup is None:
+        return Expr(("group_count_max",))
+    return Expr(("group_count_max_lookup", [int(v) for v in lookup]))
+
+
+def GroupSumMax(
+    slot_groups: Sequence[int],
+    weights: Sequence[float] | None = None,
+) -> Expr:
+    w = [float(v) for v in weights] if weights is not None else None
+    return Expr(("group_sum_max", [int(g) for g in slot_groups], w))
+
+
+def BinLoadMax(weights: Sequence[float]) -> Expr:
+    return Expr(("bin_load_max", [float(w) for w in weights]))
+
+
+def QuadForm(matrix: Sequence[Sequence[float]]) -> Expr:
+    return Expr(("quad_form", [[float(x) for x in row] for row in matrix]))
 
 
 def Abs(value: Expr | int | float) -> Expr:

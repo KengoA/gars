@@ -142,3 +142,154 @@ def test_standalone_moo_kernels():
         crowding_distance(objs, front=[0, 9])
     with pytest.raises(ValueError, match="front index out of bounds"):
         crowding_distance([], front=[0])
+
+
+def test_domain_expr_aggregations():
+    from gars import (
+        BinLoadMax,
+        ContinuousConfig,
+        ContinuousGA,
+        CountDistinct,
+        DiscreteConfig,
+        DiscreteGA,
+        GroupCountMax,
+        GroupSumMax,
+        QuadForm,
+        pair,
+        uniform_bounds,
+        uniform_slots,
+    )
+
+    # 1. count_distinct (raw & team lookup with negative sentinels, <=32 and >32 genes)
+    assert genes.count_distinct().eval_batch([[1, 2, 1, 3], [5, 5, 5, 5]]) == [
+        3.0,
+        1.0,
+    ]
+    assert CountDistinct().eval_batch([[1.0, -0.0, 0.0, 2.5]]) == [3.0]
+    assert genes.count_distinct().eval_one(list(range(35)) + [0, 1]) == 35.0
+    assert CountDistinct().eval_one([float(i % 10) for i in range(40)]) == 10.0
+
+    # Team lookup: player 4 has sentinel -1 (ignored)
+    player_teams = [10, 10, 20, 30, -1]
+    assert genes.count_distinct(player_teams).eval_batch(
+        [[0, 1, 4], [0, 2, 3], [0, 1, 99]]
+    )[:2] == [1.0, 3.0]
+    assert math.isnan(genes.count_distinct(player_teams).eval_one([0, 1, 99]))
+    long_teams = [i % 6 for i in range(40)] + [-1]
+    assert CountDistinct(long_teams).eval_one(list(range(41))) == 6.0
+
+    # 2. group_count_max (direct machine IDs & DFS max-players-per-team lookup)
+    assert genes.group_count_max().eval_batch([[0, 1, 0, 0], [-1, -1, -1, -1]]) == [
+        3.0,
+        0.0,
+    ]
+    assert GroupCountMax().eval_one([i % 5 for i in range(36)]) == 8.0
+    assert genes.group_count_max(player_teams).eval_batch([[0, 1, 2], [0, 2, 3]]) == [
+        2.0,
+        1.0,
+    ]
+    assert GroupCountMax(long_teams).eval_one(list(range(41))) == 7.0
+
+    # End-to-end DFS constraints: >= 3 distinct teams and <= 2 players per team
+    fpts = [20.0, 19.0, 18.0, 17.0, 16.0, 15.0]
+    teams = [0, 0, 0, 1, 2, 3]
+    res_dfs = DiscreteGA(
+        uniform_slots(4, 0, 6),
+        DiscreteConfig(n_pop=120, n_gen=20, unique=True, seed=42),
+    ).fit(
+        fitness_expr=genes.sum_lookup(fpts),
+        constraints_expr=[
+            genes.group_count_max(teams) - 2.0,
+            3.0 - genes.count_distinct(teams),
+        ],
+    )
+    assert res_dfs.is_feasible
+    chosen_teams = [teams[p] for p in res_dfs.best_individual]
+    assert len(set(chosen_teams)) >= 3
+    assert max(chosen_teams.count(t) for t in set(chosen_teams)) <= 2
+    assert res_dfs.best_score == pytest.approx(20.0 + 19.0 + 17.0 + 16.0)
+
+    # 3. group_sum_max (portfolio sector caps & >32 groups + non-batch-vec fallback)
+    sectors = [0, 0, 1, 1, -1]
+    weights = [1.0, 2.0, 1.0, 3.0, 10.0]
+    assert genes.group_sum_max(sectors, weights).eval_batch(
+        [[0.2, 0.1, 0.1, 0.2, 0.9]]
+    ) == pytest.approx([0.7])
+    assert GroupSumMax([-1, -1]).eval_batch([[1.0, 2.0]]) == [0.0]
+    assert GroupSumMax([0, 1, 0]).eval_batch([[2, 5, 4]]) == [6.0]
+    many_groups = list(range(35))
+    assert genes.group_sum_max(many_groups).eval_one([1.0] * 35) == 1.0
+    assert genes.group_sum_max(many_groups).eval_one(list(range(1, 36))) == 35.0
+
+    # Force scalar row VM path by combining with PairwiseSum
+    non_vec = genes.group_sum_max([0, 1, 0]) + (pair.gi * 0.0).pairwise_sum()
+    assert non_vec.eval_batch([[2.0, 5.0, 4.0]]) == pytest.approx([6.0])
+    non_vec_i = (
+        genes.count_distinct(player_teams)
+        + genes.group_count_max(player_teams)
+        + genes.bin_load_max([2.0, 3.0, 5.0])
+        + genes.quad_form([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
+        + (pair.gi * 0.0).pairwise_sum()
+    )
+    assert non_vec_i.eval_batch([[0, 1, 2]]) == pytest.approx([2.0 + 2.0 + 5.0 + 14.0])
+
+    # 4. bin_load_max (parallel-machine scheduling makespan)
+    job_durations = [4.0, 7.0, 3.0, 5.0]
+    assert genes.bin_load_max(job_durations).eval_batch(
+        [[0, 1, 0, 1], [0, 0, 0, 0], [-1, -1, -1, -1]]
+    ) == pytest.approx([12.0, 19.0, 0.0])
+    assert BinLoadMax([1.0] * 36).eval_one([i % 4 for i in range(36)]) == pytest.approx(
+        9.0
+    )
+
+    res_sched = DiscreteGA(
+        uniform_slots(4, 0, 2),
+        DiscreteConfig(n_pop=80, n_gen=20, minimize=True, seed=7),
+    ).fit(fitness_expr=genes.bin_load_max(job_durations))
+    # Optimal partition of [4, 7, 3, 5] across 2 machines is {7, 3}=10 and {4, 5}=9 -> makespan 10
+    assert res_sched.best_score == pytest.approx(10.0)
+
+    # 5. quad_form (portfolio variance w^T Sigma w & discrete QUBO)
+    cov = [[2.0, 0.5], [0.5, 1.0]]
+    qf = QuadForm(cov)
+    assert qf.eval_batch([[1.0, 0.0], [0.5, 0.5]]) == pytest.approx([2.0, 1.0])
+    assert genes.quad_form(cov).eval_batch([[1, 0], [1, 1]]) == pytest.approx(
+        [2.0, 4.0]
+    )
+
+    res_port = ContinuousGA(
+        uniform_bounds(2, 0.0, 1.0),
+        ContinuousConfig(
+            n_pop=40,
+            n_gen=60,
+            n_compound=2,
+            algorithm="cmaes",
+            minimize=True,
+            eq_tol=1e-2,
+            seed=42,
+        ),
+    ).fit(
+        fitness_expr=genes.quad_form(cov),
+        eq_constraints_expr=[genes.sum() - 1.0],
+    )
+    assert res_port.is_feasible
+    # Min of 2 w0^2 + w0 w1 + w1^2 s.t. w0 + w1 = 1 is at w0 = 0.25, w1 = 0.75 -> val 0.875
+    assert res_port.best_score == pytest.approx(0.875, abs=2e-2)
+
+    # Validation errors on domain reductions
+    with pytest.raises(ValueError, match="only supported on integer GA"):
+        genes.count_distinct([0, 1]).eval_batch([[0.1, 0.2]])
+    with pytest.raises(ValueError, match="only supported on integer GA"):
+        genes.group_count_max().eval_batch([[0.1, 0.2]])
+    with pytest.raises(ValueError, match="only supported on integer GA"):
+        genes.bin_load_max([1.0, 2.0]).eval_batch([[0.1, 0.2]])
+    with pytest.raises(ValueError, match="slot_groups length"):
+        genes.group_sum_max([0]).eval_batch([[1.0, 2.0]])
+    with pytest.raises(ValueError, match="weights length"):
+        genes.group_sum_max([0, 1], [1.0]).eval_batch([[1.0, 2.0]])
+    with pytest.raises(ValueError, match="bin_load_max weights length"):
+        genes.bin_load_max([1.0]).eval_batch([[0, 1]])
+    with pytest.raises(ValueError, match="quad_form matrix size"):
+        genes.quad_form([[1.0]]).eval_batch([[1.0, 2.0]])
+    with pytest.raises(ValueError, match="out of bounds for table length"):
+        DiscreteGA([[0, 5]]).fit(fitness_expr=genes.group_count_max([0, 1]))
