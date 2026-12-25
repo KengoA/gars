@@ -1,6 +1,11 @@
 """gars: Generic genetic algorithm solver with a PyO3/Rayon Rust backend."""
 
-from gars._core import ContinuousSession, GASession, MixedSession
+from gars._core import (
+    ContinuousSession,
+    GASession,
+    MixedSession,
+    compute_hypervolume,
+)
 from gars.expr import (
     Abs,
     Const,
@@ -24,6 +29,7 @@ from gars.expr import (
     SumLookup,
     TourLookup,
     Where,
+    eval_expr_batch,
     genes,
     lit,
     pair,
@@ -43,6 +49,8 @@ from gars.solver import (
     MixedGA,
     MixedResult,
     ParetoResult,
+    crowding_distance,
+    non_dominated_sort,
     uniform_bounds,
     uniform_slots,
 )
@@ -67,6 +75,10 @@ __all__ = [
     "MixedSession",
     "ParetoResult",
     "__version__",
+    "compute_hypervolume",
+    "crowding_distance",
+    "eval_expr_batch",
+    "non_dominated_sort",
     "uniform_bounds",
     "uniform_slots",
     "Expr",

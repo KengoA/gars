@@ -1639,11 +1639,14 @@ fn hv_recursive(pts: &mut [&[f64]], m: usize) -> f64 {
 }
 
 #[pyfunction]
+#[pyo3(signature = (objs, ref_point, minimize=false))]
 pub fn compute_hypervolume(
-    objs: Vec<Vec<f64>>,
-    ref_point: Vec<f64>,
+    objs: &Bound<'_, PyAny>,
+    ref_point: &Bound<'_, PyAny>,
     minimize: bool,
 ) -> PyResult<f64> {
+    let objs = crate::extract_f64_matrix(objs)?;
+    let ref_point = crate::extract_f64_vec(ref_point)?;
     if objs.is_empty() {
         return Ok(0.0);
     }
@@ -1685,6 +1688,75 @@ pub fn compute_hypervolume(
     }
     let mut refs: Vec<&[f64]> = shifted.iter().map(|v| v.as_slice()).collect();
     Ok(hv_recursive(&mut refs, m))
+}
+
+#[pyfunction(name = "non_dominated_sort")]
+#[pyo3(signature = (objs, constraint_violations=None, minimize=false))]
+pub fn py_non_dominated_sort(
+    objs: &Bound<'_, PyAny>,
+    constraint_violations: Option<&Bound<'_, PyAny>>,
+    minimize: bool,
+) -> PyResult<(Vec<Vec<usize>>, Vec<usize>)> {
+    let mut mat = crate::extract_f64_matrix(objs)?;
+    let cvs_vec = match constraint_violations {
+        Some(cv_obj) => Some(crate::extract_f64_vec(cv_obj)?),
+        None => None,
+    };
+    if let Some(ref cv) = cvs_vec {
+        if cv.len() != mat.len() {
+            return Err(PyValueError::new_err(format!(
+                "constraint_violations length ({}) must match objectives row count ({})",
+                cv.len(),
+                mat.len()
+            )));
+        }
+    }
+    if mat.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    validate_objectives(&mat, None)?;
+    if minimize {
+        negate_objs(&mut mat);
+    }
+    Ok(non_dominated_sort(&mat, cvs_vec.as_deref()))
+}
+
+#[pyfunction(name = "crowding_distance")]
+#[pyo3(signature = (objs, front=None))]
+pub fn py_crowding_distance(
+    objs: &Bound<'_, PyAny>,
+    front: Option<Vec<usize>>,
+) -> PyResult<Vec<f64>> {
+    let mat = crate::extract_f64_matrix(objs)?;
+    if mat.is_empty() {
+        if let Some(ref f) = front {
+            if !f.is_empty() {
+                return Err(PyValueError::new_err(
+                    "front index out of bounds for empty objectives",
+                ));
+            }
+        }
+        return Ok(vec![]);
+    }
+    validate_objectives(&mat, None)?;
+    let indices = match front {
+        Some(f) => {
+            let n = mat.len();
+            for &idx in &f {
+                if idx >= n {
+                    return Err(PyValueError::new_err(format!(
+                        "front index {idx} out of bounds for {n} rows"
+                    )));
+                }
+            }
+            f
+        }
+        None => (0..mat.len()).collect(),
+    };
+    if indices.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(crowding_distance(&indices, &mat))
 }
 
 #[cfg(test)]

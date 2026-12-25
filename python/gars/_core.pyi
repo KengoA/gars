@@ -378,7 +378,28 @@ def run_mixed_nsga2(
     list[list[int | float]], list[list[float]], list[int], list[float] | None
 ]: ...
 def compute_hypervolume(
-    objs: list[list[float]],
-    ref_point: list[float],
+    objs: Any,
+    ref_point: Any,
     minimize: bool = False,
 ) -> float: ...
+def non_dominated_sort(
+    objs: Any,
+    constraint_violations: Any | None = None,
+    minimize: bool = False,
+) -> tuple[list[list[int]], list[int]]: ...
+def crowding_distance(
+    objs: Any,
+    front: list[int] | None = None,
+) -> list[float]: ...
+def eval_expr_batch(
+    expr: tuple[Any, ...],
+    population: Any,
+    discrete: bool | None = None,
+    parallel_threshold: int = 4096,
+) -> list[float]: ...
+def eval_multi_expr_batch(
+    exprs: list[tuple[Any, ...]],
+    population: Any,
+    discrete: bool | None = None,
+    parallel_threshold: int = 4096,
+) -> list[list[float]]: ...

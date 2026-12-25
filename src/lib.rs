@@ -1998,6 +1998,237 @@ fn run_ga(
     ))
 }
 
+enum EvalPop {
+    Empty,
+    Discrete(Vec<i64>, usize),
+    Real(Vec<f64>, usize),
+}
+
+fn buffer_to_i64_vec(py: Python<'_>, buf: &PyUntypedBuffer) -> Option<PyResult<Vec<i64>>> {
+    if let Ok(b) = buf.as_typed::<i64>() {
+        return Some(b.to_vec(py));
+    }
+    if let Ok(b) = buf.as_typed::<i32>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<i16>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<i8>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<u32>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<u16>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<u8>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    None
+}
+
+fn extract_eval_population(
+    population: &Bound<'_, PyAny>,
+    discrete: Option<bool>,
+) -> PyResult<EvalPop> {
+    if !population.is_instance_of::<PyList>() && !population.is_instance_of::<PyTuple>() {
+        if let Ok(buf) = PyUntypedBuffer::get(population) {
+            if buf.dimensions() != 2 {
+                return Err(PyTypeError::new_err(format!(
+                    "Expected 2D population array, got {}D",
+                    buf.dimensions()
+                )));
+            }
+            let shape = buf.shape();
+            let (n_rows, n_genes) = (shape[0], shape[1]);
+            if n_rows == 0 {
+                return Ok(EvalPop::Empty);
+            }
+            if n_genes == 0 {
+                return Err(PyValueError::new_err("population rows cannot be empty"));
+            }
+            let py = population.py();
+            match discrete {
+                Some(true) => {
+                    if let Some(res) = buffer_to_i64_vec(py, &buf) {
+                        return Ok(EvalPop::Discrete(res?, n_genes));
+                    }
+                    return Err(PyTypeError::new_err(
+                        "Expected integer 2D array when discrete=True",
+                    ));
+                }
+                Some(false) => {
+                    if let Some(res) = buffer_to_f64_vec(py, &buf) {
+                        return Ok(EvalPop::Real(res?, n_genes));
+                    }
+                }
+                None => {
+                    if let Some(res) = buffer_to_i64_vec(py, &buf) {
+                        return Ok(EvalPop::Discrete(res?, n_genes));
+                    }
+                    if let Some(res) = buffer_to_f64_vec(py, &buf) {
+                        return Ok(EvalPop::Real(res?, n_genes));
+                    }
+                }
+            }
+        }
+    }
+
+    let rows: Vec<Vec<Bound<'_, PyAny>>> = population
+        .try_iter()?
+        .map(|row_res| {
+            let row = row_res?;
+            row.try_iter()?.collect::<PyResult<Vec<Bound<'_, PyAny>>>>()
+        })
+        .collect::<PyResult<_>>()?;
+    if rows.is_empty() {
+        return Ok(EvalPop::Empty);
+    }
+    let n_genes = rows[0].len();
+    if n_genes == 0 {
+        return Err(PyValueError::new_err("population rows cannot be empty"));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if r.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "population row {i} has length {}, expected {n_genes}",
+                r.len()
+            )));
+        }
+    }
+    let use_discrete = match discrete {
+        Some(flag) => flag,
+        None => rows.iter().all(|r| {
+            r.iter().all(|item| {
+                !item.is_instance_of::<pyo3::types::PyFloat>() && item.extract::<i64>().is_ok()
+            })
+        }),
+    };
+    if use_discrete {
+        let mut flat = Vec::with_capacity(rows.len() * n_genes);
+        for r in &rows {
+            for item in r {
+                if item.is_instance_of::<pyo3::types::PyFloat>() {
+                    return Err(PyTypeError::new_err(
+                        "Expected integer gene values when discrete=True, got float",
+                    ));
+                }
+                flat.push(item.extract::<i64>()?);
+            }
+        }
+        Ok(EvalPop::Discrete(flat, n_genes))
+    } else {
+        let mut flat = Vec::with_capacity(rows.len() * n_genes);
+        for r in &rows {
+            for item in r {
+                flat.push(item.extract::<f64>()?);
+            }
+        }
+        Ok(EvalPop::Real(flat, n_genes))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (expr, population, discrete=None, parallel_threshold=4096))]
+fn eval_expr_batch(
+    expr: Bound<'_, PyAny>,
+    population: Bound<'_, PyAny>,
+    discrete: Option<bool>,
+    parallel_threshold: usize,
+) -> PyResult<Vec<f64>> {
+    let t = expr.cast::<PyTuple>()?;
+    if t.is_empty() {
+        return Err(PyValueError::new_err("Empty Expr tuple"));
+    }
+    match extract_eval_population(&population, discrete)? {
+        EvalPop::Empty => Ok(vec![]),
+        EvalPop::Discrete(flat, n_genes) => {
+            let compiled = expr::CompiledExpr::from_py_discrete_unbounded(&expr, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![0.0f64; n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(out_chunk, pop_chunk)| {
+                        compiled.eval_slice_i64(pop_chunk, n_genes, out_chunk);
+                    });
+            } else {
+                compiled.eval_slice_i64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+        EvalPop::Real(flat, n_genes) => {
+            let compiled = expr::CompiledExpr::from_py_real(&expr, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![0.0f64; n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(out_chunk, pop_chunk)| {
+                        compiled.eval_slice_f64(pop_chunk, n_genes, out_chunk);
+                    });
+            } else {
+                compiled.eval_slice_f64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (exprs, population, discrete=None, parallel_threshold=4096))]
+fn eval_multi_expr_batch(
+    exprs: Vec<Bound<'_, PyAny>>,
+    population: Bound<'_, PyAny>,
+    discrete: Option<bool>,
+    parallel_threshold: usize,
+) -> PyResult<Vec<Vec<f64>>> {
+    if exprs.is_empty() {
+        return Err(PyValueError::new_err("exprs cannot be empty"));
+    }
+    for e in &exprs {
+        let t = e.cast::<PyTuple>()?;
+        if t.is_empty() {
+            return Err(PyValueError::new_err("Empty Expr tuple"));
+        }
+    }
+    match extract_eval_population(&population, discrete)? {
+        EvalPop::Empty => Ok(vec![]),
+        EvalPop::Discrete(flat, n_genes) => {
+            let compiled = expr::CompiledMultiExpr::from_py_discrete_unbounded(exprs, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![Vec::new(); n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(rows_chunk, pop_chunk)| {
+                        compiled.eval_rows_i64(pop_chunk, n_genes, rows_chunk);
+                    });
+            } else {
+                compiled.eval_rows_i64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+        EvalPop::Real(flat, n_genes) => {
+            let compiled = expr::CompiledMultiExpr::from_py_real(exprs, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![Vec::new(); n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(rows_chunk, pop_chunk)| {
+                        compiled.eval_rows_f64(pop_chunk, n_genes, rows_chunk);
+                    });
+            } else {
+                compiled.eval_rows_f64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GASession>()?;
@@ -2010,5 +2241,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nsga2::run_continuous_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(mixed::run_mixed_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(nsga2::compute_hypervolume, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::py_non_dominated_sort, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::py_crowding_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_expr_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_multi_expr_batch, m)?)?;
     Ok(())
 }

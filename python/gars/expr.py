@@ -122,6 +122,29 @@ class Expr:
     def pairwise_sum(self) -> Expr:
         return Expr(("pairwise_sum", self.node))
 
+    def eval_batch(
+        self,
+        population: Any,
+        *,
+        discrete: bool | None = None,
+        parallel_threshold: int = 4096,
+    ) -> list[float]:
+        """Evaluate this expression natively in Rust across a 2D population batch."""
+        from gars._core import eval_expr_batch as _eval_expr_batch
+
+        return _eval_expr_batch(self.node, population, discrete, parallel_threshold)
+
+    def eval_one(
+        self,
+        individual: Sequence[int | float],
+        *,
+        discrete: bool | None = None,
+    ) -> float:
+        """Evaluate this expression natively in Rust on a single individual."""
+        from gars._core import eval_expr_batch as _eval_expr_batch
+
+        return _eval_expr_batch(self.node, [individual], discrete, 4096)[0]
+
 
 class _WhenThen:
     def __init__(self, cond: Expr | int | float, then_expr: Expr | int | float) -> None:
@@ -259,6 +282,21 @@ def Where(
 
 def PairwiseSum(pair_expr: Expr) -> Expr:
     return Expr(("pairwise_sum", pair_expr.node))
+
+
+def eval_expr_batch(
+    exprs: Sequence[Expr | int | float],
+    population: Any,
+    *,
+    discrete: bool | None = None,
+    parallel_threshold: int = 4096,
+) -> list[list[float]]:
+    """Evaluate multiple expressions natively in Rust in a single CSE-shared batch pass."""
+    from gars._core import eval_multi_expr_batch as _eval_multi_expr_batch
+
+    return _eval_multi_expr_batch(
+        [_coerce(e) for e in exprs], population, discrete, parallel_threshold
+    )
 
 
 IdxI = pair.i

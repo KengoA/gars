@@ -17,9 +17,30 @@ from gars._core import (
     run_mixed_nsga2,
     run_real_ga,
 )
+from gars._core import crowding_distance as _crowding_distance
+from gars._core import non_dominated_sort as _non_dominated_sort
 from gars.expr import Expr
 
 T = TypeVar("T")
+
+
+def non_dominated_sort(
+    objectives: Any,
+    constraint_violations: Any | None = None,
+    *,
+    minimize: bool = False,
+) -> tuple[list[list[int]], list[int]]:
+    """Compute Pareto non-dominated ``(fronts, ranks)`` in Rust ($O(N \\log N)$ / ENS-BS)."""
+    return _non_dominated_sort(objectives, constraint_violations, minimize)
+
+
+def crowding_distance(
+    objectives: Any,
+    front: Sequence[int] | None = None,
+) -> list[float]:
+    """Compute NSGA-II crowding distances in Rust across ``objectives`` (or ``front`` indices)."""
+    front_list = list(front) if front is not None else None
+    return _crowding_distance(objectives, front_list)
 
 
 @dataclass

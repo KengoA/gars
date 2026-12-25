@@ -2337,6 +2337,11 @@ impl CompiledExpr {
         Self::compile(obj, slots, true)
     }
 
+    pub fn from_py_discrete_unbounded(obj: &Bound<'_, PyAny>, n_genes: usize) -> PyResult<Self> {
+        let empty_slots = vec![vec![]; n_genes];
+        Self::compile(obj, &empty_slots, true)
+    }
+
     pub fn from_py_real(obj: &Bound<'_, PyAny>, n_genes: usize) -> PyResult<Self> {
         let empty_slots = vec![vec![]; n_genes];
         Self::compile(obj, &empty_slots, false)
@@ -2796,6 +2801,14 @@ impl CompiledExpr {
 impl CompiledMultiExpr {
     pub fn from_py(objs: Vec<Bound<'_, PyAny>>, slots: &[Vec<i64>]) -> PyResult<Self> {
         Self::compile(objs, slots, true)
+    }
+
+    pub fn from_py_discrete_unbounded(
+        objs: Vec<Bound<'_, PyAny>>,
+        n_genes: usize,
+    ) -> PyResult<Self> {
+        let empty_slots = vec![vec![]; n_genes];
+        Self::compile(objs, &empty_slots, true)
     }
 
     pub fn from_py_real(objs: Vec<Bound<'_, PyAny>>, n_genes: usize) -> PyResult<Self> {
