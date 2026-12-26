@@ -107,12 +107,21 @@ def eval_batch(pop):
     return scores, g, h
 ```
 
-For custom Python operators, use `.session(...)` where `sess.population` is readable and writable:
+For custom Python operators, use `.session(...)` where `sess.population`, `sess.scores`, and `sess.constraint_violations` are readable and writable (or call `sess.tell(scores, constraint_violations)` before `sess.breed()` without re-running `sess.evaluate()`):
 
 ```python
 sess = ContinuousGA(uniform_bounds(2, -1.0, 1.0)).session(fitness_expr=genes.sum())
 pop = sess.population
-# ... modify pop ...
+# ... modify pop and score externally ...
 sess.population = pop
-sess.evaluate()
+sess.tell([sum(ind) for ind in pop])
+sess.breed()
 ```
+
+## 6. Ask-and-Tell, Standalone Kernels & Ecosystem Adapters
+
+When embedding `gars` as an execution backend inside another library, distributed worker pool, or hyperparameter tuner:
+
+- **Callback-free ask-and-tell**: Every solver exposes `.ask_tell()` and `.ask_tell_multi(algorithm="nsga2" | "nsga3" | "moead")` supporting `pickle.dumps` / `pickle.loads` and `to_bytes()` / `from_bytes()` checkpointing across GA, PSO, CMA-ES, NSGA-II/III, and MOEA/D.
+- **Standalone Rust kernels**: Call `expr.eval_batch(pop)`, `eval_expr_batch([e1, e2], pop)`, `non_dominated_sort(objs, cvs, minimize=...)`, `crowding_distance(objs, front=...)`, and `compute_hypervolume(objs, ref_point)` directly on lists or 2D NumPy arrays.
+- **SciPy & Optuna integrations**: Import `scipy_minimize_method`, `gars_minimize`, and `GarsSampler` from `gars.integrations` (or top-level `gars`) with zero mandatory third-party dependencies.

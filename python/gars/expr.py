@@ -122,6 +122,29 @@ class Expr:
     def pairwise_sum(self) -> Expr:
         return Expr(("pairwise_sum", self.node))
 
+    def eval_batch(
+        self,
+        population: Any,
+        *,
+        discrete: bool | None = None,
+        parallel_threshold: int = 4096,
+    ) -> list[float]:
+        """Evaluate this expression natively in Rust across a 2D population batch."""
+        from gars._core import eval_expr_batch as _eval_expr_batch
+
+        return _eval_expr_batch(self.node, population, discrete, parallel_threshold)
+
+    def eval_one(
+        self,
+        individual: Sequence[int | float],
+        *,
+        discrete: bool | None = None,
+    ) -> float:
+        """Evaluate this expression natively in Rust on a single individual."""
+        from gars._core import eval_expr_batch as _eval_expr_batch
+
+        return _eval_expr_batch(self.node, [individual], discrete, 4096)[0]
+
 
 class _WhenThen:
     def __init__(self, cond: Expr | int | float, then_expr: Expr | int | float) -> None:
@@ -165,6 +188,25 @@ class _GenesNamespace:
 
     def tour_lookup(self, matrix: Sequence[Sequence[float]]) -> Expr:
         return TourLookup(matrix)
+
+    def count_distinct(self, lookup: Sequence[int] | None = None) -> Expr:
+        return CountDistinct(lookup)
+
+    def group_count_max(self, lookup: Sequence[int] | None = None) -> Expr:
+        return GroupCountMax(lookup)
+
+    def group_sum_max(
+        self,
+        slot_groups: Sequence[int],
+        weights: Sequence[float] | None = None,
+    ) -> Expr:
+        return GroupSumMax(slot_groups, weights)
+
+    def bin_load_max(self, weights: Sequence[float]) -> Expr:
+        return BinLoadMax(weights)
+
+    def quad_form(self, matrix: Sequence[Sequence[float]]) -> Expr:
+        return QuadForm(matrix)
 
 
 class _PairNamespace:
@@ -217,6 +259,34 @@ def TourLookup(matrix: Sequence[Sequence[float]]) -> Expr:
     return Expr(("tour_lookup", [[float(x) for x in row] for row in matrix]))
 
 
+def CountDistinct(lookup: Sequence[int] | None = None) -> Expr:
+    if lookup is None:
+        return Expr(("count_distinct",))
+    return Expr(("count_distinct_lookup", [int(v) for v in lookup]))
+
+
+def GroupCountMax(lookup: Sequence[int] | None = None) -> Expr:
+    if lookup is None:
+        return Expr(("group_count_max",))
+    return Expr(("group_count_max_lookup", [int(v) for v in lookup]))
+
+
+def GroupSumMax(
+    slot_groups: Sequence[int],
+    weights: Sequence[float] | None = None,
+) -> Expr:
+    w = [float(v) for v in weights] if weights is not None else None
+    return Expr(("group_sum_max", [int(g) for g in slot_groups], w))
+
+
+def BinLoadMax(weights: Sequence[float]) -> Expr:
+    return Expr(("bin_load_max", [float(w) for w in weights]))
+
+
+def QuadForm(matrix: Sequence[Sequence[float]]) -> Expr:
+    return Expr(("quad_form", [[float(x) for x in row] for row in matrix]))
+
+
 def Abs(value: Expr | int | float) -> Expr:
     return Expr(("abs", _coerce(value)))
 
@@ -259,6 +329,21 @@ def Where(
 
 def PairwiseSum(pair_expr: Expr) -> Expr:
     return Expr(("pairwise_sum", pair_expr.node))
+
+
+def eval_expr_batch(
+    exprs: Sequence[Expr | int | float],
+    population: Any,
+    *,
+    discrete: bool | None = None,
+    parallel_threshold: int = 4096,
+) -> list[list[float]]:
+    """Evaluate multiple expressions natively in Rust in a single CSE-shared batch pass."""
+    from gars._core import eval_multi_expr_batch as _eval_multi_expr_batch
+
+    return _eval_multi_expr_batch(
+        [_coerce(e) for e in exprs], population, discrete, parallel_threshold
+    )
 
 
 IdxI = pair.i

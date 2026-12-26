@@ -1,10 +1,34 @@
+use std::ffi::c_void;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyCapsule;
 use rayon::prelude::*;
 
 use crate::expr::CompiledExpr;
 
+const REAL_CAPSULE_NAME: &[u8] = b"gars.real_batch_scorer\0";
+
+type RealBatchScorerFn = unsafe extern "C" fn(
+    rows: *const f64,
+    n_pop: usize,
+    n_genes: usize,
+    out_scores: *mut f64,
+    user_data: *const c_void,
+);
+
+#[repr(C)]
+struct RawRealCapsuleScorer {
+    func: Option<RealBatchScorerFn>,
+    user_data: usize,
+}
+
 pub(crate) enum RealScorer {
+    Capsule {
+        func: RealBatchScorerFn,
+        user_data: usize,
+        _keepalive: Py<PyAny>,
+    },
     Expr {
         expr: CompiledExpr,
         par_threshold: usize,
@@ -17,11 +41,30 @@ impl RealScorer {
     pub(crate) fn from_py(
         n_genes: usize,
         parallel_threshold: usize,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        if let Some(expr_obj) = fitness_expr {
+        if let Some(cap_obj) = fitness_capsule {
+            let cap = cap_obj.cast::<PyCapsule>()?;
+            let ptr = cap
+                .pointer_checked(Some(unsafe {
+                    std::ffi::CStr::from_bytes_with_nul_unchecked(REAL_CAPSULE_NAME)
+                }))?
+                .as_ptr() as *const RawRealCapsuleScorer;
+            let cs = unsafe { &*ptr };
+            let Some(func) = cs.func else {
+                return Err(PyValueError::new_err(
+                    "RealCapsuleScorer.func cannot be null",
+                ));
+            };
+            Ok(Self::Capsule {
+                func,
+                user_data: cs.user_data,
+                _keepalive: cap_obj.unbind(),
+            })
+        } else if let Some(expr_obj) = fitness_expr {
             let expr = CompiledExpr::from_py_real(&expr_obj, n_genes)?;
             Ok(Self::Expr {
                 expr,
@@ -33,7 +76,7 @@ impl RealScorer {
             Ok(Self::Single(single_cb.unbind()))
         } else {
             Err(PyValueError::new_err(
-                "Provide one of fitness_expr, fitness_batch, or fitness",
+                "Provide one of fitness_capsule, fitness_expr, fitness_batch, or fitness",
             ))
         }
     }
@@ -49,6 +92,19 @@ impl RealScorer {
         }
         let n_pop = pop.len() / n_genes;
         match self {
+            Self::Capsule {
+                func, user_data, ..
+            } => {
+                let mut out = vec![0.0f64; n_pop];
+                let ptr = pop.as_ptr();
+                let out_ptr = out.as_mut_ptr();
+                let ud = *user_data as *const c_void;
+                let f = *func;
+                unsafe {
+                    f(ptr, n_pop, n_genes, out_ptr, ud);
+                }
+                Ok(out)
+            }
             Self::Expr {
                 expr,
                 par_threshold,
@@ -215,7 +271,7 @@ pub(crate) fn crossover_real_pair(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn breed_real_pop(
+pub(crate) fn breed_real_pop(
     rng: &mut fastrand::Rng,
     pop: &[f64],
     scores: &[f64],
@@ -378,6 +434,7 @@ pub struct ContinuousSession {
     pop: Vec<f64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
+    has_external_cvs: bool,
     eval_count: usize,
 }
 
@@ -396,6 +453,7 @@ impl ContinuousSession {
         seed: Option<u64>,
         parallel_threshold: usize,
         minimize: bool,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
@@ -426,6 +484,7 @@ impl ContinuousSession {
         let scorer = RealScorer::from_py(
             n_genes,
             parallel_threshold,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -462,6 +521,7 @@ impl ContinuousSession {
             pop: vec![],
             scores: vec![],
             cvs: vec![],
+            has_external_cvs: false,
             eval_count: 0,
         })
     }
@@ -497,6 +557,7 @@ impl ContinuousSession {
         eq_tol=1e-6,
         repair=None,
         eliminate_duplicates=false,
+        fitness_capsule=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -527,6 +588,7 @@ impl ContinuousSession {
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
         eliminate_duplicates: bool,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             bounds,
@@ -541,6 +603,7 @@ impl ContinuousSession {
             seed,
             parallel_threshold,
             minimize,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -600,6 +663,7 @@ impl ContinuousSession {
             }
         }
         self.scores = scores;
+        self.has_external_cvs = false;
         self.cvs = match &self.constraint_scorer {
             Some(cs) => cs.eval_real(py, &self.pop, self.n_genes)?,
             None => vec![],
@@ -614,7 +678,12 @@ impl ContinuousSession {
                 "Population has not been evaluated; call evaluate() before breed()",
             ));
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let (new_pop, _, _) = breed_real_pop(
             &mut self.rng,
             &self.pop,
@@ -629,6 +698,7 @@ impl ContinuousSession {
         self.pop = new_pop;
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
         Ok(())
     }
 
@@ -643,6 +713,7 @@ impl ContinuousSession {
         );
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
     }
 
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -650,7 +721,12 @@ impl ContinuousSession {
         if cur_n > 0 && self.scores.len() != cur_n {
             self.evaluate(py)?;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let (new_pop, elite_scores, elite_cvs) = breed_real_pop(
             &mut self.rng,
             &self.pop,
@@ -691,7 +767,10 @@ impl ContinuousSession {
         );
         crate::repair_real_pop(py, self.repair.as_ref(), &mut extra, &self.bounds)?;
         self.pop.extend_from_slice(&extra);
-        if !self.eliminate_duplicates && self.scores.len() == prev_n {
+        if !self.eliminate_duplicates
+            && self.scores.len() == prev_n
+            && (!self.has_external_cvs || self.constraint_scorer.is_some())
+        {
             let prev_scores = std::mem::take(&mut self.scores);
             let prev_cvs = std::mem::take(&mut self.cvs);
             self.evaluate_tail(py, prev_n, prev_scores, prev_cvs)
@@ -731,6 +810,7 @@ impl ContinuousSession {
         self.pop = flat;
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
         Ok(())
     }
 
@@ -743,16 +823,95 @@ impl ContinuousSession {
         }
     }
 
+    #[setter]
+    fn set_scores(&mut self, scores: &Bound<'_, PyAny>) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        let mut vals = crate::extract_f64_vec(scores)?;
+        if vals.len() != cur_n {
+            return Err(PyValueError::new_err(format!(
+                "scores length ({}) must match population size ({cur_n})",
+                vals.len()
+            )));
+        }
+        if self.minimize {
+            for s in &mut vals {
+                *s = -*s;
+            }
+        }
+        self.scores = vals;
+        if (self.constraint_scorer.is_some() || self.has_external_cvs) && self.cvs.len() != cur_n {
+            self.cvs = vec![0.0; cur_n];
+        }
+        Ok(())
+    }
+
     #[getter]
     fn constraint_violations(&self) -> Option<Vec<f64>> {
         let cur_n = self.pop.len() / self.n_genes;
-        self.constraint_scorer.as_ref().and_then(|_| {
-            if self.cvs.len() == cur_n {
-                Some(self.cvs.clone())
-            } else {
-                None
+        if (self.constraint_scorer.is_some() || self.has_external_cvs) && self.cvs.len() == cur_n {
+            Some(self.cvs.clone())
+        } else {
+            None
+        }
+    }
+
+    #[setter]
+    fn set_constraint_violations(&mut self, cvs: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        match crate::ask_tell::extract_tell_cvs(cvs, cur_n)? {
+            Some(c) => {
+                self.cvs = c;
+                self.has_external_cvs = true;
             }
-        })
+            None => {
+                self.has_external_cvs = false;
+                if self.constraint_scorer.is_some() && self.scores.len() == cur_n {
+                    self.cvs = vec![0.0; cur_n];
+                } else {
+                    self.cvs.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (scores, constraint_violations=None))]
+    fn tell(
+        &mut self,
+        scores: &Bound<'_, PyAny>,
+        constraint_violations: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        let mut vals = crate::extract_f64_vec(scores)?;
+        if vals.len() != cur_n {
+            return Err(PyValueError::new_err(format!(
+                "scores length ({}) must match population size ({cur_n})",
+                vals.len()
+            )));
+        }
+        let parsed_cvs = crate::ask_tell::extract_tell_cvs(constraint_violations, cur_n)?;
+        if self.minimize {
+            for s in &mut vals {
+                *s = -*s;
+            }
+        }
+        self.scores = vals;
+        self.eval_count += cur_n;
+        match parsed_cvs {
+            Some(c) => {
+                self.cvs = c;
+                self.has_external_cvs = true;
+            }
+            None => {
+                self.has_external_cvs = false;
+                if self.constraint_scorer.is_some() {
+                    self.cvs = vec![0.0; cur_n];
+                } else {
+                    self.cvs.clear();
+                }
+            }
+        }
+        Ok(())
     }
 
     #[getter]
@@ -761,7 +920,12 @@ impl ContinuousSession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         let val = self.scores[idx];
         Some(if self.minimize { -val } else { val })
@@ -773,7 +937,12 @@ impl ContinuousSession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
     }
@@ -803,6 +972,9 @@ impl ContinuousSession {
             prefix_scores.extend(tail_scores);
             if let Some(cs) = &self.constraint_scorer {
                 prefix_cvs.extend(cs.eval_real(py, tail, self.n_genes)?);
+            } else {
+                prefix_cvs.clear();
+                self.has_external_cvs = false;
             }
         }
         self.scores = prefix_scores;
@@ -815,7 +987,12 @@ impl ContinuousSession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         if let Some(cv) = cvs {
             if cv[idx] > 0.0 || cv[idx].is_nan() {
@@ -863,6 +1040,7 @@ impl ContinuousSession {
     max_evals=None,
     eliminate_duplicates=false,
     pso_topology="gbest".to_string(),
+    fitness_capsule=None,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
@@ -902,6 +1080,7 @@ pub fn run_real_ga(
     max_evals: Option<usize>,
     eliminate_duplicates: bool,
     pso_topology: String,
+    fitness_capsule: Option<Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     if algorithm == "cmaes" || algorithm == "sep-cmaes" {
         if n_pop == 0 {
@@ -921,6 +1100,7 @@ pub fn run_real_ga(
         let scorer = RealScorer::from_py(
             n_genes,
             parallel_threshold,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -973,6 +1153,7 @@ pub fn run_real_ga(
             seed,
             parallel_threshold,
             minimize,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -1014,6 +1195,7 @@ pub fn run_real_ga(
         seed,
         parallel_threshold,
         minimize,
+        fitness_capsule,
         fitness_expr,
         fitness_batch,
         fitness_fn,

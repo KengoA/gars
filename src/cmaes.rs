@@ -7,7 +7,7 @@ use crate::{repair_real_pop, EarlyStopper, StopReason};
 /// Symmetric Jacobi eigendecomposition of a flat `n x n` matrix `work` in-place.
 /// Writes eigenvalues to `evals` and eigenvectors (column `col` of row `row` at `v[row * n + col]`)
 /// into `v`, with zero heap allocations.
-fn jacobi_eigen_flat(n: usize, a: &mut [f64], v: &mut [f64], evals: &mut [f64]) {
+pub(crate) fn jacobi_eigen_flat(n: usize, a: &mut [f64], v: &mut [f64], evals: &mut [f64]) {
     v.fill(0.0);
     for i in 0..n {
         v[i * n + i] = 1.0;

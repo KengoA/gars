@@ -1,0 +1,538 @@
+"""Optuna / OptunaHub ``BaseSampler`` adapter backed by ``gars`` ask-tell engines."""
+
+import importlib
+import math
+import random
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from gars.solver import (
+    ContinuousConfig,
+    ContinuousGA,
+    DiscreteConfig,
+    DiscreteGA,
+    MixedConfig,
+    MixedGA,
+)
+
+_CONSTRAINTS_KEY = "constraints"
+_MAX_DISCRETE_INT_SPAN = 10_000
+
+
+def _resolve_base_sampler(module_name: str = "optuna.samplers") -> type[Any]:
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return object
+    base = getattr(mod, "BaseSampler", object)
+    return base if isinstance(base, type) else object
+
+
+_BaseSampler: Any = _resolve_base_sampler()
+
+
+def _is_maximize_direction(direction: Any) -> bool:
+    name = str(getattr(direction, "name", direction)).upper()
+    return "MAXIMIZE" in name
+
+
+def _trial_state_name(state: Any) -> str:
+    return str(getattr(state, "name", state)).upper()
+
+
+@dataclass
+class _ParamSpec:
+    name: str
+    kind: str  # "discrete" or "continuous"
+    domain: list[int] | tuple[float, float]
+    decode: Callable[[int | float], Any]
+    encode: Callable[[Any], int | float]
+
+
+def _build_param_spec(name: str, dist: Any) -> _ParamSpec:
+    if hasattr(dist, "choices"):
+        choices = tuple(dist.choices)
+        if not choices:
+            raise ValueError(f"Categorical distribution {name!r} has empty choices")
+        return _ParamSpec(
+            name=name,
+            kind="discrete",
+            domain=list(range(len(choices))),
+            decode=lambda g: choices[int(round(float(g)))],
+            encode=lambda v: int(choices.index(v)),
+        )
+
+    if hasattr(dist, "low") and hasattr(dist, "high"):
+        raw_low = dist.low
+        raw_high = dist.high
+        is_int = (
+            isinstance(raw_low, int)
+            and not isinstance(raw_low, bool)
+            and isinstance(raw_high, int)
+            and not isinstance(raw_high, bool)
+        )
+        log = bool(getattr(dist, "log", False))
+        step_raw = getattr(dist, "step", None)
+
+        if is_int:
+            ilow = int(raw_low)
+            ihigh = int(raw_high)
+            istep = int(step_raw) if step_raw is not None else 1
+            if ilow == ihigh:
+                return _ParamSpec(
+                    name=name,
+                    kind="discrete",
+                    domain=[ilow],
+                    decode=lambda _g: ilow,
+                    encode=lambda _v: ilow,
+                )
+            if log:
+                lo_l, hi_l = math.log(ilow), math.log(ihigh)
+                return _ParamSpec(
+                    name=name,
+                    kind="continuous",
+                    domain=(lo_l, hi_l),
+                    decode=lambda g: min(
+                        ihigh, max(ilow, int(round(math.exp(float(g)))))
+                    ),
+                    encode=lambda v: math.log(
+                        max(float(ilow), min(float(ihigh), float(v)))
+                    ),
+                )
+            if (ihigh - ilow) // istep <= _MAX_DISCRETE_INT_SPAN:
+                vals = list(range(ilow, ihigh + 1, istep))
+                return _ParamSpec(
+                    name=name,
+                    kind="discrete",
+                    domain=vals,
+                    decode=lambda g: int(round(float(g))),
+                    encode=lambda v: min(
+                        ihigh,
+                        max(ilow, ilow + int(round((int(v) - ilow) / istep)) * istep),
+                    ),
+                )
+            return _ParamSpec(
+                name=name,
+                kind="continuous",
+                domain=(float(ilow), float(ihigh)),
+                decode=lambda g: min(
+                    ihigh,
+                    max(ilow, ilow + int(round((float(g) - ilow) / istep)) * istep),
+                ),
+                encode=lambda v: float(min(ihigh, max(ilow, int(v)))),
+            )
+
+        flow = float(raw_low)
+        fhigh = float(raw_high)
+        if flow == fhigh:
+            return _ParamSpec(
+                name=name,
+                kind="discrete",
+                domain=[0],
+                decode=lambda _g: flow,
+                encode=lambda _v: 0,
+            )
+        if log:
+            lo_l, hi_l = math.log(flow), math.log(fhigh)
+            return _ParamSpec(
+                name=name,
+                kind="continuous",
+                domain=(lo_l, hi_l),
+                decode=lambda g: min(fhigh, max(flow, math.exp(float(g)))),
+                encode=lambda v: math.log(max(flow, min(fhigh, float(v)))),
+            )
+        if step_raw is not None:
+            fstep = float(step_raw)
+            return _ParamSpec(
+                name=name,
+                kind="continuous",
+                domain=(flow, fhigh),
+                decode=lambda g: min(
+                    fhigh, max(flow, flow + round((float(g) - flow) / fstep) * fstep)
+                ),
+                encode=lambda v: min(fhigh, max(flow, float(v))),
+            )
+        return _ParamSpec(
+            name=name,
+            kind="continuous",
+            domain=(flow, fhigh),
+            decode=lambda g: float(g),
+            encode=lambda v: min(fhigh, max(flow, float(v))),
+        )
+
+    raise TypeError(f"Unsupported Optuna distribution for {name!r}: {dist!r}")
+
+
+def _sample_independent_dist(rng: random.Random, dist: Any) -> Any:
+    if hasattr(dist, "choices"):
+        choices = tuple(dist.choices)
+        if not choices:
+            raise ValueError("Categorical distribution has empty choices")
+        return choices[rng.randrange(len(choices))]
+    if hasattr(dist, "low") and hasattr(dist, "high"):
+        raw_low = dist.low
+        raw_high = dist.high
+        is_int = (
+            isinstance(raw_low, int)
+            and not isinstance(raw_low, bool)
+            and isinstance(raw_high, int)
+            and not isinstance(raw_high, bool)
+        )
+        log = bool(getattr(dist, "log", False))
+        step_raw = getattr(dist, "step", None)
+        if is_int:
+            ilow, ihigh = int(raw_low), int(raw_high)
+            if ilow == ihigh:
+                return ilow
+            if log:
+                u = rng.uniform(math.log(ilow), math.log(ihigh))
+                return min(ihigh, max(ilow, int(round(math.exp(u)))))
+            istep = int(step_raw) if step_raw is not None else 1
+            n_steps = (ihigh - ilow) // istep
+            return ilow + rng.randint(0, n_steps) * istep
+        flow, fhigh = float(raw_low), float(raw_high)
+        if flow == fhigh:
+            return flow
+        if log:
+            return min(
+                fhigh, max(flow, math.exp(rng.uniform(math.log(flow), math.log(fhigh))))
+            )
+        if step_raw is not None:
+            fstep = float(step_raw)
+            n_steps = int(round((fhigh - flow) / fstep))
+            return min(fhigh, max(flow, flow + rng.randint(0, max(0, n_steps)) * fstep))
+        return rng.uniform(flow, fhigh)
+    raise TypeError(f"Unsupported Optuna distribution: {dist!r}")
+
+
+class _BatchRuntime:
+    def __init__(
+        self,
+        signature_key: tuple[Any, ...],
+        specs: list[_ParamSpec],
+        engine: Any,
+        maximize_flags: list[bool],
+    ) -> None:
+        self.signature_key = signature_key
+        self.specs = specs
+        self.engine = engine
+        self.maximize_flags = maximize_flags
+        self.is_multi = len(maximize_flags) > 1
+        self.batch_candidates: list[list[Any]] = list(engine.ask())
+        self.next_cursor = 0
+        self.gen_id = 0
+        self.pending_map: dict[int, tuple[int, int]] = {}
+        self.recorded_objs: list[Any] = [None] * len(self.batch_candidates)
+        self.recorded_cvs: list[float] = [0.0] * len(self.batch_candidates)
+        self.has_any_cv = False
+        self.completed_slots = 0
+
+    def next_params(self, trial_number: int, rng: random.Random) -> dict[str, Any]:
+        if self.next_cursor < len(self.batch_candidates):
+            slot = self.next_cursor
+            self.next_cursor += 1
+            self.pending_map[trial_number] = (self.gen_id, slot)
+            raw = self.batch_candidates[slot]
+        else:
+            raw = self.batch_candidates[rng.randrange(len(self.batch_candidates))]
+        return {spec.name: spec.decode(g) for spec, g in zip(self.specs, raw)}
+
+    def record_result(
+        self,
+        trial_number: int,
+        values: Sequence[float] | None,
+        cv: float | None,
+    ) -> None:
+        entry = self.pending_map.pop(trial_number, None)
+        if entry is None or entry[0] != self.gen_id:
+            return
+        slot = entry[1]
+        if self.recorded_objs[slot] is not None:
+            return
+
+        if values is None:
+            self.recorded_objs[slot] = (
+                [float("nan")] * len(self.maximize_flags)
+                if self.is_multi
+                else float("nan")
+            )
+        elif self.is_multi:
+            self.recorded_objs[slot] = [
+                -float(v) if is_max else float(v)
+                for v, is_max in zip(values, self.maximize_flags)
+            ]
+        else:
+            v0 = float(values[0])
+            self.recorded_objs[slot] = -v0 if self.maximize_flags[0] else v0
+
+        if cv is not None:
+            self.has_any_cv = True
+            self.recorded_cvs[slot] = cv
+
+        self.completed_slots += 1
+        if self.completed_slots == len(self.batch_candidates):
+            cvs_arg = self.recorded_cvs if self.has_any_cv else None
+            self.engine.tell(self.recorded_objs, cvs_arg)
+            self.batch_candidates = list(self.engine.ask())
+            self.next_cursor = 0
+            self.gen_id += 1
+            self.pending_map.clear()
+            self.recorded_objs = [None] * len(self.batch_candidates)
+            self.recorded_cvs = [0.0] * len(self.batch_candidates)
+            self.has_any_cv = False
+            self.completed_slots = 0
+
+
+class GarsSampler(_BaseSampler):  # type: ignore[misc]
+    """Optuna / OptunaHub sampler backed by ``gars`` Rust ask-tell optimizers.
+
+    Automatically dispatches across :class:`~gars.DiscreteAskTell`,
+    :class:`~gars.ContinuousAskTell` (``"cmaes"``, ``"sep-cmaes"``, ``"pso"``, ``"ga"``),
+    :class:`~gars.MixedAskTell`, and multi-objective ``"nsga2"``, ``"nsga3"``,
+    and ``"moead"`` engines based on the study's search space and objective directions.
+    """
+
+    def __init__(
+        self,
+        *,
+        search_space: dict[str, Any] | None = None,
+        n_pop: int = 24,
+        n_breed: int | None = None,
+        n_mutate: int | None = None,
+        algorithm: str = "cmaes",
+        moo_algorithm: str = "nsga2",
+        n_partitions: int = 12,
+        crossover: str | None = None,
+        mutation: str = "gaussian",
+        mutation_sigma: float = 0.2,
+        pso_topology: str = "gbest",
+        seed: int | None = None,
+        constraints_func: Callable[[Any], Sequence[float]] | None = None,
+        eliminate_duplicates: bool = False,
+    ) -> None:
+        if n_pop < 2:
+            raise ValueError("n_pop must be >= 2")
+        self._explicit_search_space = (
+            dict(search_space) if search_space is not None else None
+        )
+        self._n_pop = n_pop
+        self._n_breed = n_breed if n_breed is not None else max(2, n_pop // 2)
+        self._n_mutate = n_mutate if n_mutate is not None else max(2, n_pop // 2)
+        self._algorithm = algorithm
+        self._moo_algorithm = moo_algorithm
+        self._n_partitions = n_partitions
+        self._crossover = crossover
+        self._mutation = mutation
+        self._mutation_sigma = mutation_sigma
+        self._pso_topology = pso_topology
+        self._seed = seed
+        self._rng = random.Random(seed)
+        self._constraints_func = constraints_func
+        self._eliminate_duplicates = eliminate_duplicates
+        self._runtime: _BatchRuntime | None = None
+
+    def reseed_rng(self) -> None:
+        """Reseed the sampler's internal RNG and reset active batch generation state."""
+        self._rng.seed()
+        self._seed = self._rng.randrange(1 << 63)
+        self._runtime = None
+
+    def infer_relative_search_space(self, study: Any, trial: Any) -> dict[str, Any]:
+        """Infer the fixed intersection search space across finished trials."""
+        del trial
+        if self._explicit_search_space is not None:
+            return dict(self._explicit_search_space)
+        trials = study.get_trials(deepcopy=False)
+        common: dict[str, Any] | None = None
+        for t in trials:
+            sname = _trial_state_name(getattr(t, "state", ""))
+            if not sname.endswith(("COMPLETE", "PRUNED")):
+                continue
+            dists = getattr(t, "distributions", None) or {}
+            if not dists:
+                continue
+            if common is None:
+                common = dict(dists)
+            else:
+                common = {
+                    k: v for k, v in common.items() if k in dists and dists[k] == v
+                }
+        return common or {}
+
+    def _study_maximize_flags(self, study: Any) -> list[bool]:
+        directions = getattr(study, "directions", None)
+        if directions is not None:
+            return [_is_maximize_direction(d) for d in directions]
+        return [_is_maximize_direction(getattr(study, "direction", "MINIMIZE"))]
+
+    def _create_engine(
+        self,
+        specs: list[_ParamSpec],
+        is_multi: bool,
+        seed_rows: list[list[Any]] | None,
+    ) -> Any:
+        kinds = {s.kind for s in specs}
+        next_seed = self._rng.randrange(1 << 63)
+        if kinds == {"discrete"}:
+            slots: list[list[int]] = [list(s.domain) for s in specs]  # type: ignore[arg-type]
+            d_xover = (
+                self._crossover
+                if self._crossover in ("uniform", "one_point", "two_point")
+                else "uniform"
+            )
+            d_cfg = DiscreteConfig(
+                n_pop=self._n_pop,
+                n_breed=self._n_breed,
+                n_mutate=self._n_mutate,
+                crossover=d_xover,
+                minimize=True,
+                seed=next_seed,
+                eliminate_duplicates=self._eliminate_duplicates,
+            )
+            d_ga = DiscreteGA(slots, d_cfg)
+            int_seeds = (
+                [[int(v) for v in row] for row in seed_rows] if seed_rows else None
+            )
+            if is_multi:
+                return d_ga.ask_tell_multi(
+                    algorithm=self._moo_algorithm,
+                    n_partitions=self._n_partitions,
+                    initial_population=int_seeds,
+                )
+            return d_ga.ask_tell(initial_population=int_seeds)
+
+        c_xover = self._crossover if self._crossover is not None else "sbx"
+        if kinds == {"continuous"}:
+            bounds: list[tuple[float, float]] = [
+                (float(s.domain[0]), float(s.domain[1])) for s in specs
+            ]
+            c_cfg = ContinuousConfig(
+                n_pop=self._n_pop,
+                n_breed=self._n_breed,
+                n_mutate=self._n_mutate,
+                crossover=c_xover,
+                mutation=self._mutation,
+                mutation_sigma=self._mutation_sigma,
+                algorithm=self._algorithm,
+                pso_topology=self._pso_topology,
+                minimize=True,
+                seed=next_seed,
+                eliminate_duplicates=self._eliminate_duplicates,
+            )
+            c_ga = ContinuousGA(bounds, c_cfg)
+            flt_seeds = (
+                [[float(v) for v in row] for row in seed_rows] if seed_rows else None
+            )
+            if is_multi:
+                return c_ga.ask_tell_multi(
+                    algorithm=self._moo_algorithm,
+                    n_partitions=self._n_partitions,
+                    initial_population=flt_seeds,
+                )
+            return c_ga.ask_tell(initial_population=flt_seeds)
+
+        variables: list[tuple[float, float] | list[int]] = [
+            (float(s.domain[0]), float(s.domain[1]))
+            if s.kind == "continuous"
+            else list(s.domain)  # type: ignore[arg-type]
+            for s in specs
+        ]
+        m_cfg = MixedConfig(
+            n_pop=self._n_pop,
+            n_breed=self._n_breed,
+            n_mutate=self._n_mutate,
+            crossover=c_xover,
+            mutation=self._mutation,
+            mutation_sigma=self._mutation_sigma,
+            minimize=True,
+            seed=next_seed,
+            eliminate_duplicates=self._eliminate_duplicates,
+        )
+        m_ga = MixedGA(variables, m_cfg)
+        if is_multi:
+            return m_ga.ask_tell_multi(
+                algorithm=self._moo_algorithm,
+                n_partitions=self._n_partitions,
+                initial_population=seed_rows or None,
+            )
+        return m_ga.ask_tell(initial_population=seed_rows or None)
+
+    def _collect_warm_start_rows(
+        self, study: Any, specs: list[_ParamSpec]
+    ) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for t in study.get_trials(deepcopy=False):
+            if not _trial_state_name(getattr(t, "state", "")).endswith("COMPLETE"):
+                continue
+            params = getattr(t, "params", None) or {}
+            if all(s.name in params for s in specs):
+                rows.append([s.encode(params[s.name]) for s in specs])
+                if len(rows) >= self._n_pop:
+                    break
+        return rows
+
+    def sample_relative(
+        self,
+        study: Any,
+        trial: Any,
+        search_space: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Sample joint parameter dictionary from the active ``gars`` ask-tell batch."""
+        if not search_space:
+            return {}
+        names = sorted(search_space.keys())
+        max_flags = self._study_maximize_flags(study)
+        sig_key = (
+            tuple(names),
+            tuple(max_flags),
+            tuple(repr(search_space[k]) for k in names),
+        )
+        if self._runtime is None or self._runtime.signature_key != sig_key:
+            specs = [_build_param_spec(k, search_space[k]) for k in names]
+            warm_rows = self._collect_warm_start_rows(study, specs)
+            engine = self._create_engine(specs, len(max_flags) > 1, warm_rows)
+            self._runtime = _BatchRuntime(sig_key, specs, engine, max_flags)
+
+        trial_num = int(getattr(trial, "number", 0))
+        return self._runtime.next_params(trial_num, self._rng)
+
+    def sample_independent(
+        self,
+        study: Any,
+        trial: Any,
+        param_name: str,
+        param_distribution: Any,
+    ) -> Any:
+        """Fallback independent sampler for initial discovery or dynamic parameters."""
+        del study, trial, param_name
+        return _sample_independent_dist(self._rng, param_distribution)
+
+    def after_trial(
+        self,
+        study: Any,
+        trial: Any,
+        state: Any,
+        values: Sequence[float] | None,
+    ) -> None:
+        """Record completed trial objective(s) and constraint violations into ``gars``."""
+        sname = _trial_state_name(state)
+        is_complete = sname.endswith("COMPLETE")
+        cv: float | None = None
+        if is_complete and self._constraints_func is not None:
+            c_vals = [float(v) for v in self._constraints_func(trial)]
+            storage = getattr(study, "_storage", None)
+            trial_id = getattr(trial, "_trial_id", None)
+            if storage is not None and trial_id is not None:
+                storage.set_trial_system_attr(trial_id, _CONSTRAINTS_KEY, c_vals)
+            cv = sum(max(0.0, v) for v in c_vals)
+        elif is_complete:
+            sys_attrs = getattr(trial, "system_attrs", None) or {}
+            if _CONSTRAINTS_KEY in sys_attrs:
+                cv = sum(max(0.0, float(v)) for v in sys_attrs[_CONSTRAINTS_KEY])
+
+        if self._runtime is None:
+            return
+        eff_vals = values if is_complete else None
+        trial_num = int(getattr(trial, "number", 0))
+        self._runtime.record_result(trial_num, eff_vals, cv)

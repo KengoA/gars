@@ -1,3 +1,4 @@
+mod ask_tell;
 mod cmaes;
 mod constraints;
 mod expr;
@@ -1149,7 +1150,7 @@ impl EarlyStopper {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn breed_pop(
+pub(crate) fn breed_pop(
     rng: &mut fastrand::Rng,
     pop: &[i64],
     scores: &[f64],
@@ -1373,6 +1374,7 @@ pub struct GASession {
     pop: Vec<i64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
+    has_external_cvs: bool,
     eval_count: usize,
 }
 
@@ -1459,6 +1461,7 @@ impl GASession {
             pop: vec![],
             scores: vec![],
             cvs: vec![],
+            has_external_cvs: false,
             eval_count: 0,
         })
     }
@@ -1609,6 +1612,7 @@ impl GASession {
             }
         }
         self.scores = scores;
+        self.has_external_cvs = false;
         self.cvs = match &self.constraint_scorer {
             Some(cs) => cs.eval_discrete(py, &self.pop, self.n_genes)?,
             None => vec![],
@@ -1623,7 +1627,12 @@ impl GASession {
                 "Population has not been evaluated; call evaluate() before breed()",
             ));
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let (new_pop, _, _) = breed_pop(
             &mut self.rng,
             &self.pop,
@@ -1640,6 +1649,7 @@ impl GASession {
         self.pop = new_pop;
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
         Ok(())
     }
 
@@ -1655,6 +1665,7 @@ impl GASession {
         );
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
     }
 
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -1662,7 +1673,12 @@ impl GASession {
         if cur_n > 0 && self.scores.len() != cur_n {
             self.evaluate(py)?;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let (new_pop, elite_scores, elite_cvs) = breed_pop(
             &mut self.rng,
             &self.pop,
@@ -1715,7 +1731,10 @@ impl GASession {
             self.unique,
         )?;
         self.pop.extend_from_slice(&extra);
-        if !self.eliminate_duplicates && self.scores.len() == prev_n {
+        if !self.eliminate_duplicates
+            && self.scores.len() == prev_n
+            && (!self.has_external_cvs || self.constraint_scorer.is_some())
+        {
             let prev_scores = std::mem::take(&mut self.scores);
             let prev_cvs = std::mem::take(&mut self.cvs);
             self.evaluate_tail(py, prev_n, prev_scores, prev_cvs)
@@ -1742,6 +1761,7 @@ impl GASession {
         self.pop = flat;
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
         Ok(())
     }
 
@@ -1754,16 +1774,95 @@ impl GASession {
         }
     }
 
+    #[setter]
+    fn set_scores(&mut self, scores: &Bound<'_, PyAny>) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        let mut vals = extract_f64_vec(scores)?;
+        if vals.len() != cur_n {
+            return Err(PyValueError::new_err(format!(
+                "scores length ({}) must match population size ({cur_n})",
+                vals.len()
+            )));
+        }
+        if self.minimize {
+            for s in &mut vals {
+                *s = -*s;
+            }
+        }
+        self.scores = vals;
+        if (self.constraint_scorer.is_some() || self.has_external_cvs) && self.cvs.len() != cur_n {
+            self.cvs = vec![0.0; cur_n];
+        }
+        Ok(())
+    }
+
     #[getter]
     fn constraint_violations(&self) -> Option<Vec<f64>> {
         let cur_n = self.pop.len() / self.n_genes;
-        self.constraint_scorer.as_ref().and_then(|_| {
-            if self.cvs.len() == cur_n {
-                Some(self.cvs.clone())
-            } else {
-                None
+        if (self.constraint_scorer.is_some() || self.has_external_cvs) && self.cvs.len() == cur_n {
+            Some(self.cvs.clone())
+        } else {
+            None
+        }
+    }
+
+    #[setter]
+    fn set_constraint_violations(&mut self, cvs: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        match ask_tell::extract_tell_cvs(cvs, cur_n)? {
+            Some(c) => {
+                self.cvs = c;
+                self.has_external_cvs = true;
             }
-        })
+            None => {
+                self.has_external_cvs = false;
+                if self.constraint_scorer.is_some() && self.scores.len() == cur_n {
+                    self.cvs = vec![0.0; cur_n];
+                } else {
+                    self.cvs.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (scores, constraint_violations=None))]
+    fn tell(
+        &mut self,
+        scores: &Bound<'_, PyAny>,
+        constraint_violations: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        let mut vals = extract_f64_vec(scores)?;
+        if vals.len() != cur_n {
+            return Err(PyValueError::new_err(format!(
+                "scores length ({}) must match population size ({cur_n})",
+                vals.len()
+            )));
+        }
+        let parsed_cvs = ask_tell::extract_tell_cvs(constraint_violations, cur_n)?;
+        if self.minimize {
+            for s in &mut vals {
+                *s = -*s;
+            }
+        }
+        self.scores = vals;
+        self.eval_count += cur_n;
+        match parsed_cvs {
+            Some(c) => {
+                self.cvs = c;
+                self.has_external_cvs = true;
+            }
+            None => {
+                self.has_external_cvs = false;
+                if self.constraint_scorer.is_some() {
+                    self.cvs = vec![0.0; cur_n];
+                } else {
+                    self.cvs.clear();
+                }
+            }
+        }
+        Ok(())
     }
 
     #[getter]
@@ -1772,7 +1871,12 @@ impl GASession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = constraints::best_index(&self.scores, cvs)?;
         let val = self.scores[idx];
         Some(if self.minimize { -val } else { val })
@@ -1784,7 +1888,12 @@ impl GASession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = constraints::best_index(&self.scores, cvs)?;
         Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
     }
@@ -1814,6 +1923,9 @@ impl GASession {
             prefix_scores.extend(tail_scores);
             if let Some(cs) = &self.constraint_scorer {
                 prefix_cvs.extend(cs.eval_discrete(py, tail, self.n_genes)?);
+            } else {
+                prefix_cvs.clear();
+                self.has_external_cvs = false;
             }
         }
         self.scores = prefix_scores;
@@ -1826,7 +1938,12 @@ impl GASession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = constraints::best_index(&self.scores, cvs)?;
         if let Some(cv) = cvs {
             if cv[idx] > 0.0 || cv[idx].is_nan() {
@@ -1998,11 +2115,248 @@ fn run_ga(
     ))
 }
 
+enum EvalPop {
+    Empty,
+    Discrete(Vec<i64>, usize),
+    Real(Vec<f64>, usize),
+}
+
+fn buffer_to_i64_vec(py: Python<'_>, buf: &PyUntypedBuffer) -> Option<PyResult<Vec<i64>>> {
+    if let Ok(b) = buf.as_typed::<i64>() {
+        return Some(b.to_vec(py));
+    }
+    if let Ok(b) = buf.as_typed::<i32>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<i16>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<i8>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<u32>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<u16>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    if let Ok(b) = buf.as_typed::<u8>() {
+        return Some(b.to_vec(py).map(|v| v.into_iter().map(i64::from).collect()));
+    }
+    None
+}
+
+fn extract_eval_population(
+    population: &Bound<'_, PyAny>,
+    discrete: Option<bool>,
+) -> PyResult<EvalPop> {
+    if !population.is_instance_of::<PyList>() && !population.is_instance_of::<PyTuple>() {
+        if let Ok(buf) = PyUntypedBuffer::get(population) {
+            if buf.dimensions() != 2 {
+                return Err(PyTypeError::new_err(format!(
+                    "Expected 2D population array, got {}D",
+                    buf.dimensions()
+                )));
+            }
+            let shape = buf.shape();
+            let (n_rows, n_genes) = (shape[0], shape[1]);
+            if n_rows == 0 {
+                return Ok(EvalPop::Empty);
+            }
+            if n_genes == 0 {
+                return Err(PyValueError::new_err("population rows cannot be empty"));
+            }
+            let py = population.py();
+            match discrete {
+                Some(true) => {
+                    if let Some(res) = buffer_to_i64_vec(py, &buf) {
+                        return Ok(EvalPop::Discrete(res?, n_genes));
+                    }
+                    return Err(PyTypeError::new_err(
+                        "Expected integer 2D array when discrete=True",
+                    ));
+                }
+                Some(false) => {
+                    if let Some(res) = buffer_to_f64_vec(py, &buf) {
+                        return Ok(EvalPop::Real(res?, n_genes));
+                    }
+                }
+                None => {
+                    if let Some(res) = buffer_to_i64_vec(py, &buf) {
+                        return Ok(EvalPop::Discrete(res?, n_genes));
+                    }
+                    if let Some(res) = buffer_to_f64_vec(py, &buf) {
+                        return Ok(EvalPop::Real(res?, n_genes));
+                    }
+                }
+            }
+        }
+    }
+
+    let rows: Vec<Vec<Bound<'_, PyAny>>> = population
+        .try_iter()?
+        .map(|row_res| {
+            let row = row_res?;
+            row.try_iter()?.collect::<PyResult<Vec<Bound<'_, PyAny>>>>()
+        })
+        .collect::<PyResult<_>>()?;
+    if rows.is_empty() {
+        return Ok(EvalPop::Empty);
+    }
+    let n_genes = rows[0].len();
+    if n_genes == 0 {
+        return Err(PyValueError::new_err("population rows cannot be empty"));
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if r.len() != n_genes {
+            return Err(PyValueError::new_err(format!(
+                "population row {i} has length {}, expected {n_genes}",
+                r.len()
+            )));
+        }
+    }
+    let use_discrete = match discrete {
+        Some(flag) => flag,
+        None => rows.iter().all(|r| {
+            r.iter().all(|item| {
+                !item.is_instance_of::<pyo3::types::PyFloat>() && item.extract::<i64>().is_ok()
+            })
+        }),
+    };
+    if use_discrete {
+        let mut flat = Vec::with_capacity(rows.len() * n_genes);
+        for r in &rows {
+            for item in r {
+                if item.is_instance_of::<pyo3::types::PyFloat>() {
+                    return Err(PyTypeError::new_err(
+                        "Expected integer gene values when discrete=True, got float",
+                    ));
+                }
+                flat.push(item.extract::<i64>()?);
+            }
+        }
+        Ok(EvalPop::Discrete(flat, n_genes))
+    } else {
+        let mut flat = Vec::with_capacity(rows.len() * n_genes);
+        for r in &rows {
+            for item in r {
+                flat.push(item.extract::<f64>()?);
+            }
+        }
+        Ok(EvalPop::Real(flat, n_genes))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (expr, population, discrete=None, parallel_threshold=4096))]
+fn eval_expr_batch(
+    expr: Bound<'_, PyAny>,
+    population: Bound<'_, PyAny>,
+    discrete: Option<bool>,
+    parallel_threshold: usize,
+) -> PyResult<Vec<f64>> {
+    let t = expr.cast::<PyTuple>()?;
+    if t.is_empty() {
+        return Err(PyValueError::new_err("Empty Expr tuple"));
+    }
+    match extract_eval_population(&population, discrete)? {
+        EvalPop::Empty => Ok(vec![]),
+        EvalPop::Discrete(flat, n_genes) => {
+            let compiled = expr::CompiledExpr::from_py_discrete_unbounded(&expr, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![0.0f64; n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(out_chunk, pop_chunk)| {
+                        compiled.eval_slice_i64(pop_chunk, n_genes, out_chunk);
+                    });
+            } else {
+                compiled.eval_slice_i64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+        EvalPop::Real(flat, n_genes) => {
+            let compiled = expr::CompiledExpr::from_py_real(&expr, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![0.0f64; n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(out_chunk, pop_chunk)| {
+                        compiled.eval_slice_f64(pop_chunk, n_genes, out_chunk);
+                    });
+            } else {
+                compiled.eval_slice_f64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (exprs, population, discrete=None, parallel_threshold=4096))]
+fn eval_multi_expr_batch(
+    exprs: Vec<Bound<'_, PyAny>>,
+    population: Bound<'_, PyAny>,
+    discrete: Option<bool>,
+    parallel_threshold: usize,
+) -> PyResult<Vec<Vec<f64>>> {
+    if exprs.is_empty() {
+        return Err(PyValueError::new_err("exprs cannot be empty"));
+    }
+    for e in &exprs {
+        let t = e.cast::<PyTuple>()?;
+        if t.is_empty() {
+            return Err(PyValueError::new_err("Empty Expr tuple"));
+        }
+    }
+    match extract_eval_population(&population, discrete)? {
+        EvalPop::Empty => Ok(vec![]),
+        EvalPop::Discrete(flat, n_genes) => {
+            let compiled = expr::CompiledMultiExpr::from_py_discrete_unbounded(exprs, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![Vec::new(); n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(rows_chunk, pop_chunk)| {
+                        compiled.eval_rows_i64(pop_chunk, n_genes, rows_chunk);
+                    });
+            } else {
+                compiled.eval_rows_i64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+        EvalPop::Real(flat, n_genes) => {
+            let compiled = expr::CompiledMultiExpr::from_py_real(exprs, n_genes)?;
+            let n_pop = flat.len() / n_genes;
+            let mut out = vec![Vec::new(); n_pop];
+            if compiled.should_parallelize(n_pop, n_genes, parallel_threshold) {
+                out.par_chunks_mut(64)
+                    .zip(flat.par_chunks(64 * n_genes))
+                    .for_each(|(rows_chunk, pop_chunk)| {
+                        compiled.eval_rows_f64(pop_chunk, n_genes, rows_chunk);
+                    });
+            } else {
+                compiled.eval_rows_f64(&flat, n_genes, &mut out);
+            }
+            Ok(out)
+        }
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GASession>()?;
     m.add_class::<real::ContinuousSession>()?;
     m.add_class::<mixed::MixedSession>()?;
+    m.add_class::<ask_tell::DiscreteAskTell>()?;
+    m.add_class::<ask_tell::ContinuousAskTell>()?;
+    m.add_class::<ask_tell::MixedAskTell>()?;
+    m.add_class::<ask_tell::DiscreteMultiAskTell>()?;
+    m.add_class::<ask_tell::ContinuousMultiAskTell>()?;
+    m.add_class::<ask_tell::MixedMultiAskTell>()?;
     m.add_function(wrap_pyfunction!(run_ga, m)?)?;
     m.add_function(wrap_pyfunction!(real::run_real_ga, m)?)?;
     m.add_function(wrap_pyfunction!(mixed::run_mixed_ga, m)?)?;
@@ -2010,5 +2364,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nsga2::run_continuous_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(mixed::run_mixed_nsga2, m)?)?;
     m.add_function(wrap_pyfunction!(nsga2::compute_hypervolume, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::py_non_dominated_sort, m)?)?;
+    m.add_function(wrap_pyfunction!(nsga2::py_crowding_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_expr_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_multi_expr_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(ask_tell::_unpickle_ask_tell, m)?)?;
     Ok(())
 }
