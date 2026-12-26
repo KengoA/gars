@@ -4,11 +4,11 @@ Genetic algorithm and evolutionary optimization solver for Python backed by Rust
 
 | Solver | Search Space | Single-Objective (`.fit`) | Multi-Objective (`.fit_multi`) | Evaluation |
 | --- | --- | --- | --- | --- |
-| `DiscreteGA` | `int` slots / permutations (`unique=True`) | `ga` (`uniform`, `one_point`, `two_point`) | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr`, `fitness_capsule` |
-| `ContinuousGA` | `float` bounds | `ga` (`sbx`, `blend`, `uniform`, `de`), `pso` (`gbest`, `lbest`), `cmaes`, `sep-cmaes` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` |
+| `DiscreteGA` | `int` slots / permutations (`unique=True`) | `ga` (`uniform`, `one_point`, `two_point`) | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr`, `fitness_capsule`, `objectives_capsule` |
+| `ContinuousGA` | `float` bounds | `ga` (`sbx`, `blend`, `uniform`, `de`), `pso` (`gbest`, `lbest`), `cmaes`, `sep-cmaes` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr`, `fitness_capsule`, `objectives_capsule` |
 | `MixedGA` | `int` + `float` variables | `ga` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` |
 
-Supports inequality (`g(x) <= 0`) and equality (`h(x) = 0`) constraints, `minimize=True`, `max_time` / `max_evals` / `patience` stopping, `eliminate_duplicates`, `initial_population`, and stateful `.session()` loops.
+Supports inequality (`g(x) <= 0`) and equality (`h(x) = 0`) constraints, `minimize=True`, `max_time` / `max_evals` / `patience` stopping, `eliminate_duplicates`, `initial_population`, stateful `.session()` loops, callback-free `.ask_tell()` / `.ask_tell_multi()` engines with `pickle` checkpointing, standalone `Expr.eval_batch()` / MOO kernels, and zero-dependency SciPy & Optuna integrations.
 
 > By default, solvers maximize `fitness` and `objectives`. Set `minimize=True` on the config (or pass `-f(x)`) to minimize.
 
@@ -112,9 +112,46 @@ res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
 )
 ```
 
+### Using `gars` as an Optimization Runtime
+
+Callback-free `.ask_tell()` / `.ask_tell_multi()` (with `pickle` checkpointing), standalone Rust kernels, and drop-in SciPy / Optuna adapters let external libraries drive `gars` directly:
+
+```python
+import pickle
+from gars import (
+    ContinuousConfig,
+    ContinuousGA,
+    GarsSampler,
+    crowding_distance,
+    genes,
+    non_dominated_sort,
+    scipy_minimize_method,
+    uniform_bounds,
+)
+
+# 1. Picklable ask-and-tell loop (GA, PSO, CMA-ES, NSGA-II/III, MOEA/D)
+opt = ContinuousGA(
+    uniform_bounds(3, -5.0, 5.0),
+    ContinuousConfig(n_pop=24, algorithm="cmaes", minimize=True, seed=42),
+).ask_tell()
+for _ in range(20):
+    xs = opt.ask()
+    opt.tell([sum(v * v for v in x) for x in xs])
+opt = pickle.loads(pickle.dumps(opt))
+
+# 2. Standalone expression VM & MOO kernels (no solver instantiation needed)
+scores = (genes[0] ** 2 + genes[1] ** 2).eval_batch([[1.0, 2.0], [3.0, 4.0]])
+fronts, ranks = non_dominated_sort([[1.0, 3.0], [3.0, 1.0], [0.5, 0.5]])
+crowd = crowding_distance([[1.0, 3.0], [3.0, 1.0]], front=fronts[0])
+
+# 3. SciPy minimize(method=...) and Optuna GarsSampler
+method = scipy_minimize_method(algorithm="cmaes", n_pop=48, seed=42)
+sampler = GarsSampler(n_pop=24, algorithm="cmaes", seed=42)
+```
+
 ## Documentation & Examples
 
 - **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](https://github.com/KengoA/gars/blob/main/docs/README.md)
-- **Full Reference** (configs, constraints, Expression DSL, `.session()`, `PyCapsule`): [python/gars/README.md](https://github.com/KengoA/gars/blob/main/python/gars/README.md)
+- **Full Reference** (configs, constraints, Expression DSL, `.session()`, `.ask_tell()`, `PyCapsule`, SciPy/Optuna): [python/gars/README.md](https://github.com/KengoA/gars/blob/main/python/gars/README.md)
 - **Runnable Examples**: [examples/README.md](https://github.com/KengoA/gars/blob/main/examples/README.md)
 - **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`): [BENCHMARKS.md](https://github.com/KengoA/gars/blob/main/BENCHMARKS.md)

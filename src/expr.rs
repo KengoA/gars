@@ -635,7 +635,25 @@ pub enum Reduction {
     Dot(Vec<f64>),
     DotNz(Vec<f64>),
     SumLookup(Vec<f64>),
-    TourLookup { table: Vec<f64>, stride: usize },
+    TourLookup {
+        table: Vec<f64>,
+        stride: usize,
+    },
+    CountDistinct,
+    CountDistinctLookup(Vec<i64>),
+    GroupCountMax,
+    GroupCountMaxLookup(Vec<i64>),
+    GroupSumMax {
+        dense_groups: Vec<i32>,
+        weights: Vec<f64>,
+        n_groups: usize,
+    },
+    BinLoadMax(Vec<f64>),
+    QuadForm {
+        matrix: Vec<f64>,
+        n: usize,
+        all_finite: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -673,8 +691,26 @@ fn is_cheap_select_ast(obj: &Bound<'_, PyAny>, budget: &mut usize) -> bool {
     *budget -= 1;
     match op {
         "pairwise_sum" | "sin" | "cos" | "exp" | "log" => false,
-        "const" | "gene" | "sum" | "dot" | "dot_nz" | "sum_lookup" | "tour_lookup" | "idx_i"
-        | "idx_j" | "gene_i" | "gene_j" | "lookup_pos" | "lookup_genes" => true,
+        "const"
+        | "gene"
+        | "sum"
+        | "dot"
+        | "dot_nz"
+        | "sum_lookup"
+        | "tour_lookup"
+        | "count_distinct"
+        | "count_distinct_lookup"
+        | "group_count_max"
+        | "group_count_max_lookup"
+        | "group_sum_max"
+        | "bin_load_max"
+        | "quad_form"
+        | "idx_i"
+        | "idx_j"
+        | "gene_i"
+        | "gene_j"
+        | "lookup_pos"
+        | "lookup_genes" => true,
         "neg" | "abs" | "sqrt" => {
             t.len() == 2
                 && t.get_item(1)
@@ -2047,13 +2083,350 @@ fn fill_reductions_f64_chunk(
                             *d = acc;
                         }
                     }
-                    Reduction::SumLookup(_) | Reduction::TourLookup { .. } => {
+                    Reduction::CountDistinct => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_count_distinct_f64(ind);
+                        }
+                    }
+                    Reduction::GroupSumMax {
+                        dense_groups,
+                        weights,
+                        n_groups,
+                    } => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_group_sum_max_f64(ind, dense_groups, weights, *n_groups);
+                        }
+                    }
+                    Reduction::QuadForm {
+                        matrix,
+                        n,
+                        all_finite,
+                    } => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_quad_form_f64(ind, matrix, *n, *all_finite);
+                        }
+                    }
+                    Reduction::SumLookup(_)
+                    | Reduction::TourLookup { .. }
+                    | Reduction::CountDistinctLookup(_)
+                    | Reduction::GroupCountMax
+                    | Reduction::GroupCountMaxLookup(_)
+                    | Reduction::BinLoadMax(_) => {
                         dst.fill(0.0);
                     }
                 }
             }
         }
     }
+}
+
+#[inline]
+fn eval_count_distinct_f64(ind: &[f64]) -> f64 {
+    if ind.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
+    }
+    if ind.len() <= 32 {
+        let mut seen = [0u64; 32];
+        let mut len = 0usize;
+        for &v in ind {
+            let bits = (v + 0.0).to_bits();
+            if !seen[..len].contains(&bits) {
+                seen[len] = bits;
+                len += 1;
+            }
+        }
+        return len as f64;
+    }
+    let mut buf: Vec<u64> = ind.iter().map(|&v| (v + 0.0).to_bits()).collect();
+    buf.sort_unstable();
+    buf.dedup();
+    buf.len() as f64
+}
+
+#[inline]
+fn eval_count_distinct_i64(ind: &[i64]) -> f64 {
+    if ind.len() <= 32 {
+        let mut seen = [0i64; 32];
+        let mut len = 0usize;
+        for &g in ind {
+            if !seen[..len].contains(&g) {
+                seen[len] = g;
+                len += 1;
+            }
+        }
+        return len as f64;
+    }
+    let mut buf = ind.to_vec();
+    buf.sort_unstable();
+    buf.dedup();
+    buf.len() as f64
+}
+
+#[inline]
+fn eval_count_distinct_lookup_i64(ind: &[i64], table: &[i64]) -> Option<f64> {
+    if ind.len() <= 32 {
+        let mut seen = [0i64; 32];
+        let mut len = 0usize;
+        for &g in ind {
+            let idx = usize::try_from(g).ok()?;
+            let grp = *table.get(idx)?;
+            if grp >= 0 && !seen[..len].contains(&grp) {
+                seen[len] = grp;
+                len += 1;
+            }
+        }
+        return Some(len as f64);
+    }
+    let mut buf = Vec::with_capacity(ind.len());
+    for &g in ind {
+        let idx = usize::try_from(g).ok()?;
+        let grp = *table.get(idx)?;
+        if grp >= 0 {
+            buf.push(grp);
+        }
+    }
+    buf.sort_unstable();
+    buf.dedup();
+    Some(buf.len() as f64)
+}
+
+#[inline]
+fn eval_group_count_max_i64(ind: &[i64], lookup: Option<&[i64]>) -> Option<f64> {
+    if ind.len() <= 32 {
+        let mut keys = [0i64; 32];
+        let mut counts = [0u32; 32];
+        let mut len = 0usize;
+        let mut max_c = 0u32;
+        for &g in ind {
+            let grp = match lookup {
+                Some(table) => {
+                    let idx = usize::try_from(g).ok()?;
+                    *table.get(idx)?
+                }
+                None => g,
+            };
+            if grp < 0 {
+                continue;
+            }
+            if let Some(pos) = keys[..len].iter().position(|&k| k == grp) {
+                counts[pos] += 1;
+                if counts[pos] > max_c {
+                    max_c = counts[pos];
+                }
+            } else {
+                keys[len] = grp;
+                counts[len] = 1;
+                len += 1;
+                if 1 > max_c {
+                    max_c = 1;
+                }
+            }
+        }
+        return Some(max_c as f64);
+    }
+    let mut buf = Vec::with_capacity(ind.len());
+    for &g in ind {
+        let grp = match lookup {
+            Some(table) => {
+                let idx = usize::try_from(g).ok()?;
+                *table.get(idx)?
+            }
+            None => g,
+        };
+        if grp >= 0 {
+            buf.push(grp);
+        }
+    }
+    if buf.is_empty() {
+        return Some(0.0);
+    }
+    buf.sort_unstable();
+    let mut max_c = 1usize;
+    let mut cur_c = 1usize;
+    for w in buf.windows(2) {
+        if w[0] == w[1] {
+            cur_c += 1;
+            if cur_c > max_c {
+                max_c = cur_c;
+            }
+        } else {
+            cur_c = 1;
+        }
+    }
+    Some(max_c as f64)
+}
+
+#[inline]
+fn eval_group_sum_max_f64(
+    ind: &[f64],
+    dense_groups: &[i32],
+    weights: &[f64],
+    n_groups: usize,
+) -> f64 {
+    if n_groups == 0 {
+        return 0.0;
+    }
+    let mut stack_sums = [0.0f64; 32];
+    let mut heap_sums;
+    let sums: &mut [f64] = if n_groups <= 32 {
+        &mut stack_sums[..n_groups]
+    } else {
+        heap_sums = vec![0.0f64; n_groups];
+        &mut heap_sums
+    };
+    for ((&v, &dg), &w) in ind.iter().zip(dense_groups.iter()).zip(weights.iter()) {
+        if dg >= 0 {
+            sums[dg as usize] += v * w;
+        }
+    }
+    let mut best = f64::NEG_INFINITY;
+    for &s in sums.iter() {
+        if s.is_nan() {
+            return f64::NAN;
+        }
+        if s > best {
+            best = s;
+        }
+    }
+    best
+}
+
+#[inline]
+fn eval_group_sum_max_i64(
+    ind: &[i64],
+    dense_groups: &[i32],
+    weights: &[f64],
+    n_groups: usize,
+) -> f64 {
+    if n_groups == 0 {
+        return 0.0;
+    }
+    let mut stack_sums = [0.0f64; 32];
+    let mut heap_sums;
+    let sums: &mut [f64] = if n_groups <= 32 {
+        &mut stack_sums[..n_groups]
+    } else {
+        heap_sums = vec![0.0f64; n_groups];
+        &mut heap_sums
+    };
+    for ((&g, &dg), &w) in ind.iter().zip(dense_groups.iter()).zip(weights.iter()) {
+        if dg >= 0 {
+            sums[dg as usize] += (g as f64) * w;
+        }
+    }
+    let mut best = f64::NEG_INFINITY;
+    for &s in sums.iter() {
+        if s.is_nan() {
+            return f64::NAN;
+        }
+        if s > best {
+            best = s;
+        }
+    }
+    best
+}
+
+#[inline]
+fn eval_bin_load_max_i64(ind: &[i64], weights: &[f64]) -> f64 {
+    if ind.len() <= 32 {
+        let mut keys = [0i64; 32];
+        let mut loads = [0.0f64; 32];
+        let mut len = 0usize;
+        for (&g, &w) in ind.iter().zip(weights.iter()) {
+            if g < 0 {
+                continue;
+            }
+            if let Some(pos) = keys[..len].iter().position(|&k| k == g) {
+                loads[pos] += w;
+            } else {
+                keys[len] = g;
+                loads[len] = w;
+                len += 1;
+            }
+        }
+        if len == 0 {
+            return 0.0;
+        }
+        let mut best = f64::NEG_INFINITY;
+        for &l in &loads[..len] {
+            if l.is_nan() {
+                return f64::NAN;
+            }
+            if l > best {
+                best = l;
+            }
+        }
+        return best;
+    }
+    let mut pairs: Vec<(i64, f64)> = ind
+        .iter()
+        .copied()
+        .zip(weights.iter().copied())
+        .filter(|&(b, _)| b >= 0)
+        .collect();
+    if pairs.is_empty() {
+        return 0.0;
+    }
+    pairs.sort_unstable_by_key(|p| p.0);
+    let mut cur_bin = pairs[0].0;
+    let mut cur_sum = 0.0f64;
+    let mut best = f64::NEG_INFINITY;
+    for (b, w) in pairs {
+        if b == cur_bin {
+            cur_sum += w;
+        } else {
+            if cur_sum.is_nan() {
+                return f64::NAN;
+            }
+            if cur_sum > best {
+                best = cur_sum;
+            }
+            cur_bin = b;
+            cur_sum = w;
+        }
+    }
+    if cur_sum.is_nan() {
+        return f64::NAN;
+    }
+    if cur_sum > best {
+        best = cur_sum;
+    }
+    best
+}
+
+#[inline]
+fn eval_quad_form_f64(ind: &[f64], matrix: &[f64], n: usize, all_finite: bool) -> f64 {
+    let mut total = 0.0f64;
+    for (i, &xi) in ind.iter().take(n).enumerate() {
+        if all_finite && xi == 0.0 {
+            continue;
+        }
+        let row = &matrix[i * n..(i + 1) * n];
+        let mut inner = 0.0f64;
+        for (&mij, &xj) in row.iter().zip(ind.iter()) {
+            inner += mij * xj;
+        }
+        total += xi * inner;
+    }
+    total
+}
+
+#[inline]
+fn eval_quad_form_i64(ind: &[i64], matrix: &[f64], n: usize, all_finite: bool) -> f64 {
+    let mut total = 0.0f64;
+    for (i, &gi) in ind.iter().take(n).enumerate() {
+        if all_finite && gi == 0 {
+            continue;
+        }
+        let xi = gi as f64;
+        let row = &matrix[i * n..(i + 1) * n];
+        let mut inner = 0.0f64;
+        for (&mij, &gj) in row.iter().zip(ind.iter()) {
+            inner += mij * (gj as f64);
+        }
+        total += xi * inner;
+    }
+    total
 }
 
 fn fill_reductions_i64_chunk(
@@ -2074,10 +2447,14 @@ fn fill_reductions_i64_chunk(
                 let mut s1 = 0.0;
                 let mut ok = true;
                 for &g in ind {
-                    let idx = g as usize;
-                    if let (Some(&v0), Some(&v1)) = (t0.get(idx), t1.get(idx)) {
-                        s0 += v0;
-                        s1 += v1;
+                    if let Ok(idx) = usize::try_from(g) {
+                        if let (Some(&v0), Some(&v1)) = (t0.get(idx), t1.get(idx)) {
+                            s0 += v0;
+                            s1 += v1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     } else {
                         ok = false;
                         break;
@@ -2187,7 +2564,8 @@ fn fill_reductions_i64_chunk(
                             let mut acc = 0.0;
                             let mut ok = true;
                             for &g in ind {
-                                if let Some(&v) = t.get(g as usize) {
+                                if let Some(&v) = usize::try_from(g).ok().and_then(|idx| t.get(idx))
+                                {
                                     acc += v;
                                 } else {
                                     ok = false;
@@ -2209,17 +2587,16 @@ fn fill_reductions_i64_chunk(
                             .zip(pop_chunk.chunks_exact(n_genes))
                             .enumerate()
                         {
-                            let first = ind[0] as usize;
-                            if first >= s {
+                            let Some(first) = usize::try_from(ind[0]).ok().filter(|&f| f < s)
+                            else {
                                 bad_mask |= 1u64 << k;
                                 continue;
-                            }
+                            };
                             let mut acc = 0.0;
                             let mut cur = first;
                             let mut ok = true;
                             for &g_next in &ind[1..] {
-                                let nxt = g_next as usize;
-                                if nxt < s {
+                                if let Some(nxt) = usize::try_from(g_next).ok().filter(|&x| x < s) {
                                     acc += tbl[cur * s + nxt];
                                     cur = nxt;
                                 } else {
@@ -2233,6 +2610,65 @@ fn fill_reductions_i64_chunk(
                             } else {
                                 bad_mask |= 1u64 << k;
                             }
+                        }
+                    }
+                    Reduction::CountDistinct => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_count_distinct_i64(ind);
+                        }
+                    }
+                    Reduction::CountDistinctLookup(t) => {
+                        for (k, (d, ind)) in dst
+                            .iter_mut()
+                            .zip(pop_chunk.chunks_exact(n_genes))
+                            .enumerate()
+                        {
+                            if let Some(val) = eval_count_distinct_lookup_i64(ind, t) {
+                                *d = val;
+                            } else {
+                                bad_mask |= 1u64 << k;
+                            }
+                        }
+                    }
+                    Reduction::GroupCountMax => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_group_count_max_i64(ind, None).unwrap_or(0.0);
+                        }
+                    }
+                    Reduction::GroupCountMaxLookup(t) => {
+                        for (k, (d, ind)) in dst
+                            .iter_mut()
+                            .zip(pop_chunk.chunks_exact(n_genes))
+                            .enumerate()
+                        {
+                            if let Some(val) = eval_group_count_max_i64(ind, Some(t)) {
+                                *d = val;
+                            } else {
+                                bad_mask |= 1u64 << k;
+                            }
+                        }
+                    }
+                    Reduction::GroupSumMax {
+                        dense_groups,
+                        weights,
+                        n_groups,
+                    } => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_group_sum_max_i64(ind, dense_groups, weights, *n_groups);
+                        }
+                    }
+                    Reduction::BinLoadMax(w) => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_bin_load_max_i64(ind, w);
+                        }
+                    }
+                    Reduction::QuadForm {
+                        matrix,
+                        n,
+                        all_finite,
+                    } => {
+                        for (d, ind) in dst.iter_mut().zip(pop_chunk.chunks_exact(n_genes)) {
+                            *d = eval_quad_form_i64(ind, matrix, *n, *all_finite);
                         }
                     }
                 }
@@ -2258,7 +2694,27 @@ fn fill_reductions_f64_row(reductions: &[Reduction], ind: &[f64], regs: &mut [f6
                 }
                 *reg = acc;
             }
-            Reduction::SumLookup(_) | Reduction::TourLookup { .. } => *reg = 0.0,
+            Reduction::CountDistinct => *reg = eval_count_distinct_f64(ind),
+            Reduction::GroupSumMax {
+                dense_groups,
+                weights,
+                n_groups,
+            } => {
+                *reg = eval_group_sum_max_f64(ind, dense_groups, weights, *n_groups);
+            }
+            Reduction::QuadForm {
+                matrix,
+                n,
+                all_finite,
+            } => {
+                *reg = eval_quad_form_f64(ind, matrix, *n, *all_finite);
+            }
+            Reduction::SumLookup(_)
+            | Reduction::TourLookup { .. }
+            | Reduction::CountDistinctLookup(_)
+            | Reduction::GroupCountMax
+            | Reduction::GroupCountMaxLookup(_)
+            | Reduction::BinLoadMax(_) => *reg = 0.0,
         }
     }
 }
@@ -2290,7 +2746,7 @@ fn fill_reductions_i64_row(reductions: &[Reduction], ind: &[i64], regs: &mut [f6
             Reduction::SumLookup(t) => {
                 let mut acc = 0.0;
                 for &g in ind {
-                    let Some(&v) = t.get(g as usize) else {
+                    let Some(&v) = usize::try_from(g).ok().and_then(|idx| t.get(idx)) else {
                         return false;
                     };
                     acc += v;
@@ -2300,27 +2756,66 @@ fn fill_reductions_i64_row(reductions: &[Reduction], ind: &[i64], regs: &mut [f6
             Reduction::TourLookup { table, stride } => {
                 let s = *stride;
                 let tbl = &table[..s * s];
-                let first = ind[0] as usize;
-                if first >= s {
+                let Some(first) = usize::try_from(ind[0]).ok().filter(|&f| f < s) else {
                     return false;
-                }
+                };
                 let mut acc = 0.0;
                 let mut cur = first;
                 for &g_next in &ind[1..] {
-                    let nxt = g_next as usize;
-                    if nxt < s {
-                        acc += tbl[cur * s + nxt];
-                        cur = nxt;
-                    } else {
+                    let Some(nxt) = usize::try_from(g_next).ok().filter(|&x| x < s) else {
                         return false;
-                    }
+                    };
+                    acc += tbl[cur * s + nxt];
+                    cur = nxt;
                 }
                 acc += tbl[cur * s + first];
                 *reg = acc;
             }
+            Reduction::CountDistinct => *reg = eval_count_distinct_i64(ind),
+            Reduction::CountDistinctLookup(t) => {
+                let Some(val) = eval_count_distinct_lookup_i64(ind, t) else {
+                    return false;
+                };
+                *reg = val;
+            }
+            Reduction::GroupCountMax => *reg = eval_group_count_max_i64(ind, None).unwrap_or(0.0),
+            Reduction::GroupCountMaxLookup(t) => {
+                let Some(val) = eval_group_count_max_i64(ind, Some(t)) else {
+                    return false;
+                };
+                *reg = val;
+            }
+            Reduction::GroupSumMax {
+                dense_groups,
+                weights,
+                n_groups,
+            } => {
+                *reg = eval_group_sum_max_i64(ind, dense_groups, weights, *n_groups);
+            }
+            Reduction::BinLoadMax(w) => *reg = eval_bin_load_max_i64(ind, w),
+            Reduction::QuadForm {
+                matrix,
+                n,
+                all_finite,
+            } => {
+                *reg = eval_quad_form_i64(ind, matrix, *n, *all_finite);
+            }
         }
     }
     true
+}
+
+fn validate_i64_lookup_slots(table_len: usize, slots: &[Vec<i64>], op: &str) -> PyResult<()> {
+    for (j, slot) in slots.iter().enumerate() {
+        for &v in slot {
+            if v < 0 || (v as usize) >= table_len {
+                return Err(PyValueError::new_err(format!(
+                    "{op} index {v} in slot {j} out of bounds for table length {table_len}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl CompiledExpr {
@@ -2335,6 +2830,11 @@ impl CompiledExpr {
 
     pub fn from_py(obj: &Bound<'_, PyAny>, slots: &[Vec<i64>]) -> PyResult<Self> {
         Self::compile(obj, slots, true)
+    }
+
+    pub fn from_py_discrete_unbounded(obj: &Bound<'_, PyAny>, n_genes: usize) -> PyResult<Self> {
+        let empty_slots = vec![vec![]; n_genes];
+        Self::compile(obj, &empty_slots, true)
     }
 
     pub fn from_py_real(obj: &Bound<'_, PyAny>, n_genes: usize) -> PyResult<Self> {
@@ -2457,16 +2957,7 @@ impl CompiledExpr {
                                 ));
                             }
                             let table: Vec<f64> = t.get_item(1)?.extract()?;
-                            for (j, slot) in slots.iter().enumerate() {
-                                for &v in slot {
-                                    if v < 0 || (v as usize) >= table.len() {
-                                        return Err(PyValueError::new_err(format!(
-                                            "sum_lookup index {v} in slot {j} out of bounds for table length {}",
-                                            table.len()
-                                        )));
-                                    }
-                                }
-                            }
+                            validate_i64_lookup_slots(table.len(), slots, &op)?;
                             let idx =
                                 Self::intern_reduction(reductions, Reduction::SumLookup(table));
                             code.push(ExprInstr::Reduction(idx));
@@ -2483,6 +2974,134 @@ impl CompiledExpr {
                             let idx = Self::intern_reduction(
                                 reductions,
                                 Reduction::TourLookup { table, stride },
+                            );
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "count_distinct" => {
+                            check_len(t, 1, &op)?;
+                            let idx = Self::intern_reduction(reductions, Reduction::CountDistinct);
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "count_distinct_lookup" => {
+                            check_len(t, 2, &op)?;
+                            if !allow_gene_lookup {
+                                return Err(PyValueError::new_err(
+                                    "count_distinct(lookup) is only supported on integer GA",
+                                ));
+                            }
+                            let table: Vec<i64> = t.get_item(1)?.extract()?;
+                            validate_i64_lookup_slots(table.len(), slots, &op)?;
+                            let idx = Self::intern_reduction(
+                                reductions,
+                                Reduction::CountDistinctLookup(table),
+                            );
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "group_count_max" => {
+                            check_len(t, 1, &op)?;
+                            if !allow_gene_lookup {
+                                return Err(PyValueError::new_err(
+                                    "group_count_max is only supported on integer GA",
+                                ));
+                            }
+                            let idx = Self::intern_reduction(reductions, Reduction::GroupCountMax);
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "group_count_max_lookup" => {
+                            check_len(t, 2, &op)?;
+                            if !allow_gene_lookup {
+                                return Err(PyValueError::new_err(
+                                    "group_count_max is only supported on integer GA",
+                                ));
+                            }
+                            let table: Vec<i64> = t.get_item(1)?.extract()?;
+                            validate_i64_lookup_slots(table.len(), slots, &op)?;
+                            let idx = Self::intern_reduction(
+                                reductions,
+                                Reduction::GroupCountMaxLookup(table),
+                            );
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "group_sum_max" => {
+                            check_len(t, 3, &op)?;
+                            let slot_groups: Vec<i64> = t.get_item(1)?.extract()?;
+                            if slot_groups.len() != n_genes {
+                                return Err(PyValueError::new_err(format!(
+                                    "group_sum_max slot_groups length {} != n_genes {n_genes}",
+                                    slot_groups.len()
+                                )));
+                            }
+                            let weights_opt: Option<Vec<f64>> = t.get_item(2)?.extract()?;
+                            let weights = match weights_opt {
+                                Some(w) => {
+                                    if w.len() != n_genes {
+                                        return Err(PyValueError::new_err(format!(
+                                            "group_sum_max weights length {} != n_genes {n_genes}",
+                                            w.len()
+                                        )));
+                                    }
+                                    w
+                                }
+                                None => vec![1.0; n_genes],
+                            };
+                            let mut map: HashMap<i64, i32> = HashMap::new();
+                            let mut dense_groups = Vec::with_capacity(n_genes);
+                            for &g in &slot_groups {
+                                if g < 0 {
+                                    dense_groups.push(-1);
+                                } else {
+                                    let next_id = map.len() as i32;
+                                    let d = *map.entry(g).or_insert(next_id);
+                                    dense_groups.push(d);
+                                }
+                            }
+                            let n_groups = map.len();
+                            let idx = Self::intern_reduction(
+                                reductions,
+                                Reduction::GroupSumMax {
+                                    dense_groups,
+                                    weights,
+                                    n_groups,
+                                },
+                            );
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "bin_load_max" => {
+                            check_len(t, 2, &op)?;
+                            if !allow_gene_lookup {
+                                return Err(PyValueError::new_err(
+                                    "bin_load_max is only supported on integer GA",
+                                ));
+                            }
+                            let weights: Vec<f64> = t.get_item(1)?.extract()?;
+                            if weights.len() != n_genes {
+                                return Err(PyValueError::new_err(format!(
+                                    "bin_load_max weights length {} != n_genes {n_genes}",
+                                    weights.len()
+                                )));
+                            }
+                            let idx =
+                                Self::intern_reduction(reductions, Reduction::BinLoadMax(weights));
+                            code.push(ExprInstr::Reduction(idx));
+                        }
+                        "quad_form" => {
+                            check_len(t, 2, &op)?;
+                            let matrix: Vec<Vec<f64>> = t.get_item(1)?.extract()?;
+                            if matrix.len() != n_genes {
+                                return Err(PyValueError::new_err(format!(
+                                    "quad_form matrix size {} != n_genes {n_genes}",
+                                    matrix.len()
+                                )));
+                            }
+                            let (flat, n) = flatten_square_matrix(matrix, slots, false, &op)?;
+                            let all_finite = flat.iter().all(|v| v.is_finite());
+                            let idx = Self::intern_reduction(
+                                reductions,
+                                Reduction::QuadForm {
+                                    matrix: flat,
+                                    n,
+                                    all_finite,
+                                },
                             );
                             code.push(ExprInstr::Reduction(idx));
                         }
@@ -2796,6 +3415,14 @@ impl CompiledExpr {
 impl CompiledMultiExpr {
     pub fn from_py(objs: Vec<Bound<'_, PyAny>>, slots: &[Vec<i64>]) -> PyResult<Self> {
         Self::compile(objs, slots, true)
+    }
+
+    pub fn from_py_discrete_unbounded(
+        objs: Vec<Bound<'_, PyAny>>,
+        n_genes: usize,
+    ) -> PyResult<Self> {
+        let empty_slots = vec![vec![]; n_genes];
+        Self::compile(objs, &empty_slots, true)
     }
 
     pub fn from_py_real(objs: Vec<Bound<'_, PyAny>>, n_genes: usize) -> PyResult<Self> {
