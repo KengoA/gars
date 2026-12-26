@@ -293,3 +293,370 @@ def test_domain_expr_aggregations():
         genes.quad_form([[1.0]]).eval_batch([[1.0, 2.0]])
     with pytest.raises(ValueError, match="out of bounds for table length"):
         DiscreteGA([[0, 5]]).fit(fitness_expr=genes.group_count_max([0, 1]))
+
+
+def test_session_external_scores_constraints_and_tell():
+    from gars import (
+        ContinuousConfig,
+        ContinuousGA,
+        DiscreteConfig,
+        DiscreteGA,
+        MixedConfig,
+        MixedGA,
+        uniform_bounds,
+        uniform_slots,
+    )
+
+    # 1. Discrete GASession: external score injection avoids redundant Python evaluation
+    eval_calls = 0
+
+    def counting_fn(ind: list[int]) -> float:
+        nonlocal eval_calls
+        eval_calls += 1
+        return float(sum(ind))
+
+    ga = DiscreteGA(
+        uniform_slots(4, 0, 10),
+        DiscreteConfig(n_pop=6, n_breed=4, n_mutate=2, unique=True, seed=11),
+    )
+    sess = ga.session(fitness=counting_fn, init_pop=False)
+    custom_pop = [
+        [0, 1, 2, 3],
+        [6, 7, 8, 9],
+        [1, 2, 3, 4],
+        [2, 3, 4, 5],
+        [3, 4, 5, 6],
+        [4, 5, 6, 7],
+    ]
+    sess.population = custom_pop
+    sess.scores = np.array([6.0, 30.0, 10.0, 14.0, 18.0, 22.0])
+    # Mark [6, 7, 8, 9] infeasible via 2D g(x) <= 0 matrix so [4, 5, 6, 7] (22.0) wins
+    sess.constraint_violations = [
+        [-1.0, 0.0],
+        [5.0, 2.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [-2.0, -1.0],
+    ]
+    assert sess.constraint_violations == pytest.approx([0.0, 7.0, 0.0, 0.0, 0.0, 0.0])
+    assert sess.best_individual == [4, 5, 6, 7]
+    assert sess.best_score == pytest.approx(22.0)
+    sess.breed()
+    assert eval_calls == 0  # Zero callback invocations needed for breeding!
+    assert sess.constraint_violations is None
+
+    # Clear & use sess.tell(...) then step() and add_random_pop()
+    sess.population = custom_pop
+    sess.tell([6.0, 30.0, 10.0, 14.0, 18.0, 22.0], [0.0, 4.0, 0.0, 0.0, 0.0, 0.0])
+    sess.constraint_violations = None
+    assert sess.constraint_violations is None
+    assert sess.best_score == pytest.approx(30.0)
+    sess.tell([6.0, 30.0, 10.0, 14.0, 18.0, 22.0], [0.0, 4.0, 0.0, 0.0, 0.0, 0.0])
+    sess.add_random_pop()
+    sess.step()
+    assert sess.best_score is not None
+
+    with pytest.raises(ValueError, match="scores length"):
+        sess.scores = [1.0]
+
+    # 2. ContinuousSession with minimize=True & external tell()
+    cga = ContinuousGA(
+        uniform_bounds(2, -5.0, 5.0),
+        ContinuousConfig(n_pop=4, n_breed=2, n_mutate=2, minimize=True, seed=5),
+    )
+    csess = cga.session(fitness_expr=genes[0] ** 2 + genes[1] ** 2, init_pop=False)
+    csess.population = [[3.0, 4.0], [0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]
+    # Minimize, but [0.0, 0.0] has cv = 1.5 > 0, so [1.0, 1.0] (score 2.0) is best
+    csess.tell([25.0, 0.0, 2.0, 8.0], [0.0, 1.5, 0.0, 0.0])
+    assert csess.scores == pytest.approx([25.0, 0.0, 2.0, 8.0])
+    assert csess.best_individual == pytest.approx([1.0, 1.0])
+    assert csess.best_score == pytest.approx(2.0)
+    csess.breed()
+    csess.mutate()
+
+    # 3. MixedSession with external scores & constraint_violations setters
+    mga = MixedGA(
+        [[0, 1, 2], (-1.0, 1.0)],
+        MixedConfig(n_pop=3, n_breed=2, n_mutate=1, minimize=True, seed=9),
+    )
+    msess = mga.session(fitness_expr=genes[0] + genes[1], init_pop=False)
+    msess.population = [[0, 0.5], [2, -0.5], [1, 0.25]]
+    msess.constraint_violations = [2.0, 0.0, 0.0]
+    msess.scores = [0.5, 1.5, 1.25]
+    assert msess.best_individual == [1, pytest.approx(0.25)]
+    assert msess.best_score == pytest.approx(1.25)
+    msess.tell([0.5, 1.5, 1.25])
+    assert msess.constraint_violations is None
+    assert msess.best_score == pytest.approx(0.5)
+    msess.breed()
+
+
+def test_single_objective_ask_tell_and_serialization():
+    import copy
+    import pickle
+
+    from gars import (
+        ContinuousAskTell,
+        ContinuousConfig,
+        ContinuousGA,
+        DiscreteAskTell,
+        DiscreteConfig,
+        DiscreteGA,
+        MixedAskTell,
+        MixedConfig,
+        MixedGA,
+        uniform_bounds,
+        uniform_slots,
+    )
+
+    # 1. DiscreteAskTell (unique=True, eliminate_duplicates=True, repair override, pickle)
+    dga = DiscreteGA(
+        uniform_slots(5, 0, 12),
+        DiscreteConfig(
+            n_pop=30,
+            n_breed=16,
+            n_mutate=12,
+            unique=True,
+            eliminate_duplicates=True,
+            seed=42,
+        ),
+    )
+    dopt = dga.ask_tell(initial_population=[[0, 1, 2, 3, 4]])
+    with pytest.raises(ValueError, match="No evaluations recorded yet"):
+        dopt.result()
+
+    for step in range(12):
+        if step == 5:
+            # Mid-run pickle & raw bytes round-trip determinism check
+            raw = dopt.to_bytes()
+            restored = DiscreteAskTell.from_bytes(raw)
+            pickled = pickle.loads(pickle.dumps(dopt))
+            cloned = copy.deepcopy(dopt)
+            cands = dopt.ask()
+            assert restored.ask() == cands
+            assert pickled.ask() == cands
+            assert cloned.ask() == cands
+            dopt = pickled
+        else:
+            cands = dopt.ask()
+
+        scores = [float(sum(ind)) for ind in cands]
+        # Constraint: sum(ind) <= 42 -> g(x) = sum(ind) - 42 <= 0
+        cvs = [[s - 42.0] for s in scores]
+        if step == 0:
+            dopt.tell(scores, cvs, candidates=cands)
+        else:
+            dopt.tell(np.asarray(scores), np.asarray(cvs))
+
+    dres = dopt.result()
+    assert dres.is_feasible
+    assert dres.best_score <= 42.0
+    assert dres.best_score >= 35.0
+    assert dopt.generation == 12
+    assert len(dopt.history) == 12
+
+    # Also exercise initial_population=None branch
+    dopt2 = dga.ask_tell()
+    c2 = dopt2.ask()
+    dopt2.tell([float(sum(r)) for r in c2])
+    assert dopt2.best_score is not None
+
+    # 2. ContinuousAskTell across ga, pso (gbest & lbest), cmaes, sep-cmaes
+    for algo, topo in [
+        ("ga", "gbest"),
+        ("pso", "gbest"),
+        ("pso", "lbest"),
+        ("cmaes", "gbest"),
+        ("sep-cmaes", "gbest"),
+    ]:
+        cga = ContinuousGA(
+            uniform_bounds(3, -4.0, 4.0),
+            ContinuousConfig(
+                n_pop=24,
+                n_breed=12,
+                n_mutate=12,
+                algorithm=algo,
+                pso_topology=topo,
+                minimize=True,
+                seed=123,
+            ),
+        )
+        copt = (
+            cga.ask_tell(initial_population=[[2.0, -2.0, 1.0]])
+            if algo == "cmaes"
+            else cga.ask_tell()
+        )
+        for step in range(25):
+            if step == 10:
+                clone_bytes = pickle.dumps(copt)
+                unpickled = pickle.loads(clone_bytes)
+                xs = copt.ask()
+                assert unpickled.ask() == xs
+                copt = unpickled
+            else:
+                xs = copt.ask()
+            # Minimize shifted sphere (x0 - 1)^2 + (x1 + 0.5)^2 + x2^2
+            vals = [(x[0] - 1.0) ** 2 + (x[1] + 0.5) ** 2 + x[2] ** 2 for x in xs]
+            if step == 0:
+                copt.tell(vals, candidates=xs)
+            else:
+                copt.tell(vals)
+
+        cres = copt.result()
+        assert cres.best_score < 0.25
+        assert copt.eval_count > 0
+
+    # 3. MixedAskTell preserving int/float gene types + constraints + pickle
+    mga = MixedGA(
+        [[0, 1, 2, 3], (-2.0, 2.0), [10, 20]],
+        MixedConfig(n_pop=20, n_breed=10, n_mutate=10, minimize=True, seed=77),
+    )
+    mopt = mga.ask_tell(initial_population=[[2, 1.5, 20]])
+    _ = mga.ask_tell()
+    for step in range(15):
+        if step == 6:
+            mopt = MixedAskTell.from_bytes(mopt.to_bytes())
+        xs = mopt.ask()
+        assert isinstance(xs[0][0], int)
+        assert isinstance(xs[0][1], float)
+        assert isinstance(xs[0][2], int)
+        vals = [float(x[0]) + (float(x[1]) - 0.5) ** 2 + float(x[2]) * 0.1 for x in xs]
+        # Require x[0] >= 1 -> g(x) = 1 - x[0] <= 0
+        cvs = [max(0.0, 1.0 - float(x[0])) for x in xs]
+        if step == 0:
+            mopt.tell(vals, cvs, candidates=xs)
+        else:
+            mopt.tell(vals, cvs)
+
+    mres = mopt.result()
+    assert mres.is_feasible
+    assert mres.best_individual[0] == 1
+    assert mres.best_individual[2] == 10
+    assert mres.best_individual[1] == pytest.approx(0.5, abs=0.15)
+
+    # Error handling & corrupted bytes checks
+    bad_opt = dga.ask_tell()
+    first_batch = bad_opt.ask()
+    with pytest.raises(ValueError, match="expected .* scores"):
+        bad_opt.tell([1.0])
+    bad_opt.tell([1.0] * len(first_batch))
+    with pytest.raises(ValueError, match="Call ask\\(\\) before tell\\(\\)"):
+        bad_opt.tell([1.0] * len(first_batch))
+    with pytest.raises(ValueError, match="bad header"):
+        DiscreteAskTell.from_bytes(b"not_gars")
+    with pytest.raises(ValueError, match="different optimizer class"):
+        ContinuousAskTell.from_bytes(dopt.to_bytes())
+    with pytest.raises(ValueError, match="Invalid or truncated"):
+        DiscreteAskTell.from_bytes(dopt.to_bytes()[:-5])
+    with pytest.raises(ValueError, match="Trailing bytes"):
+        DiscreteAskTell.from_bytes(dopt.to_bytes() + b"\x00")
+
+
+def test_multi_objective_ask_tell_and_serialization():
+    import pickle
+
+    from gars import (
+        ContinuousConfig,
+        ContinuousGA,
+        DiscreteConfig,
+        DiscreteGA,
+        MixedConfig,
+        MixedGA,
+        uniform_bounds,
+        uniform_slots,
+    )
+
+    # 1. DiscreteMultiAskTell (nsga2, minimize=False, constraints + pickle)
+    dga = DiscreteGA(
+        uniform_slots(4, 0, 8),
+        DiscreteConfig(
+            n_pop=24, n_breed=12, n_mutate=12, eliminate_duplicates=True, seed=31
+        ),
+    )
+    dm = dga.ask_tell_multi(algorithm="nsga2", initial_population=[[1, 2, 3, 4]])
+    _ = dga.ask_tell_multi(algorithm="nsga2")
+    with pytest.raises(ValueError, match="No evaluations recorded yet"):
+        dm.result()
+    for step in range(8):
+        if step == 4:
+            dm = pickle.loads(pickle.dumps(dm))
+        cands = dm.ask()
+        objs = [[float(sum(r)), float(-sum((v - 4) ** 2 for v in r))] for r in cands]
+        cvs = [max(0.0, float(sum(r)) - 24.0) for r in cands]
+        if step == 0:
+            dm.tell(objs, cvs, candidates=cands)
+        else:
+            dm.tell(objs, cvs)
+    d_pareto = dm.result()
+    front_inds, front_objs = dm.pareto_front
+    assert len(front_inds) >= 1
+    assert len(front_inds) == len(front_objs)
+    assert d_pareto.hypervolume([0.0, -70.0]) > 0.0
+
+    # 2. ContinuousMultiAskTell across nsga2, nsga3, moead (including crossover="de")
+    for algo, xover in [("nsga2", "sbx"), ("nsga3", "sbx"), ("moead", "de")]:
+        cga = ContinuousGA(
+            uniform_bounds(2, 0.0, 1.0),
+            ContinuousConfig(
+                n_pop=20,
+                n_breed=10,
+                n_mutate=10,
+                crossover=xover,
+                minimize=True,
+                seed=55,
+            ),
+        )
+        cm = (
+            cga.ask_tell_multi(
+                algorithm=algo, n_partitions=8, initial_population=[[0.5, 0.5]]
+            )
+            if algo == "nsga3"
+            else cga.ask_tell_multi(algorithm=algo, n_partitions=8)
+        )
+        for step in range(10):
+            if step == 5:
+                cm_copy = pickle.loads(pickle.dumps(cm))
+                xs = cm.ask()
+                assert cm_copy.ask() == xs
+                cm = cm_copy
+            else:
+                xs = cm.ask()
+            objs = [[x[0], (1.0 - x[0]) ** 2 + x[1] ** 2] for x in xs]
+            if step == 0:
+                cm.tell(objs, candidates=xs)
+            else:
+                cm.tell(np.asarray(objs, dtype=np.float64))
+        cres = cm.result()
+        assert cres.hypervolume([2.0, 3.0]) > 0.3
+
+    # 3. MixedMultiAskTell (nsga3 & moead + pickle)
+    for algo in ("nsga3", "moead"):
+        mga = MixedGA(
+            [[0, 1, 2], (0.0, 1.0)],
+            MixedConfig(n_pop=16, n_breed=8, n_mutate=8, minimize=True, seed=88),
+        )
+        mm = (
+            mga.ask_tell_multi(
+                algorithm=algo, n_partitions=6, initial_population=[[1, 0.4]]
+            )
+            if algo == "nsga3"
+            else mga.ask_tell_multi(algorithm=algo, n_partitions=6)
+        )
+        for step in range(6):
+            if step == 3:
+                mm = pickle.loads(pickle.dumps(mm))
+            xs = mm.ask()
+            assert isinstance(xs[0][0], int)
+            objs = [
+                [float(x[0]) + float(x[1]), (2.0 - float(x[0])) + (1.0 - float(x[1]))]
+                for x in xs
+            ]
+            if step == 0:
+                mm.tell(objs, candidates=xs)
+            else:
+                mm.tell(objs)
+        mfront_inds, _ = mm.pareto_front
+        assert len(mfront_inds) >= 1
+        assert isinstance(mfront_inds[0][0], int)
+        assert mm.result().hypervolume([5.0, 5.0]) > 0.0

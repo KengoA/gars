@@ -6,8 +6,14 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from gars._core import (
+    ContinuousAskTell,
+    ContinuousMultiAskTell,
     ContinuousSession,
+    DiscreteAskTell,
+    DiscreteMultiAskTell,
     GASession,
+    MixedAskTell,
+    MixedMultiAskTell,
     MixedSession,
     compute_hypervolume,
     run_continuous_nsga2,
@@ -941,6 +947,65 @@ class DiscreteGA:
             minimize=self.config.minimize,
         )
 
+    def ask_tell(
+        self,
+        *,
+        initial_population: Sequence[Sequence[int]] | None = None,
+    ) -> DiscreteAskTell:
+        """Create a callback-free, picklable :class:`DiscreteAskTell` optimizer."""
+        init_pop_list = (
+            [list(r) for r in initial_population]
+            if initial_population is not None
+            else None
+        )
+        return DiscreteAskTell(
+            self.slots,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.unique,
+            self.config.crossover,
+            self.config.selection,
+            self.config.tournament_k,
+            self.config.max_swaps,
+            self.config.seed,
+            self.config.parallel_threshold,
+            self.config.minimize,
+            self.config.eliminate_duplicates,
+            init_pop_list,
+        )
+
+    def ask_tell_multi(
+        self,
+        *,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
+        initial_population: Sequence[Sequence[int]] | None = None,
+    ) -> DiscreteMultiAskTell:
+        """Create a callback-free, picklable :class:`DiscreteMultiAskTell` optimizer."""
+        _validate_multi_args(algorithm, n_partitions)
+        init_pop_list = (
+            [list(r) for r in initial_population]
+            if initial_population is not None
+            else None
+        )
+        return DiscreteMultiAskTell(
+            self.slots,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.unique,
+            self.config.crossover,
+            self.config.max_swaps,
+            self.config.seed,
+            self.config.parallel_threshold,
+            self.config.minimize,
+            self.config.eliminate_duplicates,
+            algorithm,
+            n_partitions,
+            init_pop_list,
+        )
+
 
 GA = DiscreteGA
 GAConfig = DiscreteConfig
@@ -1307,6 +1372,64 @@ class ContinuousGA:
             minimize=self.config.minimize,
         )
 
+    def ask_tell(
+        self,
+        *,
+        initial_population: Sequence[Sequence[float]] | None = None,
+    ) -> ContinuousAskTell:
+        """Create a callback-free, picklable :class:`ContinuousAskTell` optimizer.
+
+        Supports ``algorithm`` in ``("ga", "pso", "cmaes", "sep-cmaes")``.
+        """
+        init_pop_list = _coerce_float_population(initial_population)
+        return ContinuousAskTell(
+            self.bounds,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.n_compound,
+            self.config.crossover,
+            self.config.selection,
+            self.config.tournament_k,
+            self.config.mutation,
+            self.config.mutation_sigma,
+            self.config.algorithm,
+            self.config.pso_topology,
+            self.config.seed,
+            self.config.parallel_threshold,
+            self.config.minimize,
+            self.config.eliminate_duplicates,
+            self.config.tol,
+            init_pop_list,
+        )
+
+    def ask_tell_multi(
+        self,
+        *,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
+        initial_population: Sequence[Sequence[float]] | None = None,
+    ) -> ContinuousMultiAskTell:
+        """Create a callback-free, picklable :class:`ContinuousMultiAskTell` optimizer."""
+        _validate_multi_args(algorithm, n_partitions)
+        init_pop_list = _coerce_float_population(initial_population)
+        return ContinuousMultiAskTell(
+            self.bounds,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.crossover,
+            self.config.mutation,
+            self.config.mutation_sigma,
+            self.config.seed,
+            self.config.parallel_threshold,
+            self.config.minimize,
+            self.config.eliminate_duplicates,
+            algorithm,
+            n_partitions,
+            init_pop_list,
+        )
+
 
 @dataclass
 class MixedConfig(ContinuousConfig):
@@ -1656,4 +1779,55 @@ class MixedGA:
             ranks=ranks,
             constraint_violations=cvs,
             minimize=self.config.minimize,
+        )
+
+    def ask_tell(
+        self,
+        *,
+        initial_population: Sequence[Sequence[int | float]] | None = None,
+    ) -> MixedAskTell:
+        """Create a callback-free, picklable :class:`MixedAskTell` optimizer."""
+        init_pop_list = _coerce_float_population(initial_population)
+        return MixedAskTell(
+            self.variables,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.crossover,
+            self.config.selection,
+            self.config.tournament_k,
+            self.config.mutation,
+            self.config.mutation_sigma,
+            self.config.seed,
+            self.config.parallel_threshold,
+            self.config.minimize,
+            self.config.eliminate_duplicates,
+            init_pop_list,
+        )
+
+    def ask_tell_multi(
+        self,
+        *,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
+        initial_population: Sequence[Sequence[int | float]] | None = None,
+    ) -> MixedMultiAskTell:
+        """Create a callback-free, picklable :class:`MixedMultiAskTell` optimizer."""
+        _validate_multi_args(algorithm, n_partitions)
+        init_pop_list = _coerce_float_population(initial_population)
+        return MixedMultiAskTell(
+            self.variables,
+            self.config.n_pop,
+            self.config.n_breed,
+            self.config.n_mutate,
+            self.config.crossover,
+            self.config.mutation,
+            self.config.mutation_sigma,
+            self.config.seed,
+            self.config.parallel_threshold,
+            self.config.minimize,
+            self.config.eliminate_duplicates,
+            algorithm,
+            n_partitions,
+            init_pop_list,
         )

@@ -215,7 +215,7 @@ pub(crate) fn crossover_real_pair(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn breed_real_pop(
+pub(crate) fn breed_real_pop(
     rng: &mut fastrand::Rng,
     pop: &[f64],
     scores: &[f64],
@@ -378,6 +378,7 @@ pub struct ContinuousSession {
     pop: Vec<f64>,
     scores: Vec<f64>,
     cvs: Vec<f64>,
+    has_external_cvs: bool,
     eval_count: usize,
 }
 
@@ -462,6 +463,7 @@ impl ContinuousSession {
             pop: vec![],
             scores: vec![],
             cvs: vec![],
+            has_external_cvs: false,
             eval_count: 0,
         })
     }
@@ -600,6 +602,7 @@ impl ContinuousSession {
             }
         }
         self.scores = scores;
+        self.has_external_cvs = false;
         self.cvs = match &self.constraint_scorer {
             Some(cs) => cs.eval_real(py, &self.pop, self.n_genes)?,
             None => vec![],
@@ -614,7 +617,12 @@ impl ContinuousSession {
                 "Population has not been evaluated; call evaluate() before breed()",
             ));
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let (new_pop, _, _) = breed_real_pop(
             &mut self.rng,
             &self.pop,
@@ -629,6 +637,7 @@ impl ContinuousSession {
         self.pop = new_pop;
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
         Ok(())
     }
 
@@ -643,6 +652,7 @@ impl ContinuousSession {
         );
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
     }
 
     fn step(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -650,7 +660,12 @@ impl ContinuousSession {
         if cur_n > 0 && self.scores.len() != cur_n {
             self.evaluate(py)?;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let (new_pop, elite_scores, elite_cvs) = breed_real_pop(
             &mut self.rng,
             &self.pop,
@@ -691,7 +706,10 @@ impl ContinuousSession {
         );
         crate::repair_real_pop(py, self.repair.as_ref(), &mut extra, &self.bounds)?;
         self.pop.extend_from_slice(&extra);
-        if !self.eliminate_duplicates && self.scores.len() == prev_n {
+        if !self.eliminate_duplicates
+            && self.scores.len() == prev_n
+            && (!self.has_external_cvs || self.constraint_scorer.is_some())
+        {
             let prev_scores = std::mem::take(&mut self.scores);
             let prev_cvs = std::mem::take(&mut self.cvs);
             self.evaluate_tail(py, prev_n, prev_scores, prev_cvs)
@@ -731,6 +749,7 @@ impl ContinuousSession {
         self.pop = flat;
         self.scores.clear();
         self.cvs.clear();
+        self.has_external_cvs = false;
         Ok(())
     }
 
@@ -743,16 +762,95 @@ impl ContinuousSession {
         }
     }
 
+    #[setter]
+    fn set_scores(&mut self, scores: &Bound<'_, PyAny>) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        let mut vals = crate::extract_f64_vec(scores)?;
+        if vals.len() != cur_n {
+            return Err(PyValueError::new_err(format!(
+                "scores length ({}) must match population size ({cur_n})",
+                vals.len()
+            )));
+        }
+        if self.minimize {
+            for s in &mut vals {
+                *s = -*s;
+            }
+        }
+        self.scores = vals;
+        if (self.constraint_scorer.is_some() || self.has_external_cvs) && self.cvs.len() != cur_n {
+            self.cvs = vec![0.0; cur_n];
+        }
+        Ok(())
+    }
+
     #[getter]
     fn constraint_violations(&self) -> Option<Vec<f64>> {
         let cur_n = self.pop.len() / self.n_genes;
-        self.constraint_scorer.as_ref().and_then(|_| {
-            if self.cvs.len() == cur_n {
-                Some(self.cvs.clone())
-            } else {
-                None
+        if (self.constraint_scorer.is_some() || self.has_external_cvs) && self.cvs.len() == cur_n {
+            Some(self.cvs.clone())
+        } else {
+            None
+        }
+    }
+
+    #[setter]
+    fn set_constraint_violations(&mut self, cvs: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        match crate::ask_tell::extract_tell_cvs(cvs, cur_n)? {
+            Some(c) => {
+                self.cvs = c;
+                self.has_external_cvs = true;
             }
-        })
+            None => {
+                self.has_external_cvs = false;
+                if self.constraint_scorer.is_some() && self.scores.len() == cur_n {
+                    self.cvs = vec![0.0; cur_n];
+                } else {
+                    self.cvs.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (scores, constraint_violations=None))]
+    fn tell(
+        &mut self,
+        scores: &Bound<'_, PyAny>,
+        constraint_violations: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let cur_n = self.pop.len() / self.n_genes;
+        let mut vals = crate::extract_f64_vec(scores)?;
+        if vals.len() != cur_n {
+            return Err(PyValueError::new_err(format!(
+                "scores length ({}) must match population size ({cur_n})",
+                vals.len()
+            )));
+        }
+        let parsed_cvs = crate::ask_tell::extract_tell_cvs(constraint_violations, cur_n)?;
+        if self.minimize {
+            for s in &mut vals {
+                *s = -*s;
+            }
+        }
+        self.scores = vals;
+        self.eval_count += cur_n;
+        match parsed_cvs {
+            Some(c) => {
+                self.cvs = c;
+                self.has_external_cvs = true;
+            }
+            None => {
+                self.has_external_cvs = false;
+                if self.constraint_scorer.is_some() {
+                    self.cvs = vec![0.0; cur_n];
+                } else {
+                    self.cvs.clear();
+                }
+            }
+        }
+        Ok(())
     }
 
     #[getter]
@@ -761,7 +859,12 @@ impl ContinuousSession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         let val = self.scores[idx];
         Some(if self.minimize { -val } else { val })
@@ -773,7 +876,12 @@ impl ContinuousSession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         Some(self.pop[idx * self.n_genes..(idx + 1) * self.n_genes].to_vec())
     }
@@ -803,6 +911,9 @@ impl ContinuousSession {
             prefix_scores.extend(tail_scores);
             if let Some(cs) = &self.constraint_scorer {
                 prefix_cvs.extend(cs.eval_real(py, tail, self.n_genes)?);
+            } else {
+                prefix_cvs.clear();
+                self.has_external_cvs = false;
             }
         }
         self.scores = prefix_scores;
@@ -815,7 +926,12 @@ impl ContinuousSession {
         if cur_n == 0 || self.scores.len() != cur_n {
             return None;
         }
-        let cvs = self.constraint_scorer.as_ref().map(|_| self.cvs.as_slice());
+        let has_c = self.constraint_scorer.is_some() || self.has_external_cvs;
+        let cvs = if has_c && self.cvs.len() == cur_n {
+            Some(self.cvs.as_slice())
+        } else {
+            None
+        };
         let idx = crate::constraints::best_index(&self.scores, cvs)?;
         if let Some(cv) = cvs {
             if cv[idx] > 0.0 || cv[idx].is_nan() {

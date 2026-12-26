@@ -1,8 +1,14 @@
 """gars: Generic genetic algorithm solver with a PyO3/Rayon Rust backend."""
 
 from gars._core import (
+    ContinuousAskTell,
+    ContinuousMultiAskTell,
     ContinuousSession,
+    DiscreteAskTell,
+    DiscreteMultiAskTell,
     GASession,
+    MixedAskTell,
+    MixedMultiAskTell,
     MixedSession,
     compute_hypervolume,
 )
@@ -63,19 +69,25 @@ from gars.solver import (
 __version__ = "0.11.2"
 
 __all__ = [
+    "ContinuousAskTell",
     "ContinuousConfig",
     "ContinuousGA",
+    "ContinuousMultiAskTell",
     "ContinuousResult",
     "ContinuousSession",
+    "DiscreteAskTell",
     "DiscreteConfig",
     "DiscreteGA",
+    "DiscreteMultiAskTell",
     "DiscreteResult",
     "GA",
     "GAConfig",
     "GAResult",
     "GASession",
+    "MixedAskTell",
     "MixedConfig",
     "MixedGA",
+    "MixedMultiAskTell",
     "MixedResult",
     "MixedSession",
     "ParetoResult",
