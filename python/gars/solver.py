@@ -263,11 +263,14 @@ def _validate_real_fitness_args(
     fitness: Callable[[list[Any]], float] | None,
     fitness_batch: Callable[[list[list[Any]]], Iterable[float]] | None,
     fitness_expr: ExprLike | None,
+    fitness_capsule: Any | None = None,
 ) -> tuple[Any, ...] | None:
-    provided = sum(x is not None for x in (fitness, fitness_batch, fitness_expr))
+    provided = sum(
+        x is not None for x in (fitness, fitness_batch, fitness_expr, fitness_capsule)
+    )
     if provided != 1:
         raise ValueError(
-            "Provide exactly one of fitness, fitness_batch, or fitness_expr"
+            "Provide exactly one of fitness, fitness_batch, fitness_expr, or fitness_capsule"
         )
     return _expr_node(fitness_expr) if fitness_expr is not None else None
 
@@ -276,13 +279,20 @@ def _validate_objectives_args(
     objectives: Callable[[list[Any]], Sequence[float]] | None,
     objectives_batch: Callable[[list[list[Any]]], Iterable[Iterable[float]]] | None,
     objectives_expr: Sequence[ExprLike] | None,
+    objectives_capsule: Any | None = None,
 ) -> list[tuple[Any, ...]] | None:
     provided = sum(
-        x is not None for x in (objectives, objectives_batch, objectives_expr)
+        x is not None
+        for x in (
+            objectives,
+            objectives_batch,
+            objectives_expr,
+            objectives_capsule,
+        )
     )
     if provided != 1:
         raise ValueError(
-            "Provide exactly one of objectives, objectives_batch, or objectives_expr"
+            "Provide exactly one of objectives, objectives_batch, objectives_expr, or objectives_capsule"
         )
     return (
         [_expr_node(e) for e in objectives_expr]
@@ -853,6 +863,7 @@ class DiscreteGA:
         objectives_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
         | None = None,
         objectives_expr: Sequence[ExprLike] | None = None,
+        objectives_capsule: Any | None = None,
         on_generation: Callable[[int, int], bool | None] | None = None,
         constraints: Callable[[list[int]], Sequence[float]] | None = None,
         constraints_batch: Callable[[list[list[int]]], Iterable[Iterable[float]]]
@@ -886,6 +897,7 @@ class DiscreteGA:
                     objectives,
                     objectives_batch,
                     objectives_expr,
+                    objectives_capsule,
                     constraints,
                     constraints_batch,
                     constraints_expr,
@@ -895,7 +907,7 @@ class DiscreteGA:
                 ),
             )
         expr_nodes = _validate_objectives_args(
-            objectives, objectives_batch, objectives_expr
+            objectives, objectives_batch, objectives_expr, objectives_capsule
         )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
@@ -938,6 +950,7 @@ class DiscreteGA:
             self.config.max_time,
             self.config.max_evals,
             self.config.eliminate_duplicates,
+            objectives_capsule,
         )
         return ParetoResult(
             population=pop,
@@ -1068,6 +1081,7 @@ class ContinuousGA:
         fitness: Callable[[list[float]], float] | None = None,
         fitness_batch: Callable[[list[list[float]]], Iterable[float]] | None = None,
         fitness_expr: ExprLike | None = None,
+        fitness_capsule: Any | None = None,
         init_pop: bool = True,
         constraints: Callable[[list[float]], Sequence[float]] | None = None,
         constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
@@ -1104,6 +1118,7 @@ class ContinuousGA:
                     fitness,
                     fitness_batch,
                     fitness_expr,
+                    fitness_capsule,
                     constraints,
                     constraints_batch,
                     constraints_expr,
@@ -1112,7 +1127,9 @@ class ContinuousGA:
                     eq_constraints_expr,
                 ),
             )
-        expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
+        expr_node = _validate_real_fitness_args(
+            fitness, fitness_batch, fitness_expr, fitness_capsule
+        )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
         )
@@ -1147,6 +1164,7 @@ class ContinuousGA:
             self.config.eq_tol,
             repair,
             self.config.eliminate_duplicates,
+            fitness_capsule,
         )
 
     def fit(
@@ -1155,6 +1173,7 @@ class ContinuousGA:
         fitness: Callable[[list[float]], float] | None = None,
         fitness_batch: Callable[[list[list[float]]], Iterable[float]] | None = None,
         fitness_expr: ExprLike | None = None,
+        fitness_capsule: Any | None = None,
         on_generation: Callable[[int, float], bool | None] | None = None,
         constraints: Callable[[list[float]], Sequence[float]] | None = None,
         constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
@@ -1179,6 +1198,8 @@ class ContinuousGA:
                 returns directly.
             fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
                 evaluated natively in Rust.
+            fitness_capsule: ``PyCapsule`` named ``"gars.real_batch_scorer"``
+                wrapping a native C/Rust ``RealCapsuleScorer``.
             on_generation: Optional callback ``(gen, best_score) -> bool | None``.
             constraints: Per-individual inequality constraint ``(ind) -> [g1, ...]``
                 where ``g(x) <= 0`` is feasible.
@@ -1214,6 +1235,7 @@ class ContinuousGA:
                     fitness,
                     fitness_batch,
                     fitness_expr,
+                    fitness_capsule,
                     constraints,
                     constraints_batch,
                     constraints_expr,
@@ -1222,7 +1244,9 @@ class ContinuousGA:
                     eq_constraints_expr,
                 ),
             )
-        expr_node = _validate_real_fitness_args(fitness, fitness_batch, fitness_expr)
+        expr_node = _validate_real_fitness_args(
+            fitness, fitness_batch, fitness_expr, fitness_capsule
+        )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
         )
@@ -1266,6 +1290,7 @@ class ContinuousGA:
             self.config.max_evals,
             self.config.eliminate_duplicates,
             self.config.pso_topology,
+            fitness_capsule,
         )
         return ContinuousResult(
             population=pop,
@@ -1282,6 +1307,7 @@ class ContinuousGA:
         objectives_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
         | None = None,
         objectives_expr: Sequence[ExprLike] | None = None,
+        objectives_capsule: Any | None = None,
         on_generation: Callable[[int, int], bool | None] | None = None,
         constraints: Callable[[list[float]], Sequence[float]] | None = None,
         constraints_batch: Callable[[list[list[float]]], Iterable[Iterable[float]]]
@@ -1315,6 +1341,7 @@ class ContinuousGA:
                     objectives,
                     objectives_batch,
                     objectives_expr,
+                    objectives_capsule,
                     constraints,
                     constraints_batch,
                     constraints_expr,
@@ -1324,7 +1351,7 @@ class ContinuousGA:
                 ),
             )
         expr_nodes = _validate_objectives_args(
-            objectives, objectives_batch, objectives_expr
+            objectives, objectives_batch, objectives_expr, objectives_capsule
         )
         c_nodes = _validate_constraint_args(
             constraints, constraints_batch, constraints_expr
@@ -1363,6 +1390,7 @@ class ContinuousGA:
             self.config.max_time,
             self.config.max_evals,
             self.config.eliminate_duplicates,
+            objectives_capsule,
         )
         return ParetoResult(
             population=pop,

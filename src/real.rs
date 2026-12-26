@@ -1,10 +1,34 @@
+use std::ffi::c_void;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyCapsule;
 use rayon::prelude::*;
 
 use crate::expr::CompiledExpr;
 
+const REAL_CAPSULE_NAME: &[u8] = b"gars.real_batch_scorer\0";
+
+type RealBatchScorerFn = unsafe extern "C" fn(
+    rows: *const f64,
+    n_pop: usize,
+    n_genes: usize,
+    out_scores: *mut f64,
+    user_data: *const c_void,
+);
+
+#[repr(C)]
+struct RawRealCapsuleScorer {
+    func: Option<RealBatchScorerFn>,
+    user_data: usize,
+}
+
 pub(crate) enum RealScorer {
+    Capsule {
+        func: RealBatchScorerFn,
+        user_data: usize,
+        _keepalive: Py<PyAny>,
+    },
     Expr {
         expr: CompiledExpr,
         par_threshold: usize,
@@ -17,11 +41,30 @@ impl RealScorer {
     pub(crate) fn from_py(
         n_genes: usize,
         parallel_threshold: usize,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        if let Some(expr_obj) = fitness_expr {
+        if let Some(cap_obj) = fitness_capsule {
+            let cap = cap_obj.cast::<PyCapsule>()?;
+            let ptr = cap
+                .pointer_checked(Some(unsafe {
+                    std::ffi::CStr::from_bytes_with_nul_unchecked(REAL_CAPSULE_NAME)
+                }))?
+                .as_ptr() as *const RawRealCapsuleScorer;
+            let cs = unsafe { &*ptr };
+            let Some(func) = cs.func else {
+                return Err(PyValueError::new_err(
+                    "RealCapsuleScorer.func cannot be null",
+                ));
+            };
+            Ok(Self::Capsule {
+                func,
+                user_data: cs.user_data,
+                _keepalive: cap_obj.unbind(),
+            })
+        } else if let Some(expr_obj) = fitness_expr {
             let expr = CompiledExpr::from_py_real(&expr_obj, n_genes)?;
             Ok(Self::Expr {
                 expr,
@@ -33,7 +76,7 @@ impl RealScorer {
             Ok(Self::Single(single_cb.unbind()))
         } else {
             Err(PyValueError::new_err(
-                "Provide one of fitness_expr, fitness_batch, or fitness",
+                "Provide one of fitness_capsule, fitness_expr, fitness_batch, or fitness",
             ))
         }
     }
@@ -49,6 +92,19 @@ impl RealScorer {
         }
         let n_pop = pop.len() / n_genes;
         match self {
+            Self::Capsule {
+                func, user_data, ..
+            } => {
+                let mut out = vec![0.0f64; n_pop];
+                let ptr = pop.as_ptr();
+                let out_ptr = out.as_mut_ptr();
+                let ud = *user_data as *const c_void;
+                let f = *func;
+                unsafe {
+                    f(ptr, n_pop, n_genes, out_ptr, ud);
+                }
+                Ok(out)
+            }
             Self::Expr {
                 expr,
                 par_threshold,
@@ -397,6 +453,7 @@ impl ContinuousSession {
         seed: Option<u64>,
         parallel_threshold: usize,
         minimize: bool,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
         fitness_expr: Option<Bound<'_, PyAny>>,
         fitness_batch: Option<Bound<'_, PyAny>>,
         fitness_fn: Option<Bound<'_, PyAny>>,
@@ -427,6 +484,7 @@ impl ContinuousSession {
         let scorer = RealScorer::from_py(
             n_genes,
             parallel_threshold,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -499,6 +557,7 @@ impl ContinuousSession {
         eq_tol=1e-6,
         repair=None,
         eliminate_duplicates=false,
+        fitness_capsule=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -529,6 +588,7 @@ impl ContinuousSession {
         eq_tol: f64,
         repair: Option<Bound<'_, PyAny>>,
         eliminate_duplicates: bool,
+        fitness_capsule: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut session = Self::build(
             bounds,
@@ -543,6 +603,7 @@ impl ContinuousSession {
             seed,
             parallel_threshold,
             minimize,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -979,6 +1040,7 @@ impl ContinuousSession {
     max_evals=None,
     eliminate_duplicates=false,
     pso_topology="gbest".to_string(),
+    fitness_capsule=None,
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn run_real_ga(
@@ -1018,6 +1080,7 @@ pub fn run_real_ga(
     max_evals: Option<usize>,
     eliminate_duplicates: bool,
     pso_topology: String,
+    fitness_capsule: Option<Bound<'_, PyAny>>,
 ) -> PyResult<(Vec<Vec<f64>>, Vec<f64>, Option<Vec<f64>>, Vec<f64>)> {
     if algorithm == "cmaes" || algorithm == "sep-cmaes" {
         if n_pop == 0 {
@@ -1037,6 +1100,7 @@ pub fn run_real_ga(
         let scorer = RealScorer::from_py(
             n_genes,
             parallel_threshold,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -1089,6 +1153,7 @@ pub fn run_real_ga(
             seed,
             parallel_threshold,
             minimize,
+            fitness_capsule,
             fitness_expr,
             fitness_batch,
             fitness_fn,
@@ -1130,6 +1195,7 @@ pub fn run_real_ga(
         seed,
         parallel_threshold,
         minimize,
+        fitness_capsule,
         fitness_expr,
         fitness_batch,
         fitness_fn,

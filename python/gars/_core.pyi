@@ -101,6 +101,7 @@ class ContinuousSession:
         eq_tol: float = 1e-6,
         repair: Callable[[list[float]], Sequence[float]] | None = None,
         eliminate_duplicates: bool = False,
+        fitness_capsule: Any | None = None,
     ) -> None: ...
     def create_random_pop(self) -> None: ...
     def evaluate(self) -> None: ...
@@ -206,6 +207,7 @@ def run_real_ga(
     max_evals: int | None = None,
     eliminate_duplicates: bool = False,
     pso_topology: str = "gbest",
+    fitness_capsule: Any | None = None,
 ) -> tuple[list[list[float]], list[float], list[float] | None, list[float]]: ...
 def run_discrete_nsga2(
     slots: list[list[int]],
@@ -239,6 +241,7 @@ def run_discrete_nsga2(
     max_time: float | None = None,
     max_evals: int | None = None,
     eliminate_duplicates: bool = False,
+    objectives_capsule: Any | None = None,
 ) -> tuple[list[list[int]], list[list[float]], list[int], list[float] | None]: ...
 def run_continuous_nsga2(
     bounds: list[tuple[float, float]],
@@ -272,6 +275,7 @@ def run_continuous_nsga2(
     max_time: float | None = None,
     max_evals: int | None = None,
     eliminate_duplicates: bool = False,
+    objectives_capsule: Any | None = None,
 ) -> tuple[list[list[float]], list[list[float]], list[int], list[float] | None]: ...
 
 class MixedSession:

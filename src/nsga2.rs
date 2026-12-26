@@ -1,11 +1,61 @@
+use std::ffi::c_void;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyCapsule;
 use rayon::prelude::*;
 
 use crate::constraints::ConstraintScorer;
 use crate::expr::CompiledMultiExpr;
 
+const MULTI_CAPSULE_NAME: &[u8] = b"gars.multi_batch_scorer\0";
+const REAL_MULTI_CAPSULE_NAME: &[u8] = b"gars.real_multi_batch_scorer\0";
+
+type DiscreteMultiScorerFn = unsafe extern "C" fn(
+    rows: *const i64,
+    n_pop: usize,
+    n_genes: usize,
+    n_obj: usize,
+    out_objs: *mut f64,
+    user_data: *const c_void,
+);
+
+type RealMultiScorerFn = unsafe extern "C" fn(
+    rows: *const f64,
+    n_pop: usize,
+    n_genes: usize,
+    n_obj: usize,
+    out_objs: *mut f64,
+    user_data: *const c_void,
+);
+
+#[repr(C)]
+struct RawDiscreteMultiCapsule {
+    func: Option<DiscreteMultiScorerFn>,
+    user_data: usize,
+    n_obj: usize,
+}
+
+#[repr(C)]
+struct RawRealMultiCapsule {
+    func: Option<RealMultiScorerFn>,
+    user_data: usize,
+    n_obj: usize,
+}
+
 enum MultiScorer {
+    DiscreteCapsule {
+        func: DiscreteMultiScorerFn,
+        user_data: usize,
+        n_obj: usize,
+        _keepalive: Py<PyAny>,
+    },
+    RealCapsule {
+        func: RealMultiScorerFn,
+        user_data: usize,
+        n_obj: usize,
+        _keepalive: Py<PyAny>,
+    },
     Expr {
         multi: CompiledMultiExpr,
         par_threshold: usize,
@@ -18,11 +68,36 @@ impl MultiScorer {
     fn from_py_discrete(
         slots: &[Vec<i64>],
         parallel_threshold: usize,
+        objectives_capsule: Option<Bound<'_, PyAny>>,
         objectives_expr: Option<Vec<Bound<'_, PyAny>>>,
         objectives_batch: Option<Bound<'_, PyAny>>,
         objectives_fn: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        if let Some(expr_objs) = objectives_expr {
+        if let Some(cap_obj) = objectives_capsule {
+            let cap = cap_obj.cast::<PyCapsule>()?;
+            let ptr = cap
+                .pointer_checked(Some(unsafe {
+                    std::ffi::CStr::from_bytes_with_nul_unchecked(MULTI_CAPSULE_NAME)
+                }))?
+                .as_ptr() as *const RawDiscreteMultiCapsule;
+            let cs = unsafe { &*ptr };
+            let Some(func) = cs.func else {
+                return Err(PyValueError::new_err(
+                    "MultiCapsuleScorer.func cannot be null",
+                ));
+            };
+            if cs.n_obj == 0 {
+                return Err(PyValueError::new_err(
+                    "MultiCapsuleScorer.n_obj must be >= 1",
+                ));
+            }
+            Ok(Self::DiscreteCapsule {
+                func,
+                user_data: cs.user_data,
+                n_obj: cs.n_obj,
+                _keepalive: cap_obj.unbind(),
+            })
+        } else if let Some(expr_objs) = objectives_expr {
             if expr_objs.is_empty() {
                 return Err(PyValueError::new_err("objectives_expr cannot be empty"));
             }
@@ -37,7 +112,7 @@ impl MultiScorer {
             Ok(Self::Single(cb.unbind()))
         } else {
             Err(PyValueError::new_err(
-                "Provide one of objectives_expr, objectives_batch, or objectives",
+                "Provide one of objectives_capsule, objectives_expr, objectives_batch, or objectives",
             ))
         }
     }
@@ -45,11 +120,36 @@ impl MultiScorer {
     fn from_py_real(
         n_genes: usize,
         parallel_threshold: usize,
+        objectives_capsule: Option<Bound<'_, PyAny>>,
         objectives_expr: Option<Vec<Bound<'_, PyAny>>>,
         objectives_batch: Option<Bound<'_, PyAny>>,
         objectives_fn: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        if let Some(expr_objs) = objectives_expr {
+        if let Some(cap_obj) = objectives_capsule {
+            let cap = cap_obj.cast::<PyCapsule>()?;
+            let ptr = cap
+                .pointer_checked(Some(unsafe {
+                    std::ffi::CStr::from_bytes_with_nul_unchecked(REAL_MULTI_CAPSULE_NAME)
+                }))?
+                .as_ptr() as *const RawRealMultiCapsule;
+            let cs = unsafe { &*ptr };
+            let Some(func) = cs.func else {
+                return Err(PyValueError::new_err(
+                    "RealMultiCapsuleScorer.func cannot be null",
+                ));
+            };
+            if cs.n_obj == 0 {
+                return Err(PyValueError::new_err(
+                    "RealMultiCapsuleScorer.n_obj must be >= 1",
+                ));
+            }
+            Ok(Self::RealCapsule {
+                func,
+                user_data: cs.user_data,
+                n_obj: cs.n_obj,
+                _keepalive: cap_obj.unbind(),
+            })
+        } else if let Some(expr_objs) = objectives_expr {
             if expr_objs.is_empty() {
                 return Err(PyValueError::new_err("objectives_expr cannot be empty"));
             }
@@ -64,13 +164,16 @@ impl MultiScorer {
             Ok(Self::Single(cb.unbind()))
         } else {
             Err(PyValueError::new_err(
-                "Provide one of objectives_expr, objectives_batch, or objectives",
+                "Provide one of objectives_capsule, objectives_expr, objectives_batch, or objectives",
             ))
         }
     }
 
     fn is_expr(&self) -> bool {
-        matches!(self, Self::Expr { .. })
+        matches!(
+            self,
+            Self::DiscreteCapsule { .. } | Self::RealCapsule { .. } | Self::Expr { .. }
+        )
     }
 
     fn eval_discrete(
@@ -84,6 +187,27 @@ impl MultiScorer {
         }
         let n_pop = pop.len() / n_genes;
         let objs = match self {
+            Self::DiscreteCapsule {
+                func,
+                user_data,
+                n_obj,
+                ..
+            } => {
+                let mut flat_out = vec![0.0f64; n_pop * (*n_obj)];
+                let ptr = pop.as_ptr();
+                let out_ptr = flat_out.as_mut_ptr();
+                let ud = *user_data as *const c_void;
+                let f = *func;
+                unsafe {
+                    f(ptr, n_pop, n_genes, *n_obj, out_ptr, ud);
+                }
+                flat_out.chunks_exact(*n_obj).map(|c| c.to_vec()).collect()
+            }
+            Self::RealCapsule { .. } => {
+                return Err(PyValueError::new_err(
+                    "RealMultiCapsuleScorer cannot evaluate discrete populations",
+                ));
+            }
             Self::Expr {
                 multi,
                 par_threshold,
@@ -135,6 +259,25 @@ impl MultiScorer {
         }
         let n_pop = pop.len() / n_genes;
         match self {
+            Self::RealCapsule {
+                func,
+                user_data,
+                n_obj,
+                ..
+            } => {
+                let mut flat_out = vec![0.0f64; n_pop * (*n_obj)];
+                let ptr = pop.as_ptr();
+                let out_ptr = flat_out.as_mut_ptr();
+                let ud = *user_data as *const c_void;
+                let f = *func;
+                unsafe {
+                    f(ptr, n_pop, n_genes, *n_obj, out_ptr, ud);
+                }
+                Ok(flat_out.chunks_exact(*n_obj).map(|c| c.to_vec()).collect())
+            }
+            Self::DiscreteCapsule { .. } => Err(PyValueError::new_err(
+                "MultiCapsuleScorer cannot evaluate continuous populations",
+            )),
             Self::Expr {
                 multi,
                 par_threshold,
@@ -798,6 +941,7 @@ pub(crate) fn negate_objs(objs: &mut [Vec<f64>]) {
     max_time=None,
     max_evals=None,
     eliminate_duplicates=false,
+    objectives_capsule=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_discrete_nsga2(
@@ -831,6 +975,7 @@ pub fn run_discrete_nsga2(
     max_time: Option<f64>,
     max_evals: Option<usize>,
     eliminate_duplicates: bool,
+    objectives_capsule: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Nsga2Result<i64>> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -846,6 +991,7 @@ pub fn run_discrete_nsga2(
     let scorer = MultiScorer::from_py_discrete(
         &slots,
         parallel_threshold,
+        objectives_capsule,
         objectives_expr,
         objectives_batch,
         objectives_fn,
@@ -1142,6 +1288,7 @@ pub fn run_discrete_nsga2(
     max_time=None,
     max_evals=None,
     eliminate_duplicates=false,
+    objectives_capsule=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_continuous_nsga2(
@@ -1175,6 +1322,7 @@ pub fn run_continuous_nsga2(
     max_time: Option<f64>,
     max_evals: Option<usize>,
     eliminate_duplicates: bool,
+    objectives_capsule: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Nsga2Result<f64>> {
     if n_pop == 0 {
         return Err(PyValueError::new_err("n_pop must be >= 1"));
@@ -1193,6 +1341,7 @@ pub fn run_continuous_nsga2(
     let scorer = MultiScorer::from_py_real(
         n_genes,
         parallel_threshold,
+        objectives_capsule,
         objectives_expr,
         objectives_batch,
         objectives_fn,

@@ -660,3 +660,168 @@ def test_multi_objective_ask_tell_and_serialization():
         assert len(mfront_inds) >= 1
         assert isinstance(mfront_inds[0][0], int)
         assert mm.result().hypervolume([5.0, 5.0]) > 0.0
+
+
+def test_continuous_and_multi_objective_pycapsules():
+    import ctypes
+
+    from gars import (
+        ContinuousConfig,
+        ContinuousGA,
+        DiscreteConfig,
+        DiscreteGA,
+        uniform_bounds,
+        uniform_slots,
+    )
+
+    pycapsule_new = ctypes.pythonapi.PyCapsule_New
+    pycapsule_new.restype = ctypes.py_object
+    pycapsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+
+    # 1. Continuous single-objective capsule ("gars.real_batch_scorer")
+    real_cb_type = ctypes.CFUNCTYPE(
+        None,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_void_p,
+    )
+
+    class RealCapsuleScorer(ctypes.Structure):
+        _fields_ = [
+            ("func", real_cb_type),
+            ("user_data", ctypes.c_size_t),
+        ]
+
+    @real_cb_type
+    def sphere_scorer(rows, n_pop, n_genes, out_scores, _user_data):
+        for i in range(n_pop):
+            base = i * n_genes
+            out_scores[i] = sum((rows[base + j] - 1.0) ** 2 for j in range(n_genes))
+
+    real_struct = RealCapsuleScorer(func=sphere_scorer, user_data=0)
+    real_cap = pycapsule_new(ctypes.byref(real_struct), b"gars.real_batch_scorer", None)
+
+    for algo in ("ga", "pso", "cmaes"):
+        cga = ContinuousGA(
+            uniform_bounds(3, -3.0, 3.0),
+            ContinuousConfig(
+                n_pop=24,
+                n_gen=20,
+                n_compound=2,
+                algorithm=algo,
+                minimize=True,
+                seed=42,
+            ),
+        )
+        res = cga.fit(fitness_capsule=real_cap)
+        assert res.best_score < 0.2
+
+    csess = ContinuousGA(
+        uniform_bounds(2, -2.0, 2.0),
+        ContinuousConfig(n_pop=12, n_breed=6, n_mutate=4, minimize=True, seed=7),
+    ).session(fitness_capsule=real_cap)
+    csess.step()
+    assert csess.best_score is not None
+
+    # 2. Discrete multi-objective capsule ("gars.multi_batch_scorer")
+    disc_multi_cb_type = ctypes.CFUNCTYPE(
+        None,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_void_p,
+    )
+
+    class MultiCapsuleScorer(ctypes.Structure):
+        _fields_ = [
+            ("func", disc_multi_cb_type),
+            ("user_data", ctypes.c_size_t),
+            ("n_obj", ctypes.c_size_t),
+        ]
+
+    @disc_multi_cb_type
+    def disc_biobj(rows, n_pop, n_genes, n_obj, out_objs, _user_data):
+        for i in range(n_pop):
+            base_in = i * n_genes
+            base_out = i * n_obj
+            s = sum(rows[base_in + j] for j in range(n_genes))
+            out_objs[base_out] = float(s)
+            out_objs[base_out + 1] = float(n_genes * 5 - s)
+
+    disc_multi_struct = MultiCapsuleScorer(func=disc_biobj, user_data=0, n_obj=2)
+    disc_multi_cap = pycapsule_new(
+        ctypes.byref(disc_multi_struct), b"gars.multi_batch_scorer", None
+    )
+
+    for algo in ("nsga2", "moead"):
+        d_res = DiscreteGA(
+            uniform_slots(4, 0, 6),
+            DiscreteConfig(n_pop=20, n_gen=8, n_breed=10, n_mutate=10, seed=19),
+        ).fit_multi(objectives_capsule=disc_multi_cap, algorithm=algo)
+        assert d_res.hypervolume([0.0, 0.0]) > 100.0
+
+    # 3. Continuous multi-objective capsule ("gars.real_multi_batch_scorer")
+    real_multi_cb_type = ctypes.CFUNCTYPE(
+        None,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_void_p,
+    )
+
+    class RealMultiCapsuleScorer(ctypes.Structure):
+        _fields_ = [
+            ("func", real_multi_cb_type),
+            ("user_data", ctypes.c_size_t),
+            ("n_obj", ctypes.c_size_t),
+        ]
+
+    @real_multi_cb_type
+    def real_biobj(rows, n_pop, n_genes, n_obj, out_objs, _user_data):
+        for i in range(n_pop):
+            x0 = rows[i * n_genes]
+            x1 = rows[i * n_genes + 1]
+            out_objs[i * n_obj] = x0
+            out_objs[i * n_obj + 1] = (1.0 - x0) ** 2 + x1 * x1
+
+    real_multi_struct = RealMultiCapsuleScorer(func=real_biobj, user_data=0, n_obj=2)
+    real_multi_cap = pycapsule_new(
+        ctypes.byref(real_multi_struct), b"gars.real_multi_batch_scorer", None
+    )
+
+    for algo in ("nsga2", "nsga3", "moead"):
+        cm_res = ContinuousGA(
+            uniform_bounds(2, 0.0, 1.0),
+            ContinuousConfig(
+                n_pop=20,
+                n_gen=10,
+                n_breed=10,
+                n_mutate=10,
+                minimize=True,
+                seed=23,
+            ),
+        ).fit_multi(objectives_capsule=real_multi_cap, algorithm=algo, n_partitions=8)
+        assert cm_res.hypervolume([2.0, 3.0]) > 0.3
+
+    # Validation checks: null func, zero n_obj, wrong capsule name
+    null_real = RealCapsuleScorer(func=real_cb_type(), user_data=0)
+    null_real_cap = pycapsule_new(
+        ctypes.byref(null_real), b"gars.real_batch_scorer", None
+    )
+    with pytest.raises(ValueError, match="func cannot be null"):
+        ContinuousGA(uniform_bounds(2, 0.0, 1.0)).fit(fitness_capsule=null_real_cap)
+
+    zero_m = RealMultiCapsuleScorer(func=real_biobj, user_data=0, n_obj=0)
+    zero_m_cap = pycapsule_new(
+        ctypes.byref(zero_m), b"gars.real_multi_batch_scorer", None
+    )
+    with pytest.raises(ValueError, match="n_obj must be >= 1"):
+        ContinuousGA(uniform_bounds(2, 0.0, 1.0)).fit_multi(
+            objectives_capsule=zero_m_cap
+        )
