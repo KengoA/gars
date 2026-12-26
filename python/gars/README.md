@@ -12,10 +12,12 @@ Detailed reference for solvers, configuration, constraints, expression IR, state
 | `ContinuousGA(bounds, config=None)` | `list[tuple[float, float]]` or `uniform_bounds(n, low, high)` | `list[float]` |
 | `MixedGA(variables, config=None)` | Mix of `(low, high)` tuples (continuous) and `Sequence[int]` (discrete) | `list[int \| float]` |
 
-All three solvers expose the same three methods:
+All three solvers expose the same five entrypoints:
 - `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult` (with `history`)
 - `.fit_multi(..., algorithm="nsga2" | "nsga3" | "moead", n_partitions=12)` -> `ParetoResult` (NSGA-II, NSGA-III, or MOEA/D)
 - `.session(...)` -> `GASession`, `ContinuousSession`, or `MixedSession`
+- `.ask_tell(initial_population=None)` -> `DiscreteAskTell`, `ContinuousAskTell`, or `MixedAskTell`
+- `.ask_tell_multi(algorithm="nsga2" | "nsga3" | "moead", n_partitions=12, initial_population=None)` -> `DiscreteMultiAskTell`, `ContinuousMultiAskTell`, or `MixedMultiAskTell`
 
 ## 2. Configuration
 
@@ -53,7 +55,7 @@ Solver-specific fields:
 - **`MixedConfig`** (inherits `ContinuousConfig`):
   - `crossover`, `mutation`, and `mutation_sigma` apply to continuous `(low, high)` genes; discrete genes automatically use uniform crossover and random-choice mutation.
 
-## 3. Constraints (`g(x) <= 0`, `h(x) = 0`)
+## 3. Constraints (`g(x) <= 0`, `h(x) = 0`) & Standalone MOO Kernels
 
 Pass inequality constraints (`g(x) <= 0`) via `constraints`, `constraints_batch`, or `constraints_expr`, and equality constraints (`|h(x)| <= eq_tol`) via `eq_constraints`, `eq_constraints_batch`, or `eq_constraints_expr`.
 
@@ -68,54 +70,69 @@ Constraints use Deb's feasibility rules:
 
 Results expose `constraint_violations` and `is_feasible`. `ParetoResult` also provides `pareto_front`, `hypervolume(ref_point)`, `igd(reference_front)`, and `pseudo_weights(weights)`.
 
+Standalone multi-objective Rust kernels can also be called directly on Python lists or 2D NumPy buffers:
+- `non_dominated_sort(objectives, constraint_violations=None, *, minimize=False) -> (fronts, ranks)`
+- `crowding_distance(objectives, front=None) -> list[float]`
+- `compute_hypervolume(objectives, ref_point, minimize=False) -> float`
+
 ## 4. Warm-Starting & Callbacks
 
-- **Warm-starting**: Pass `initial_population=[...]` to `.fit()`, `.fit_multi()`, or `.session()`. If fewer than `n_pop` seeds are provided, the remainder is filled randomly.
+- **Warm-starting**: Pass `initial_population=[...]` to `.fit()`, `.fit_multi()`, `.session()`, `.ask_tell()`, or `.ask_tell_multi()`. If fewer than `n_pop` seeds are provided, the remainder is filled randomly.
 - **Per-generation callback**: Pass `on_generation=lambda gen, best: ...` to `.fit()` (or `(gen, front_size)` to `.fit_multi()`). Return `False` to stop early.
 
-## 5. Expression DSL (`gars.expr`)
+## 5. Expression DSL (`gars.expr`) & Standalone Evaluation
 
 Evaluates expressions in Rust + Rayon with zero Python callback overhead:
 
 - **Per-gene**: `genes[i]`, `genes.sum()`, `genes.dot(weights)`, `genes.dot_nz(weights)`, `genes.sum_lookup(table)`, `genes.tour_lookup(matrix)`
+- **Group, cardinality & quadratic**:
+  - `genes.count_distinct(lookup=None)`: distinct gene values (or distinct non-negative `lookup[gene]` group/team IDs; entries `< 0` are ignored)
+  - `genes.group_count_max(lookup=None)`: maximum count of any single non-negative group/team ID across the individual
+  - `genes.group_sum_max(slot_groups, weights=None)`: maximum weighted gene sum across fixed per-slot group IDs (e.g. portfolio sector caps)
+  - `genes.bin_load_max(weights)`: maximum total weight assigned to any non-negative bin/machine ID `gene[i]` (makespan / bin-packing)
+  - `genes.quad_form(matrix)`: quadratic form $x^\top Q x$ for portfolio variance or QUBO objectives
 - **Math & transforms**: `+`, `-`, `*`, `/`, `**`, `.abs()`, `.min(other)`, `.max(other)`, `.clip(lo, hi)`, `.sin()`, `.cos()`, `.exp()`, `.sqrt()`, `.log()`
 - **Conditionals**: `when(cond).then(a).otherwise(b)` with `<`, `<=`, `>`, `>=`, `==`, `!=`, `&`, `|`, `~`, `lit(val)`
 - **Pairwise (`i < j`)**: `pair.i`, `pair.j`, `pair.gi`, `pair.gj`, `(...).pairwise_sum()`
+- **Standalone evaluation**: `expr.eval_batch(population, *, discrete=None, parallel_threshold=4096)`, `expr.eval_one(individual)`, and `eval_expr_batch([e1, e2, ...], population)` evaluate compiled expressions on 2D lists or zero-copy NumPy arrays without instantiating a solver.
 
-## 6. Stateful Sessions
+## 6. Stateful Sessions & Picklable Ask-and-Tell
 
-Use `.session(...)` for zero-copy step-by-step control inside custom loops:
+Use `.session(...)` for step-by-step control inside custom loops. In addition to `sess.evaluate()`, sessions accept externally computed scores and constraint violations via `sess.tell(scores, constraint_violations=None)` (or `sess.scores = ...` and `sess.constraint_violations = ...`) so custom runtimes can call `sess.breed()` / `sess.mutate()` without redundant re-evaluation.
+
+For callback-free ask-and-tell loops (async workers, Ray/Dask, external simulators), use `.ask_tell()` or `.ask_tell_multi()`:
 
 ```python
-from gars import ContinuousConfig, ContinuousGA, genes, uniform_bounds
+import pickle
+from gars import ContinuousConfig, ContinuousGA, uniform_bounds
 
-sess = ContinuousGA(
+opt = ContinuousGA(
     uniform_bounds(3, -5.0, 5.0),
-    ContinuousConfig(n_pop=200, n_breed=80, n_mutate=80, seed=42),
-).session(fitness_expr=-(genes[0] ** 2 + genes[1] ** 2 + genes[2] ** 2))
+    ContinuousConfig(n_pop=32, algorithm="cmaes", minimize=True, seed=42),
+).ask_tell()
 
-for _ in range(50):
-    sess.step()
+for step in range(25):
+    xs = opt.ask()
+    losses = [sum(v * v for v in x) for x in xs]
+    opt.tell(losses)  # optional: constraint_violations=..., candidates=repaired_xs
 
-print(sess.best_score, sess.best_individual)
+# Full optimizer + RNG + covariance state is picklable and serializable via to_bytes()/from_bytes()
+checkpoint = pickle.dumps(opt)
+restored = pickle.loads(checkpoint)
+res = restored.result()
 ```
 
-## 7. Rust `PyCapsule` Callbacks (`DiscreteGA`)
+## 7. Rust `PyCapsule` Callbacks (`gars-capsule`)
 
-For custom Rust scoring logic with zero FFI overhead per generation, use `crates/gars-capsule`:
+For custom Rust/C scoring logic with zero FFI overhead per generation, `crates/gars-capsule` provides four `PyCapsule` ABIs:
+- `gars.batch_scorer` (`CapsuleScorer`, `stateless`, `stateful`, `stateless_batch`, `stateful_batch`) -> `DiscreteGA.fit` / `.session(fitness_capsule=...)`
+- `gars.real_batch_scorer` (`RealCapsuleScorer`, `real_stateless`, `real_stateful`, `real_stateless_batch`, `real_stateful_batch`) -> `ContinuousGA.fit` / `.session(fitness_capsule=...)`
+- `gars.multi_batch_scorer` (`MultiCapsuleScorer`, `multi_stateless`, `multi_stateful`, `multi_stateless_batch`, `multi_stateful_batch`) -> `DiscreteGA.fit_multi(objectives_capsule=...)`
+- `gars.real_multi_batch_scorer` (`RealMultiCapsuleScorer`, `real_multi_stateless`, `real_multi_stateful`, `real_multi_stateless_batch`, `real_multi_stateful_batch`) -> `ContinuousGA.fit_multi(objectives_capsule=...)`
 
-```rust
-#[pyfunction]
-fn make_knapsack(py: Python<'_>, weights: Vec<f64>, values: Vec<f64>, cap: f64) -> PyResult<Py<PyCapsule>> {
-    let packed: Vec<[f64; 2]> = weights.into_iter().zip(values).map(|(w, v)| [w, v]).collect();
-    gars_capsule::stateful(py, (packed, cap), |(wv, cap), ind| {
-        let (mut wt, mut val) = (0.0, 0.0);
-        for (&g, &[w, v]) in ind.iter().zip(wv.iter()) {
-            let m = if g != 0 { 1.0 } else { 0.0 };
-            wt += m * w;
-            val += m * v;
-        }
-        if wt <= *cap { val } else { cap - wt }
-    })
-}
-```
+## 8. Ecosystem Integrations (`gars.integrations`)
+
+Zero-dependency first-party adapters work out of the box when SciPy or Optuna is installed (and standalone otherwise):
+
+- **SciPy**: `scipy_minimize_method(...)` returns a callable `method` for `scipy.optimize.minimize(fun, x0, method=..., bounds=..., constraints=..., callback=...)` supporting `Bounds`, dict `"ineq"`/`"eq"` constraints, `NonlinearConstraint`, and `LinearConstraint` (or call `gars_minimize(...)` directly without SciPy).
+- **Optuna**: `GarsSampler(...)` subclasses `optuna.samplers.BaseSampler` dynamically when `optuna` is installed, dispatching float, int, log, step, and categorical parameter spaces across `DiscreteAskTell`, `ContinuousAskTell` (`"cmaes"`, `"pso"`, `"ga"`), `MixedAskTell`, and multi-objective `"nsga2"` / `"nsga3"` / `"moead"` with `constraints_func` support.

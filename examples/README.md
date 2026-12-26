@@ -13,7 +13,7 @@ uv run python examples/<name>.py
 | [multidim_knapsack.py](multidim_knapsack.py) | `DiscreteGA` | Multi-constraint discrete optimization via `fitness_expr` |
 | [nqueens.py](nqueens.py) | `DiscreteGA` | Permutation (`unique=True`) + `pair.pairwise_sum()` |
 | [tsp.py](tsp.py) | `DiscreteGA` | 2D distance matrix tour via `genes.tour_lookup()` |
-| [fantasy_lineup.py](fantasy_lineup.py) | `DiscreteGA` | Heterogeneous `slots`, salary cap, `sum_lookup()`, `top_n(n, min_diff=...)` |
+| [fantasy_lineup.py](fantasy_lineup.py) | `DiscreteGA` | Heterogeneous `slots`, `count_distinct()`, `group_count_max()`, `Expr.eval_batch()`, `top_n(by_set=True)` |
 | [continuous_rastrigin.py](continuous_rastrigin.py) | `ContinuousGA` | 10D Rastrigin via `fitness_expr` (`Cos`) + SBX crossover |
 | [rosenbrock.py](rosenbrock.py) | `ContinuousGA` | 10D Rosenbrock via `fitness_expr` + polynomial mutation |
 | [multi_objective_zdt1.py](multi_objective_zdt1.py) | `ContinuousGA` | NSGA-II `fit_multi()` + `objectives_expr` (`Sqrt`) + `pareto_front` |
@@ -23,3 +23,4 @@ uv run python examples/<name>.py
 | [mixed_optimization.py](mixed_optimization.py) | `MixedGA` | Mixed discrete + continuous `variables` with `constraints_expr` |
 | [pressure_vessel.py](pressure_vessel.py) | `MixedGA` | Pressure Vessel engineering design (mixed 4D, 3 constraints) |
 | [cmaes_and_evaluate.py](cmaes_and_evaluate.py) | `ContinuousGA` | `CMA-ES`, `evaluate_batch`, `max_evals`, `eliminate_duplicates`, `hypervolume`, `pseudo_weights` |
+| [runtime_integrations.py](runtime_integrations.py) | Runtime / Adapters | `eval_expr_batch`, `quad_form`, `non_dominated_sort`, `.ask_tell()` + `pickle`, `sess.tell()`, `gars_minimize` |
