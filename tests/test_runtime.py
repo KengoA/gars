@@ -825,3 +825,425 @@ def test_continuous_and_multi_objective_pycapsules():
         ContinuousGA(uniform_bounds(2, 0.0, 1.0)).fit_multi(
             objectives_capsule=zero_m_cap
         )
+
+
+def test_scipy_minimize_integration_adapter():
+    from dataclasses import dataclass
+    from typing import Any
+
+    from gars import GarsOptimizeResult, gars_minimize, scipy_minimize_method
+    from gars.integrations.scipy import _eval_linear_matrix
+
+    # GarsOptimizeResult dict/attribute protocol
+    r0 = GarsOptimizeResult(x=[1.0], fun=2.0)
+    assert r0.x == [1.0]
+    r0.extra = 99
+    assert r0["extra"] == 99
+    del r0.extra
+    with pytest.raises(AttributeError):
+        _ = r0.missing_attr
+    with pytest.raises(AttributeError):
+        del r0.missing_attr
+
+    assert _eval_linear_matrix([], [1.0, 2.0]) == []
+    assert _eval_linear_matrix([2.0, 3.0], [1.0, 2.0]) == pytest.approx([8.0])
+
+    # 1. Unconstrained Rosenbrock via scipy_minimize_method(algorithm="cmaes") with x0 box synthesis
+    method = scipy_minimize_method(
+        algorithm="cmaes", n_pop=36, n_gen=80, n_compound=2, seed=42
+    )
+    res = method(
+        lambda x, a, b: (a - x[0]) ** 2 + b * (x[1] - x[0] ** 2) ** 2,
+        [0.0, 0.0],
+        args=(1.0, 50.0),
+    )
+    assert res.success
+    assert res.status == 0
+    assert res.fun < 1e-4
+    assert res.x == pytest.approx([1.0, 1.0], abs=2e-2)
+    assert res.nfev > 0
+    assert res.nit > 0
+
+    # 2. Duck-typed Bounds (including infinite ends) + dict & Nonlinear/Linear constraints
+    @dataclass
+    class DummyBounds:
+        lb: list[float | None]
+        ub: list[float | None]
+
+    @dataclass
+    class DummyNonlinearConstraint:
+        fun: Any
+        lb: Any
+        ub: Any
+
+    @dataclass
+    class DummyLinearConstraint:
+        A: Any
+        lb: Any
+        ub: Any
+
+    # Minimize (x0 - 2)^2 + (x1 - 2)^2 subject to:
+    #   ineq dict: x0 + x1 <= 3 -> 3 - (x0 + x1) >= 0
+    #   eq dict: x0 - x1 == 0
+    #   NonlinearConstraint: 0.5 <= [x0, x1] <= 2.5 (broadcast scalar lb/ub)
+    #   LinearConstraint: A @ x == 3.0 -> optimum at x = [1.5, 1.5], fun = 0.5
+    c_res = gars_minimize(
+        lambda x: (x[0] - 2.0) ** 2 + (x[1] - 2.0) ** 2,
+        [0.8, 0.8],
+        bounds=DummyBounds([None, -math.inf], [5.0, math.inf]),
+        constraints=[
+            {"type": "ineq", "fun": lambda x, lim: lim - (x[0] + x[1]), "args": (3.0,)},
+            {"type": "eq", "fun": lambda x: x[0] - x[1]},
+            DummyNonlinearConstraint(lambda x: [x[0], x[1]], 0.5, 2.5),
+            DummyLinearConstraint(np.array([[1.0, 1.0]]), [3.0], [3.0]),
+        ],
+        algorithm="cmaes",
+        n_pop=40,
+        n_gen=70,
+        n_compound=2,
+        eq_tol=1e-2,
+        ftol=1e-9,
+        n_breed=20,
+        n_mutate=20,
+        initial_population=[[1.0, 1.0]],
+        seed=7,
+    )
+    assert c_res.success
+    assert c_res.x == pytest.approx([1.5, 1.5], abs=3e-2)
+    assert c_res.maxcv == 0.0
+
+    # Also cover single-sided lower-finite / upper-infinite bound + empty constraint list
+    b_res = gars_minimize(
+        lambda pop: np.sum((np.asarray(pop) - 0.5) ** 2, axis=1),
+        None,
+        bounds=[(0.0, None), (-1.0, 2.0)],
+        constraints=(),
+        batch=True,
+        n_pop=20,
+        n_gen=25,
+        maxfev=2000,
+        tol=1e-8,
+        seed=9,
+    )
+    assert b_res.fun < 1e-2
+
+    # Single dict constraint (non-sequence) + infeasible constraint -> status=2
+    infeas = gars_minimize(
+        lambda x: x[0] ** 2,
+        [0.5],
+        bounds=[(0.0, 1.0)],
+        constraints={"type": "ineq", "fun": lambda x: x[0] - 5.0},
+        n_pop=10,
+        n_gen=5,
+        n_compound=1,
+        seed=3,
+    )
+    assert not infeas.success
+    assert infeas.status == 2
+    assert infeas.maxcv > 0.0
+
+    # Modern OptimizeResult callback returning True vs classic callback(xk) raising StopIteration
+    seen_inter: list[float] = []
+
+    def modern_cb(intermediate_result: GarsOptimizeResult) -> bool:
+        seen_inter.append(intermediate_result.fun)
+        return len(seen_inter) >= 2
+
+    cb_res1 = gars_minimize(
+        lambda x: x[0] ** 2 + x[1] ** 2,
+        [1.0, 1.0],
+        bounds=[(-2.0, 2.0), (-2.0, 2.0)],
+        callback=modern_cb,
+        n_pop=12,
+        n_gen=20,
+        seed=1,
+    )
+    assert cb_res1.status == 1
+
+    calls = 0
+
+    def classic_xk_cb(xk: list[float]) -> None:
+        nonlocal calls
+        if not isinstance(xk, list):
+            raise TypeError("classic callback expects xk list")
+        calls += 1
+        if calls >= 2:
+            raise StopIteration
+
+    cb_res2 = gars_minimize(
+        lambda x: x[0] ** 2,
+        [1.0],
+        bounds=[(-2.0, 2.0)],
+        callback=classic_xk_cb,
+        n_pop=10,
+        n_gen=15,
+        seed=2,
+    )
+    assert cb_res2.status == 1
+
+    # Validation errors
+    with pytest.raises(ValueError, match="default_half_width"):
+        scipy_minimize_method(default_half_width=0.0)(lambda x: x[0], [1.0])
+    with pytest.raises(ValueError, match="Provide non-empty x0 or bounds"):
+        gars_minimize(lambda x: 0.0, None)
+    with pytest.raises(ValueError, match="bounds cannot be empty"):
+        gars_minimize(lambda x: 0.0, None, bounds=[])
+    with pytest.raises(ValueError, match="x0 length"):
+        gars_minimize(lambda x: 0.0, [1.0, 2.0], bounds=[(0.0, 1.0)])
+    with pytest.raises(ValueError, match="invalid bounds"):
+        gars_minimize(lambda x: 0.0, [0.5], bounds=[(2.0, 1.0)])
+    with pytest.raises(ValueError, match="Unsupported SciPy constraint type"):
+        gars_minimize(
+            lambda x: x[0],
+            [0.5],
+            bounds=[(0.0, 1.0)],
+            constraints={"type": "bad", "fun": lambda x: 0.0},
+        )
+    with pytest.raises(TypeError, match="Unsupported SciPy constraint"):
+        gars_minimize(
+            lambda x: x[0], [0.5], bounds=[(0.0, 1.0)], constraints=[object()]
+        )
+
+
+def test_optuna_gars_sampler_integration_adapter():
+    import sys
+    import types
+    from dataclasses import dataclass, field
+    from typing import Any
+
+    from gars import GarsSampler
+    from gars.integrations.optuna import _resolve_base_sampler
+
+    # Verify _resolve_base_sampler dynamic import paths (both missing & present)
+    assert _resolve_base_sampler("gars._nonexistent_optuna_pkg") is object
+    dummy_mod = types.ModuleType("_dummy_optuna_samplers")
+    dummy_base = type("BaseSampler", (), {})
+    dummy_mod.BaseSampler = dummy_base  # type: ignore[attr-defined]
+    sys.modules["_dummy_optuna_samplers"] = dummy_mod
+    try:
+        assert _resolve_base_sampler("_dummy_optuna_samplers") is dummy_base
+    finally:
+        del sys.modules["_dummy_optuna_samplers"]
+
+    with pytest.raises(ValueError, match="n_pop must be >= 2"):
+        GarsSampler(n_pop=1)
+
+    @dataclass(frozen=True)
+    class FloatDist:
+        low: float
+        high: float
+        log: bool = False
+        step: float | None = None
+
+    @dataclass(frozen=True)
+    class IntDist:
+        low: int
+        high: int
+        log: bool = False
+        step: int | None = None
+
+    @dataclass(frozen=True)
+    class CatDist:
+        choices: tuple[Any, ...]
+
+    @dataclass
+    class MockTrial:
+        number: int
+        state: str = "RUNNING"
+        params: dict[str, Any] = field(default_factory=dict)
+        distributions: dict[str, Any] = field(default_factory=dict)
+        values: list[float] | None = None
+        system_attrs: dict[str, Any] = field(default_factory=dict)
+        _trial_id: int = 0
+
+        def __post_init__(self) -> None:
+            self._trial_id = self.number
+
+    class MockStorage:
+        def __init__(self, trials: list[MockTrial]) -> None:
+            self._trials = trials
+
+        def set_trial_system_attr(self, trial_id: int, key: str, val: Any) -> None:
+            self._trials[trial_id].system_attrs[key] = val
+
+    class MockStudy:
+        def __init__(self, directions: list[str] | None = None) -> None:
+            self.trials: list[MockTrial] = []
+            self._storage = MockStorage(self.trials)
+            if directions is None:
+                self.direction = "MINIMIZE"
+            else:
+                self.directions = directions
+
+        def get_trials(self, deepcopy: bool = False) -> list[MockTrial]:
+            del deepcopy
+            return list(self.trials)
+
+    def run_study(
+        study: MockStudy,
+        sampler: GarsSampler,
+        space: dict[str, Any],
+        n_trials: int,
+        eval_fn: Any,
+    ) -> None:
+        for i in range(n_trials):
+            t = MockTrial(number=i)
+            study.trials.append(t)
+            rel_space = sampler.infer_relative_search_space(study, t)
+            rel_params = sampler.sample_relative(study, t, rel_space)
+            for name, dist in space.items():
+                val = (
+                    rel_params[name]
+                    if name in rel_params
+                    else sampler.sample_independent(study, t, name, dist)
+                )
+                t.params[name] = val
+                t.distributions[name] = dist
+            res = eval_fn(i, t)
+            if res is None:
+                t.state = "PRUNED"
+                sampler.after_trial(study, t, "PRUNED", None)
+            else:
+                t.state = "COMPLETE"
+                vals = res if isinstance(res, list) else [float(res)]
+                t.values = vals
+                sampler.after_trial(study, t, "COMPLETE", vals)
+
+    # 1. Mixed search space (float, log-float, step-float, int, log-int, wide-int, fixed, cat)
+    #    with constraints_func + pruned trial + intersection search space discovery
+    mixed_space = {
+        "x": FloatDist(-3.0, 3.0),
+        "lr": FloatDist(1e-3, 1.0, log=True),
+        "q": FloatDist(0.0, 1.0, step=0.25),
+        "k": IntDist(0, 6, step=2),
+        "m_log": IntDist(1, 16, log=True),
+        "big_i": IntDist(0, 100_000, step=5),
+        "const_i": IntDist(7, 7),
+        "const_f": FloatDist(1.5, 1.5),
+        "op": CatDist(("add", "sub")),
+    }
+    study_m = MockStudy()
+    # Pre-insert a FAIL trial and an empty-dist COMPLETE trial to exercise filtering
+    study_m.trials.append(MockTrial(number=0, state="FAIL", distributions=mixed_space))
+    study_m.trials.append(MockTrial(number=1, state="COMPLETE", distributions={}))
+
+    sampler_m = GarsSampler(
+        n_pop=8,
+        seed=42,
+        constraints_func=lambda tr: [float(tr.params["k"]) - 4.0],
+    )
+    # Calling after_trial before runtime exists is a safe no-op
+    sampler_m.after_trial(study_m, study_m.trials[0], "FAIL", None)
+
+    for idx in range(2, 24):
+        t = MockTrial(number=idx)
+        study_m.trials.append(t)
+        rel_sp = sampler_m.infer_relative_search_space(study_m, t)
+        rel_p = sampler_m.sample_relative(study_m, t, rel_sp)
+        for name, dist in mixed_space.items():
+            t.params[name] = (
+                rel_p[name]
+                if name in rel_p
+                else sampler_m.sample_independent(study_m, t, name, dist)
+            )
+            t.distributions[name] = dist
+        assert t.params["const_i"] == 7
+        assert t.params["const_f"] == 1.5
+        assert t.params["op"] in ("add", "sub")
+        if idx == 5:
+            t.state = "PRUNED"
+            sampler_m.after_trial(study_m, t, "PRUNED", None)
+        else:
+            t.state = "COMPLETE"
+            score = (t.params["x"] - 1.0) ** 2 + float(t.params["k"])
+            t.values = [score]
+            sampler_m.after_trial(study_m, t, "COMPLETE", [score])
+            assert "constraints" in t.system_attrs
+
+    # Also test parallel overflow cursor (> n_pop concurrent asks before after_trial)
+    # and duplicate/stale record_result safety + reseed_rng()
+    assert sampler_m._runtime is not None
+    rt = sampler_m._runtime
+    first_slot_trial = 1000
+    for extra in range(12):
+        _ = rt.next_params(first_slot_trial + extra, sampler_m._rng)
+    rt.pending_map[first_slot_trial + 1] = (rt.gen_id, 0)
+    rt.record_result(first_slot_trial, [1.0], None)
+    rt.record_result(first_slot_trial + 1, [2.0], None)  # duplicate slot ignored
+    rt.record_result(999999, [1.0], None)  # unknown trial ignored
+    sampler_m.reseed_rng()
+    assert sampler_m._runtime is None
+
+    # 2. Pure continuous single-objective (CMA-ES) & multi-objective (NSGA-II with MIN/MAX)
+    cont_space = {"x0": FloatDist(-4.0, 4.0), "x1": FloatDist(-4.0, 4.0)}
+    study_c = MockStudy()
+    sampler_c = GarsSampler(
+        search_space=cont_space, n_pop=12, algorithm="cmaes", seed=7
+    )
+    run_study(
+        study_c,
+        sampler_c,
+        cont_space,
+        60,
+        lambda _i, tr: (tr.params["x0"] - 1.2) ** 2 + (tr.params["x1"] + 0.8) ** 2,
+    )
+    best_c = min(t.values[0] for t in study_c.trials if t.values is not None)
+    assert best_c < 0.15
+    # Attaching a new GarsSampler to an already-populated study warm-starts up to n_pop rows
+    warm_sampler = GarsSampler(search_space=cont_space, n_pop=6, seed=99)
+    warm_params = warm_sampler.sample_relative(study_c, MockTrial(999), cont_space)
+    assert set(warm_params.keys()) == {"x0", "x1"}
+
+    study_c_moo = MockStudy(directions=["MINIMIZE", "MAXIMIZE"])
+    sampler_c_moo = GarsSampler(
+        search_space=cont_space, n_pop=10, moo_algorithm="nsga2", seed=11
+    )
+
+    def eval_c_moo(i: int, tr: MockTrial) -> list[float] | None:
+        tr.system_attrs["constraints"] = [tr.params["x0"] - 2.0]
+        if i == 2:
+            return None
+        return [tr.params["x0"] ** 2, -(tr.params["x1"] ** 2)]
+
+    run_study(study_c_moo, sampler_c_moo, cont_space, 25, eval_c_moo)
+
+    # 3. Pure discrete single-objective & multi-objective + Mixed multi-objective
+    disc_space = {"a": IntDist(0, 5), "b": CatDist((10, 20, 30))}
+    for dirs in (None, ["MINIMIZE", "MINIMIZE"]):
+        st_d = MockStudy(directions=dirs)
+        sp_d = GarsSampler(
+            search_space=disc_space, n_pop=8, crossover="uniform", seed=19
+        )
+        run_study(
+            st_d,
+            sp_d,
+            disc_space,
+            20,
+            lambda _i, tr, multi=(dirs is not None): (
+                [float(tr.params["a"]), float(tr.params["b"])]
+                if multi
+                else float(tr.params["a"] + tr.params["b"])
+            ),
+        )
+
+    mix_moo_space = {"a": IntDist(0, 3), "x": FloatDist(0.0, 1.0)}
+    st_mm = MockStudy(directions=["MINIMIZE", "MINIMIZE"])
+    sp_mm = GarsSampler(search_space=mix_moo_space, n_pop=8, seed=29)
+    run_study(
+        st_mm,
+        sp_mm,
+        mix_moo_space,
+        20,
+        lambda _i, tr: [float(tr.params["a"]) + tr.params["x"], 1.0 - tr.params["x"]],
+    )
+
+    # Distribution validation errors
+    bad_s = GarsSampler(n_pop=4, seed=1)
+    with pytest.raises(ValueError, match="empty choices"):
+        bad_s.sample_independent(study_c, MockTrial(0), "c", CatDist(()))
+    with pytest.raises(ValueError, match="empty choices"):
+        bad_s.sample_relative(study_c, MockTrial(0), {"c": CatDist(())})
+    with pytest.raises(TypeError, match="Unsupported Optuna distribution"):
+        bad_s.sample_independent(study_c, MockTrial(0), "u", object())
+    with pytest.raises(TypeError, match="Unsupported Optuna distribution"):
+        bad_s.sample_relative(study_c, MockTrial(0), {"u": object()})

@@ -46,6 +46,12 @@ from gars.expr import (
     pair,
     when,
 )
+from gars.integrations import (
+    GarsOptimizeResult,
+    GarsSampler,
+    gars_minimize,
+    scipy_minimize_method,
+)
 from gars.solver import (
     GA,
     ContinuousConfig,
@@ -84,6 +90,8 @@ __all__ = [
     "GAConfig",
     "GAResult",
     "GASession",
+    "GarsOptimizeResult",
+    "GarsSampler",
     "MixedAskTell",
     "MixedConfig",
     "MixedGA",
@@ -95,7 +103,9 @@ __all__ = [
     "compute_hypervolume",
     "crowding_distance",
     "eval_expr_batch",
+    "gars_minimize",
     "non_dominated_sort",
+    "scipy_minimize_method",
     "uniform_bounds",
     "uniform_slots",
     "Expr",
