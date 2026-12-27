@@ -2756,6 +2756,680 @@ def run_budget_suite(max_evals: int, runs: int) -> None:
         )
 
 
+def run_scipy_suite(max_evals: int, runs: int) -> None:
+    """Compare gars scipy_minimize_method against SciPy global and constrained solvers."""
+    from gars.integrations import scipy_minimize_method
+
+    n_dim = 10
+
+    def _rastrigin_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        return 10.0 * n_dim + np.sum(arr**2 - 10.0 * np.cos(2.0 * np.pi * arr), axis=1)
+
+    def _rastrigin_vec(x):
+        # SciPy vectorized=True passes shape (n_dim, n_samples)
+        return 10.0 * n_dim + np.sum(x**2 - 10.0 * np.cos(2.0 * np.pi * x), axis=0)
+
+    def _rastrigin_scalar(x):
+        arr = np.asarray(x, dtype=float)
+        return float(10.0 * n_dim + np.sum(arr**2 - 10.0 * np.cos(2.0 * np.pi * arr)))
+
+    def _rosen_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        return np.sum(
+            100.0 * (arr[:, 1:] - arr[:, :-1] ** 2) ** 2 + (1.0 - arr[:, :-1]) ** 2,
+            axis=1,
+        )
+
+    def _rosen_vec(x):
+        return np.sum(
+            100.0 * (x[1:, :] - x[:-1, :] ** 2) ** 2 + (1.0 - x[:-1, :]) ** 2,
+            axis=0,
+        )
+
+    def _rosen_scalar(x):
+        arr = np.asarray(x, dtype=float)
+        return float(
+            np.sum(100.0 * (arr[1:] - arr[:-1] ** 2) ** 2 + (1.0 - arr[:-1]) ** 2)
+        )
+
+    for (
+        bounds,
+        batch_fn,
+        vec_fn,
+        scalar_fn,
+        cma_sigma,
+        title,
+    ) in [
+        (
+            uniform_bounds(n_dim, -5.12, 5.12),
+            _rastrigin_batch,
+            _rastrigin_vec,
+            _rastrigin_scalar,
+            1.5,
+            f"SciPy Minimize: 10D Rastrigin (min, opt=0 | max_evals={max_evals}, runs={runs})",
+        ),
+        (
+            uniform_bounds(n_dim, -5.0, 10.0),
+            _rosen_batch,
+            _rosen_vec,
+            _rosen_scalar,
+            0.3,
+            f"SciPy Minimize: 10D Rosenbrock (min, opt=0 | max_evals={max_evals}, runs={runs})",
+        ),
+    ]:
+        lo = np.array([b[0] for b in bounds], dtype=float)
+        hi = np.array([b[1] for b in bounds], dtype=float)
+
+        def _x0_for(s: int, lo_a=lo, hi_a=hi) -> np.ndarray:
+            return np.random.RandomState(s).uniform(lo_a, hi_a)
+
+        def _gars_ga_batch(b=bounds, bfn=batch_fn):
+            from scipy.optimize import minimize
+
+            def _once(ev: int, s: int) -> float:
+                m = scipy_minimize_method(
+                    algorithm="ga",
+                    n_pop=200,
+                    n_gen=max(1, ev // 200),
+                    n_compound=1,
+                    crossover="sbx",
+                    mutation="polynomial",
+                    max_evals=ev,
+                    batch=True,
+                    seed=s,
+                )
+                return float(minimize(bfn, _x0_for(s), method=m, bounds=b).fun)
+
+            return _bench_loop(
+                lambda: _once(400, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _gars_cma_batch(b=bounds, bfn=batch_fn, sig=cma_sigma):
+            from scipy.optimize import minimize
+
+            def _once(ev: int, s: int) -> float:
+                m = scipy_minimize_method(
+                    algorithm="cmaes",
+                    n_pop=20,
+                    n_gen=800,
+                    n_compound=10,
+                    mutation_sigma=sig,
+                    max_evals=ev,
+                    batch=True,
+                    seed=s,
+                )
+                return float(minimize(bfn, _x0_for(s), method=m, bounds=b).fun)
+
+            return _bench_loop(
+                lambda: _once(100, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _gars_cma_scalar(b=bounds, sfn=scalar_fn, sig=cma_sigma):
+            from scipy.optimize import minimize
+
+            def _once(ev: int, s: int) -> float:
+                m = scipy_minimize_method(
+                    algorithm="cmaes",
+                    n_pop=20,
+                    n_gen=800,
+                    n_compound=10,
+                    mutation_sigma=sig,
+                    max_evals=ev,
+                    batch=False,
+                    seed=s,
+                )
+                return float(minimize(sfn, _x0_for(s), method=m, bounds=b).fun)
+
+            return _bench_loop(
+                lambda: _once(100, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _gars_pso_batch(b=bounds, bfn=batch_fn):
+            from scipy.optimize import minimize
+
+            def _once(ev: int, s: int) -> float:
+                m = scipy_minimize_method(
+                    algorithm="pso",
+                    pso_topology="lbest",
+                    n_pop=40,
+                    n_gen=max(1, ev // 40),
+                    n_compound=1,
+                    max_evals=ev,
+                    batch=True,
+                    seed=s,
+                )
+                return float(minimize(bfn, _x0_for(s), method=m, bounds=b).fun)
+
+            return _bench_loop(
+                lambda: _once(120, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _scipy_de_vec(b=bounds, vfn=vec_fn):
+            from scipy.optimize import differential_evolution
+
+            def _once(ev: int, s: int) -> float:
+                popsize = 15
+                maxiter = max(1, ev // (popsize * n_dim) - 1)
+                res = differential_evolution(
+                    vfn,
+                    b,
+                    maxiter=maxiter,
+                    popsize=popsize,
+                    seed=s,
+                    polish=False,
+                    updating="deferred",
+                    vectorized=True,
+                )
+                return float(res.fun)
+
+            return _bench_loop(
+                lambda: _once(300, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _scipy_de_scalar(b=bounds, sfn=scalar_fn):
+            from scipy.optimize import differential_evolution
+
+            def _once(ev: int, s: int) -> float:
+                popsize = 15
+                maxiter = max(1, ev // (popsize * n_dim) - 1)
+                res = differential_evolution(
+                    sfn,
+                    b,
+                    maxiter=maxiter,
+                    popsize=popsize,
+                    seed=s,
+                    polish=False,
+                )
+                return float(res.fun)
+
+            return _bench_loop(
+                lambda: _once(300, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _scipy_da(b=bounds, sfn=scalar_fn):
+            from scipy.optimize import dual_annealing
+
+            def _once(ev: int, s: int) -> float:
+                res = dual_annealing(sfn, b, maxfun=ev, no_local_search=True, seed=s)
+                return float(res.fun)
+
+            return _bench_loop(
+                lambda: _once(200, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        def _scipy_powell(b=bounds, sfn=scalar_fn):
+            from scipy.optimize import minimize
+
+            def _once(ev: int, s: int) -> float:
+                res = minimize(
+                    sfn,
+                    _x0_for(s),
+                    method="Powell",
+                    bounds=b,
+                    options={"maxfev": ev},
+                )
+                return float(res.fun)
+
+            return _bench_loop(
+                lambda: _once(200, 0), lambda s: _once(max_evals, s), runs
+            )
+
+        _print_table(
+            title,
+            [
+                ("gars (ga-batch)", _gars_ga_batch),
+                ("gars (cmaes-bat)", _gars_cma_batch),
+                ("gars (cmaes-scl)", _gars_cma_scalar),
+                ("gars (lbest-pso)", _gars_pso_batch),
+                ("scipy (de-vec)", _scipy_de_vec),
+                ("scipy (diff_evol)", _scipy_de_scalar),
+                ("scipy (dual_ann)", _scipy_da),
+                ("scipy (Powell)", _scipy_powell),
+            ],
+        )
+
+    # Constrained 3D Tension/Compression Spring via NonlinearConstraint
+    sp_bounds = [(0.05, 2.0), (0.25, 1.3), (2.0, 15.0)]
+    sp_lo = np.array([b[0] for b in sp_bounds], dtype=float)
+    sp_hi = np.array([b[1] for b in sp_bounds], dtype=float)
+
+    def _sp_fun_batch(pop):
+        arr = np.asarray(pop, dtype=float)
+        d, cap_d, n_c = arr[:, 0], arr[:, 1], arr[:, 2]
+        return (n_c + 2.0) * cap_d * (d**2)
+
+    def _sp_fun_scalar(x) -> float:
+        d, cap_d, n_c = float(x[0]), float(x[1]), float(x[2])
+        return (n_c + 2.0) * cap_d * (d * d)
+
+    def _sp_g_scalar(x) -> list[float]:
+        d, cap_d, n_c = float(x[0]), float(x[1]), float(x[2])
+        d2 = d * d
+        d3 = d2 * d
+        d4 = d2 * d2
+        cd2 = cap_d * cap_d
+        denom = 12566.0 * (cap_d * d3 - d4)
+        if abs(denom) < 1e-15:
+            denom = 1e-15 if denom >= 0.0 else -1e-15
+        g1 = 1.0 - (cd2 * cap_d * n_c) / (71785.0 * d4)
+        g2 = (4.0 * cd2 - d * cap_d) / denom + 1.0 / (5108.0 * d2) - 1.0
+        g3 = 1.0 - (140.45 * d) / (cd2 * n_c)
+        g4 = (cap_d + d) / 1.5 - 1.0
+        return [g1, g2, g3, g4]
+
+    def _gars_sp_ga():
+        from scipy.optimize import NonlinearConstraint, minimize
+
+        nlc = NonlinearConstraint(_sp_g_scalar, -np.inf, 0.0)
+
+        def _once(ev: int, s: int) -> float:
+            x0 = np.random.RandomState(s).uniform(sp_lo, sp_hi)
+            m = scipy_minimize_method(
+                algorithm="ga",
+                n_pop=200,
+                n_gen=max(1, ev // 200),
+                n_compound=1,
+                crossover="sbx",
+                mutation="polynomial",
+                max_evals=ev,
+                batch=True,
+                seed=s,
+            )
+            res = minimize(
+                _sp_fun_batch, x0, method=m, bounds=sp_bounds, constraints=nlc
+            )
+            return float(res.fun)
+
+        return _bench_loop(lambda: _once(400, 0), lambda s: _once(max_evals, s), runs)
+
+    def _gars_sp_cma():
+        from scipy.optimize import NonlinearConstraint, minimize
+
+        nlc = NonlinearConstraint(_sp_g_scalar, -np.inf, 0.0)
+
+        def _once(ev: int, s: int) -> float:
+            x0 = np.random.RandomState(s).uniform(sp_lo, sp_hi)
+            m = scipy_minimize_method(
+                algorithm="cmaes",
+                n_pop=32,
+                n_gen=max(1, ev // 32),
+                n_compound=4,
+                mutation_sigma=0.3,
+                max_evals=ev,
+                batch=True,
+                seed=s,
+            )
+            res = minimize(
+                _sp_fun_batch, x0, method=m, bounds=sp_bounds, constraints=nlc
+            )
+            return float(res.fun)
+
+        return _bench_loop(lambda: _once(128, 0), lambda s: _once(max_evals, s), runs)
+
+    def _scipy_sp_de():
+        from scipy.optimize import NonlinearConstraint, differential_evolution
+
+        nlc = NonlinearConstraint(_sp_g_scalar, -np.inf, 0.0)
+
+        def _once(ev: int, s: int) -> float:
+            popsize = 20
+            maxiter = max(1, ev // (popsize * 3) - 1)
+            res = differential_evolution(
+                _sp_fun_scalar,
+                sp_bounds,
+                constraints=nlc,
+                maxiter=maxiter,
+                popsize=popsize,
+                seed=s,
+                polish=False,
+            )
+            return float(res.fun)
+
+        return _bench_loop(lambda: _once(300, 0), lambda s: _once(max_evals, s), runs)
+
+    def _scipy_sp_cobyla():
+        from scipy.optimize import NonlinearConstraint, minimize
+
+        nlc = NonlinearConstraint(_sp_g_scalar, -np.inf, 0.0)
+
+        def _once(ev: int, s: int) -> float:
+            x0 = np.random.RandomState(s).uniform(sp_lo, sp_hi)
+            res = minimize(
+                _sp_fun_scalar,
+                x0,
+                method="COBYLA",
+                bounds=sp_bounds,
+                constraints=nlc,
+                options={"maxiter": min(ev, 500)},
+            )
+            x_clamped = np.clip(res.x, sp_lo, sp_hi)
+            f_val = _sp_fun_scalar(x_clamped)
+            viol = sum(max(0.0, g) for g in _sp_g_scalar(x_clamped))
+            return f_val if viol <= 1e-4 else f_val + 100.0 * viol
+
+        return _bench_loop(lambda: _once(100, 0), lambda s: _once(max_evals, s), runs)
+
+    _print_table(
+        f"SciPy Minimize: Constrained Spring (min, opt=0.013 | max_evals={max_evals}, runs={runs})",
+        [
+            ("gars (ga-batch)", _gars_sp_ga),
+            ("gars (cmaes-bat)", _gars_sp_cma),
+            ("scipy (diff_evol)", _scipy_sp_de),
+            ("scipy (COBYLA)", _scipy_sp_cobyla),
+        ],
+    )
+
+
+def run_optuna_suite(n_trials: int, runs: int) -> None:
+    """Compare gars GarsSampler against Optuna built-in samplers."""
+    import warnings
+
+    import optuna
+    from gars import compute_hypervolume
+    from gars.integrations import GarsSampler
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
+    warnings.filterwarnings("ignore", category=FutureWarning)
+
+    # 1. 10D Continuous Rosenbrock
+    n_dim = 10
+
+    def _rosen_trial(trial: optuna.Trial) -> float:
+        xs = [trial.suggest_float(f"x{i}", -5.0, 10.0) for i in range(n_dim)]
+        return sum(
+            100.0 * (xs[i + 1] - xs[i] ** 2) ** 2 + (1.0 - xs[i]) ** 2
+            for i in range(n_dim - 1)
+        )
+
+    def _run_optuna_soo(make_sampler, obj_fn, nt: int, s: int) -> float:
+        study = optuna.create_study(direction="minimize", sampler=make_sampler(s))
+        study.optimize(obj_fn, n_trials=nt)
+        return float(study.best_value)
+
+    def _opt_gars_cma():
+        def _mk(s: int):
+            return GarsSampler(algorithm="cmaes", n_pop=10, mutation_sigma=0.2, seed=s)
+
+        return _bench_loop(
+            lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
+            lambda s: _run_optuna_soo(_mk, _rosen_trial, n_trials, s),
+            runs,
+        )
+
+    def _opt_gars_pso():
+        def _mk(s: int):
+            return GarsSampler(algorithm="pso", pso_topology="lbest", n_pop=20, seed=s)
+
+        return _bench_loop(
+            lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
+            lambda s: _run_optuna_soo(_mk, _rosen_trial, n_trials, s),
+            runs,
+        )
+
+    def _opt_gars_ga():
+        def _mk(s: int):
+            return GarsSampler(
+                algorithm="ga",
+                crossover="sbx",
+                mutation="polynomial",
+                n_pop=25,
+                seed=s,
+            )
+
+        return _bench_loop(
+            lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
+            lambda s: _run_optuna_soo(_mk, _rosen_trial, n_trials, s),
+            runs,
+        )
+
+    def _opt_cmaes():
+        import cmaes  # noqa: F401
+
+        def _mk(s: int):
+            return optuna.samplers.CmaEsSampler(seed=s)
+
+        return _bench_loop(
+            lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
+            lambda s: _run_optuna_soo(_mk, _rosen_trial, n_trials, s),
+            runs,
+        )
+
+    def _opt_tpe():
+        def _mk(s: int):
+            return optuna.samplers.TPESampler(seed=s)
+
+        return _bench_loop(
+            lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
+            lambda s: _run_optuna_soo(_mk, _rosen_trial, n_trials, s),
+            runs,
+        )
+
+    def _opt_nsga2():
+        def _mk(s: int):
+            return optuna.samplers.NSGAIISampler(population_size=25, seed=s)
+
+        return _bench_loop(
+            lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
+            lambda s: _run_optuna_soo(_mk, _rosen_trial, n_trials, s),
+            runs,
+        )
+
+    _print_table(
+        f"Optuna Study: 10D Rosenbrock (min, opt=0 | n_trials={n_trials}, runs={runs})",
+        [
+            ("gars (cmaes)", _opt_gars_cma),
+            ("gars (lbest-pso)", _opt_gars_pso),
+            ("gars (ga)", _opt_gars_ga),
+            ("optuna (CmaEs)", _opt_cmaes),
+            ("optuna (TPE)", _opt_tpe),
+            ("optuna (NSGAII)", _opt_nsga2),
+        ],
+    )
+
+    # 2. Mixed-Variable Constrained Pressure Vessel (2 int + 2 float, 3 constraints)
+    def _pv_constraints_params(params: dict[str, float]) -> list[float]:
+        ts = 0.0625 * float(params["x0"])
+        th = 0.0625 * float(params["x1"])
+        r = float(params["r"])
+        l_len = float(params["l"])
+        g1 = -ts + 0.0193 * r
+        g2 = -th + 0.00954 * r
+        g3 = -math.pi * (r**2) * l_len - (4.0 / 3.0) * math.pi * (r**3) + 1296000.0
+        return [g1, g2, g3]
+
+    def _pv_constraints(trial: optuna.trial.FrozenTrial) -> list[float]:
+        return _pv_constraints_params(trial.params)
+
+    def _pv_trial(trial: optuna.Trial) -> float:
+        x0 = trial.suggest_int("x0", 1, 99)
+        x1 = trial.suggest_int("x1", 1, 99)
+        r = trial.suggest_float("r", 10.0, 200.0)
+        l_len = trial.suggest_float("l", 10.0, 200.0)
+        ts = 0.0625 * x0
+        th = 0.0625 * x1
+        return (
+            0.6224 * ts * r * l_len
+            + 1.7781 * th * (r**2)
+            + 3.1661 * (ts**2) * l_len
+            + 19.84 * (ts**2) * r
+        )
+
+    def _run_pv(make_sampler, nt: int, s: int) -> float:
+        study = optuna.create_study(direction="minimize", sampler=make_sampler(s))
+        study.optimize(_pv_trial, n_trials=nt)
+        feas = [
+            float(t.value)
+            for t in study.trials
+            if t.value is not None
+            and all(g <= 0.0 for g in _pv_constraints_params(t.params))
+        ]
+        return min(feas) if feas else float(study.best_value)
+
+    def _pv_gars():
+        def _mk(s: int):
+            return GarsSampler(
+                n_pop=30,
+                crossover="sbx",
+                mutation="polynomial",
+                constraints_func=_pv_constraints,
+                seed=s,
+            )
+
+        return _bench_loop(
+            lambda: _run_pv(_mk, 30, 0),
+            lambda s: _run_pv(_mk, n_trials, s),
+            runs,
+        )
+
+    def _pv_nsga2():
+        def _mk(s: int):
+            return optuna.samplers.NSGAIISampler(
+                population_size=30, constraints_func=_pv_constraints, seed=s
+            )
+
+        return _bench_loop(
+            lambda: _run_pv(_mk, 30, 0),
+            lambda s: _run_pv(_mk, n_trials, s),
+            runs,
+        )
+
+    def _pv_tpe():
+        def _mk(s: int):
+            return optuna.samplers.TPESampler(constraints_func=_pv_constraints, seed=s)
+
+        return _bench_loop(
+            lambda: _run_pv(_mk, 30, 0),
+            lambda s: _run_pv(_mk, n_trials, s),
+            runs,
+        )
+
+    _print_table(
+        f"Optuna Study: Mixed Pressure Vessel (min, 3 constr | n_trials={n_trials}, runs={runs})",
+        [
+            ("gars (mixed)", _pv_gars),
+            ("optuna (NSGAII)", _pv_nsga2),
+            ("optuna (TPE)", _pv_tpe),
+        ],
+    )
+
+    # 3. 2-Objective 10D ZDT1 (Hypervolume ref=[1.1, 5.0] for 300-trial budget)
+    def _zdt1_trial(trial: optuna.Trial) -> tuple[float, float]:
+        xs = [trial.suggest_float(f"x{i}", 0.0, 1.0) for i in range(n_dim)]
+        f1 = xs[0]
+        g = 1.0 + 9.0 * sum(xs[1:]) / (n_dim - 1)
+        f2 = g * (1.0 - math.sqrt(f1 / g))
+        return f1, f2
+
+    def _run_zdt1(make_sampler, nt: int, s: int) -> float:
+        study = optuna.create_study(
+            directions=["minimize", "minimize"], sampler=make_sampler(s)
+        )
+        study.optimize(_zdt1_trial, n_trials=nt)
+        front = [
+            [float(t.values[0]), float(t.values[1])]
+            for t in study.best_trials
+            if t.values is not None
+        ]
+        return (
+            float(compute_hypervolume(front, [1.1, 5.0], minimize=True))
+            if front
+            else 0.0
+        )
+
+    def _zdt1_gars_nsga2():
+        def _mk(s: int):
+            return GarsSampler(
+                moo_algorithm="nsga2",
+                n_pop=25,
+                crossover="sbx",
+                mutation="polynomial",
+                seed=s,
+            )
+
+        return _bench_loop(
+            lambda: _run_zdt1(_mk, 30, 0),
+            lambda s: _run_zdt1(_mk, n_trials, s),
+            runs,
+        )
+
+    def _zdt1_gars_moead():
+        def _mk(s: int):
+            return GarsSampler(
+                moo_algorithm="moead",
+                n_pop=25,
+                crossover="sbx",
+                mutation="polynomial",
+                seed=s,
+            )
+
+        return _bench_loop(
+            lambda: _run_zdt1(_mk, 30, 0),
+            lambda s: _run_zdt1(_mk, n_trials, s),
+            runs,
+        )
+
+    def _zdt1_gars_nsga3():
+        def _mk(s: int):
+            return GarsSampler(
+                moo_algorithm="nsga3",
+                n_partitions=24,
+                n_pop=25,
+                crossover="sbx",
+                mutation="polynomial",
+                seed=s,
+            )
+
+        return _bench_loop(
+            lambda: _run_zdt1(_mk, 30, 0),
+            lambda s: _run_zdt1(_mk, n_trials, s),
+            runs,
+        )
+
+    def _zdt1_opt_nsga2():
+        def _mk(s: int):
+            return optuna.samplers.NSGAIISampler(population_size=25, seed=s)
+
+        return _bench_loop(
+            lambda: _run_zdt1(_mk, 30, 0),
+            lambda s: _run_zdt1(_mk, n_trials, s),
+            runs,
+        )
+
+    def _zdt1_opt_nsga3():
+        def _mk(s: int):
+            return optuna.samplers.NSGAIIISampler(population_size=25, seed=s)
+
+        return _bench_loop(
+            lambda: _run_zdt1(_mk, 30, 0),
+            lambda s: _run_zdt1(_mk, n_trials, s),
+            runs,
+        )
+
+    def _zdt1_opt_motpe():
+        def _mk(s: int):
+            return optuna.samplers.TPESampler(seed=s)
+
+        return _bench_loop(
+            lambda: _run_zdt1(_mk, 30, 0),
+            lambda s: _run_zdt1(_mk, n_trials, s),
+            runs,
+        )
+
+    _print_table(
+        f"Optuna Study: 10D ZDT1 MOO (Hypervolume ref=[1.1, 5.0] | n_trials={n_trials}, runs={runs})",
+        [
+            ("gars (nsga2)", _zdt1_gars_nsga2),
+            ("gars (moead)", _zdt1_gars_moead),
+            ("gars (nsga3)", _zdt1_gars_nsga3),
+            ("optuna (NSGAII)", _zdt1_opt_nsga2),
+            ("optuna (NSGAIII)", _zdt1_opt_nsga3),
+            ("optuna (MOTPE)", _zdt1_opt_motpe),
+        ],
+    )
+
+
 def _print_table(title: str, entries: list[tuple[str, object]]) -> None:
     print(f"\n=== {title} ===")
     print(
@@ -2799,12 +3473,15 @@ def main() -> None:
             "pressure_vessel",
             "dtlz2",
             "budget",
+            "scipy",
+            "optuna",
             "all",
         ],
         default="all",
     )
     parser.add_argument("--n-pop", type=int, default=1000)
     parser.add_argument("--n-gen", type=int, default=32)
+    parser.add_argument("--n-trials", type=int, default=300)
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
 
@@ -2838,6 +3515,10 @@ def main() -> None:
         run_dtlz2_suite(args.n_pop, args.n_gen, args.runs)
     if args.problem in ("budget", "all"):
         run_budget_suite(args.n_pop * args.n_gen, args.runs)
+    if args.problem in ("scipy", "all"):
+        run_scipy_suite(args.n_pop * args.n_gen, args.runs)
+    if args.problem in ("optuna", "all"):
+        run_optuna_suite(args.n_trials, args.runs)
 
 
 if __name__ == "__main__":

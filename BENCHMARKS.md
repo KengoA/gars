@@ -58,3 +58,32 @@ Fixing `n_pop=500, n_gen=32` measures per-generation throughput; sequential adap
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **10D Rastrigin** | `5.96 ms` (`0.006±0.003`) | `2.78 ms` (`6.170±3.899`) | `3.33 ms` (`5.442±0.996`) | `18.68 ms` (`2.413±1.336`) | `583.43 ms` (`0.016±0.006`) | `1019.86 ms` (`4.179±0.398`) |
 | **10D Rosenbrock** | `3.23 ms` (`7.004±7.949`) | `1.85 ms` (`20.1±29.9`) | `2.17 ms` (`1.971±1.756`) | `23.77 ms` (`0.000±0.000`) | `590.46 ms` (`4.495±3.289`) | `1164.23 ms` (`0.000±0.000`) |
+
+## Ecosystem Runtime Integrations (`scipy` & `optuna`)
+
+Reproduce the SciPy and Optuna runtime integration benchmarks:
+
+```bash
+uv run --no-sync --with scipy python scripts/benchmark.py --problem scipy --n-pop 500 --n-gen 32 --runs 5
+uv run --no-sync --with optuna --with cmaes python scripts/benchmark.py --problem optuna --n-trials 300 --runs 5
+```
+
+### SciPy `minimize(..., method=scipy_minimize_method(...))` (`max_evals=16,000`, `runs=5`)
+
+All solvers evaluate pure Python / NumPy objective and `NonlinearConstraint` callables through `scipy.optimize`:
+
+| Problem | `gars (ga-batch)` | `gars (cmaes-bat)` | `gars (cmaes-scl)` | `gars (lbest-pso)` | `scipy (de-vec)` | `scipy (diff_evol)` | `scipy (dual_ann)` | `scipy (Powell / COBYLA)` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10D Rastrigin** (opt `0.0`) | `18.89 ms` (`0.003±0.002`) | `46.18 ms` (`2.391±2.854`) | `224.21 ms` (`2.391±2.854`) | `24.52 ms` (`6.226±1.939`) | `204.53 ms` (`23.7±8.7`) | `1136.39 ms` (`24.8±2.6`) | `838.52 ms` (`0.000±0.000`) | `6.07 ms` (`0.000±0.000`) |
+| **10D Rosenbrock** (opt `0.0`) | `18.34 ms` (`18.7±27.4`) | `61.52 ms` (`0.215±0.430`) | `268.94 ms` (`0.215±0.430`) | `24.18 ms` (`2.191±1.203`) | `202.13 ms` (`4.332±0.840`) | `1187.46 ms` (`3.099±1.429`) | `868.16 ms` (`1.427±0.899`) | `116.86 ms` (`299.7±599.4`) |
+| **Constrained Spring** (opt `0.013`) | `92.91 ms` (`0.013±0.001`) | `97.23 ms` (`0.013±0.000`) | — | — | — | `376.50 ms` (`0.013±0.000`) | — | `1512.63 ms` (`0.014±0.002`) |
+
+### Optuna `GarsSampler` vs Built-in Optuna Samplers (`n_trials=300`, `runs=5`)
+
+Full `optuna.create_study(...).optimize(..., n_trials=300)` wall-clock time (including Optuna `InMemoryStorage` trial creation and parameter recording):
+
+| Study Workload | `gars` (`GarsSampler`) | `optuna (CmaEs)` | `optuna (NSGAII)` | `optuna (NSGAIII)` | `optuna (TPE / MOTPE)` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **10D Rosenbrock** (min, opt `0.0`) | `110.87 ms` (`191.4±80.0`, `cmaes`) | `527.49 ms` (`144.4±82.9`) | `315.59 ms` (`4974.0±3051.8`) | — | `2764.67 ms` (`142.9±123.3`) |
+| **Mixed Pressure Vessel** (2 int + 2 float, 3 constr) | `91.53 ms` (`9447.4±2216.4`, `mixed`) | — | `282.56 ms` (`12671.7±2516.7`) | — | `2514.82 ms` (`7969.8±818.0`) |
+| **10D ZDT1 2-Obj MOO** (HV `ref=[1.1, 5.0]`) | `164.10 ms` (`3.915±0.222`, `nsga2`) / `161.23 ms` (`3.800±0.284`, `nsga3`) | — | `373.48 ms` (`4.087±0.136`) | `378.36 ms` (`4.021±0.130`) | `9626.55 ms` (`4.074±0.056`) |

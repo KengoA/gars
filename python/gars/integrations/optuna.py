@@ -331,12 +331,17 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         self._constraints_func = constraints_func
         self._eliminate_duplicates = eliminate_duplicates
         self._runtime: _BatchRuntime | None = None
+        self._last_space: dict[str, Any] | None = None
+        self._cached_study_id: int | None = None
+        self._cached_cursor: int = 0
+        self._cached_common: dict[str, Any] | None = None
 
     def reseed_rng(self) -> None:
         """Reseed the sampler's internal RNG and reset active batch generation state."""
         self._rng.seed()
         self._seed = self._rng.randrange(1 << 63)
         self._runtime = None
+        self._last_space = None
 
     def infer_relative_search_space(self, study: Any, trial: Any) -> dict[str, Any]:
         """Infer the fixed intersection search space across finished trials."""
@@ -344,9 +349,20 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         if self._explicit_search_space is not None:
             return dict(self._explicit_search_space)
         trials = study.get_trials(deepcopy=False)
-        common: dict[str, Any] | None = None
-        for t in trials:
+        sid = id(study)
+        if sid != self._cached_study_id:
+            self._cached_study_id = sid
+            self._cached_cursor = 0
+            self._cached_common = None
+        common = self._cached_common
+        idx = self._cached_cursor
+        n_total = len(trials)
+        while idx < n_total:
+            t = trials[idx]
             sname = _trial_state_name(getattr(t, "state", ""))
+            if sname.endswith(("RUNNING", "WAITING")):
+                break
+            idx += 1
             if not sname.endswith(("COMPLETE", "PRUNED")):
                 continue
             dists = getattr(t, "distributions", None) or {}
@@ -358,7 +374,9 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
                 common = {
                     k: v for k, v in common.items() if k in dists and dists[k] == v
                 }
-        return common or {}
+        self._cached_cursor = idx
+        self._cached_common = common
+        return dict(common) if common is not None else {}
 
     def _study_maximize_flags(self, study: Any) -> list[bool]:
         directions = getattr(study, "directions", None)
@@ -481,18 +499,19 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         """Sample joint parameter dictionary from the active ``gars`` ask-tell batch."""
         if not search_space:
             return {}
-        names = sorted(search_space.keys())
         max_flags = self._study_maximize_flags(study)
-        sig_key = (
-            tuple(names),
-            tuple(max_flags),
-            tuple(repr(search_space[k]) for k in names),
-        )
-        if self._runtime is None or self._runtime.signature_key != sig_key:
+        if (
+            self._runtime is None
+            or self._last_space != search_space
+            or self._runtime.maximize_flags != max_flags
+        ):
+            names = sorted(search_space.keys())
+            sig_key = (tuple(names), tuple(max_flags))
             specs = [_build_param_spec(k, search_space[k]) for k in names]
             warm_rows = self._collect_warm_start_rows(study, specs)
             engine = self._create_engine(specs, len(max_flags) > 1, warm_rows)
             self._runtime = _BatchRuntime(sig_key, specs, engine, max_flags)
+            self._last_space = dict(search_space)
 
         trial_num = int(getattr(trial, "number", 0))
         return self._runtime.next_params(trial_num, self._rng)
