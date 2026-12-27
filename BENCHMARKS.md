@@ -84,6 +84,6 @@ Full `optuna.create_study(...).optimize(..., n_trials=300)` wall-clock time (inc
 
 | Study Workload | `gars` (`GarsSampler`) | `optuna (CmaEs)` | `optuna (NSGAII)` | `optuna (NSGAIII)` | `optuna (TPE / MOTPE)` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **10D Rosenbrock** (min, opt `0.0`) | `110.87 ms` (`191.4±80.0`, `cmaes`) | `527.49 ms` (`144.4±82.9`) | `315.59 ms` (`4974.0±3051.8`) | — | `2764.67 ms` (`142.9±123.3`) |
+| **10D Rosenbrock** (min, opt `0.0`) | `102.87 ms` (`187.8±58.3`, `cmaes`) | `527.49 ms` (`144.4±82.9`) | `315.59 ms` (`4974.0±3051.8`) | — | `2764.67 ms` (`142.9±123.3`) |
 | **Mixed Pressure Vessel** (2 int + 2 float, 3 constr) | `91.53 ms` (`9447.4±2216.4`, `mixed`) | — | `282.56 ms` (`12671.7±2516.7`) | — | `2514.82 ms` (`7969.8±818.0`) |
 | **10D ZDT1 2-Obj MOO** (HV `ref=[1.1, 5.0]`) | `164.10 ms` (`3.915±0.222`, `nsga2`) / `161.23 ms` (`3.800±0.284`, `nsga3`) | — | `373.48 ms` (`4.087±0.136`) | `378.36 ms` (`4.021±0.130`) | `9626.55 ms` (`4.074±0.056`) |

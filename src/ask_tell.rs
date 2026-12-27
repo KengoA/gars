@@ -1666,11 +1666,7 @@ impl ContinuousAskTell {
                 let has_init = initial_population
                     .as_ref()
                     .is_some_and(|rows| !rows.is_empty());
-                let init_mean: Vec<f64> = if has_init {
-                    vec![0.5; n_genes]
-                } else {
-                    (0..n_genes).map(|_| 0.2 + 0.6 * rng.f64()).collect()
-                };
+                let init_mean: Vec<f64> = vec![0.5; n_genes];
                 let mut cma = CmaState::new_round(
                     n_genes,
                     base_lambda,

@@ -297,7 +297,7 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         self,
         *,
         search_space: dict[str, Any] | None = None,
-        n_pop: int = 24,
+        n_pop: int | None = None,
         n_breed: int | None = None,
         n_mutate: int | None = None,
         algorithm: str = "cmaes",
@@ -305,20 +305,20 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         n_partitions: int = 12,
         crossover: str | None = None,
         mutation: str = "gaussian",
-        mutation_sigma: float = 0.2,
+        mutation_sigma: float | None = None,
         pso_topology: str = "gbest",
         seed: int | None = None,
         constraints_func: Callable[[Any], Sequence[float]] | None = None,
         eliminate_duplicates: bool = False,
     ) -> None:
-        if n_pop < 2:
+        if n_pop is not None and n_pop < 2:
             raise ValueError("n_pop must be >= 2")
         self._explicit_search_space = (
             dict(search_space) if search_space is not None else None
         )
         self._n_pop = n_pop
-        self._n_breed = n_breed if n_breed is not None else max(2, n_pop // 2)
-        self._n_mutate = n_mutate if n_mutate is not None else max(2, n_pop // 2)
+        self._n_breed = n_breed
+        self._n_mutate = n_mutate
         self._algorithm = algorithm
         self._moo_algorithm = moo_algorithm
         self._n_partitions = n_partitions
@@ -384,11 +384,35 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
             return [_is_maximize_direction(d) for d in directions]
         return [_is_maximize_direction(getattr(study, "direction", "MINIMIZE"))]
 
+    def _resolve_pop_counts(
+        self,
+        specs: list[_ParamSpec],
+        is_multi: bool,
+    ) -> tuple[int, int, int]:
+        if self._n_pop is not None:
+            eff_pop = self._n_pop
+        elif (
+            not is_multi
+            and self._algorithm in ("cmaes", "sep-cmaes")
+            and all(s.kind == "continuous" for s in specs)
+        ):
+            eff_pop = max(4, 4 + int(3.0 * math.log(max(1, len(specs)))))
+        else:
+            eff_pop = 24
+        eff_breed = self._n_breed if self._n_breed is not None else max(2, eff_pop // 2)
+        eff_mutate = (
+            self._n_mutate if self._n_mutate is not None else max(2, eff_pop // 2)
+        )
+        return eff_pop, eff_breed, eff_mutate
+
     def _create_engine(
         self,
         specs: list[_ParamSpec],
         is_multi: bool,
         seed_rows: list[list[Any]] | None,
+        eff_pop: int,
+        eff_breed: int,
+        eff_mutate: int,
     ) -> Any:
         kinds = {s.kind for s in specs}
         next_seed = self._rng.randrange(1 << 63)
@@ -400,9 +424,9 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
                 else "uniform"
             )
             d_cfg = DiscreteConfig(
-                n_pop=self._n_pop,
-                n_breed=self._n_breed,
-                n_mutate=self._n_mutate,
+                n_pop=eff_pop,
+                n_breed=eff_breed,
+                n_mutate=eff_mutate,
                 crossover=d_xover,
                 minimize=True,
                 seed=next_seed,
@@ -425,13 +449,22 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
             bounds: list[tuple[float, float]] = [
                 (float(s.domain[0]), float(s.domain[1])) for s in specs
             ]
+            eff_c_sigma = (
+                self._mutation_sigma
+                if self._mutation_sigma is not None
+                else (
+                    0.15
+                    if (not is_multi and self._algorithm in ("cmaes", "sep-cmaes"))
+                    else 0.2
+                )
+            )
             c_cfg = ContinuousConfig(
-                n_pop=self._n_pop,
-                n_breed=self._n_breed,
-                n_mutate=self._n_mutate,
+                n_pop=eff_pop,
+                n_breed=eff_breed,
+                n_mutate=eff_mutate,
                 crossover=c_xover,
                 mutation=self._mutation,
-                mutation_sigma=self._mutation_sigma,
+                mutation_sigma=eff_c_sigma,
                 algorithm=self._algorithm,
                 pso_topology=self._pso_topology,
                 minimize=True,
@@ -448,7 +481,15 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
                     n_partitions=self._n_partitions,
                     initial_population=flt_seeds,
                 )
-            return c_ga.ask_tell(initial_population=flt_seeds)
+            # Avoid replacing CMA-ES Gaussian generation 0 with uniform padding
+            # when only a single Trial-0 discovery sample exists.
+            cma_seeds = (
+                None
+                if self._algorithm in ("cmaes", "sep-cmaes")
+                and (flt_seeds is None or len(flt_seeds) <= 1)
+                else flt_seeds
+            )
+            return c_ga.ask_tell(initial_population=cma_seeds)
 
         variables: list[tuple[float, float] | list[int]] = [
             (float(s.domain[0]), float(s.domain[1]))
@@ -456,13 +497,14 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
             else list(s.domain)  # type: ignore[arg-type]
             for s in specs
         ]
+        eff_m_sigma = self._mutation_sigma if self._mutation_sigma is not None else 0.2
         m_cfg = MixedConfig(
-            n_pop=self._n_pop,
-            n_breed=self._n_breed,
-            n_mutate=self._n_mutate,
+            n_pop=eff_pop,
+            n_breed=eff_breed,
+            n_mutate=eff_mutate,
             crossover=c_xover,
             mutation=self._mutation,
-            mutation_sigma=self._mutation_sigma,
+            mutation_sigma=eff_m_sigma,
             minimize=True,
             seed=next_seed,
             eliminate_duplicates=self._eliminate_duplicates,
@@ -477,7 +519,10 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         return m_ga.ask_tell(initial_population=seed_rows or None)
 
     def _collect_warm_start_rows(
-        self, study: Any, specs: list[_ParamSpec]
+        self,
+        study: Any,
+        specs: list[_ParamSpec],
+        max_rows: int,
     ) -> list[list[Any]]:
         rows: list[list[Any]] = []
         for t in study.get_trials(deepcopy=False):
@@ -486,7 +531,7 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
             params = getattr(t, "params", None) or {}
             if all(s.name in params for s in specs):
                 rows.append([s.encode(params[s.name]) for s in specs])
-                if len(rows) >= self._n_pop:
+                if len(rows) >= max_rows:
                     break
         return rows
 
@@ -508,8 +553,12 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
             names = sorted(search_space.keys())
             sig_key = (tuple(names), tuple(max_flags))
             specs = [_build_param_spec(k, search_space[k]) for k in names]
-            warm_rows = self._collect_warm_start_rows(study, specs)
-            engine = self._create_engine(specs, len(max_flags) > 1, warm_rows)
+            is_multi = len(max_flags) > 1
+            eff_pop, eff_breed, eff_mutate = self._resolve_pop_counts(specs, is_multi)
+            warm_rows = self._collect_warm_start_rows(study, specs, eff_pop)
+            engine = self._create_engine(
+                specs, is_multi, warm_rows, eff_pop, eff_breed, eff_mutate
+            )
             self._runtime = _BatchRuntime(sig_key, specs, engine, max_flags)
             self._last_space = dict(search_space)
 

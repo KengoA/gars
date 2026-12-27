@@ -31,9 +31,7 @@ def main() -> None:
 
     study_c = optuna.create_study(
         direction="minimize",
-        sampler=gars_sampler_cls(
-            algorithm="cmaes", n_pop=12, mutation_sigma=0.2, seed=42
-        ),
+        sampler=gars_sampler_cls(seed=42),
     )
     study_c.optimize(sphere, n_trials=120)
     print(f"Continuous CMA-ES best value: {study_c.best_value:.6f}")

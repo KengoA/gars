@@ -1177,9 +1177,8 @@ def test_optuna_gars_sampler_integration_adapter():
     # 2. Pure continuous single-objective (CMA-ES) & multi-objective (NSGA-II with MIN/MAX)
     cont_space = {"x0": FloatDist(-4.0, 4.0), "x1": FloatDist(-4.0, 4.0)}
     study_c = MockStudy()
-    sampler_c = GarsSampler(
-        search_space=cont_space, n_pop=12, algorithm="cmaes", seed=7
-    )
+    # Default n_pop=None auto-scales CMA-ES to Hansen's 4 + floor(3 * ln(2)) = 6
+    sampler_c = GarsSampler(algorithm="cmaes", seed=7)
     run_study(
         study_c,
         sampler_c,
@@ -1187,6 +1186,8 @@ def test_optuna_gars_sampler_integration_adapter():
         60,
         lambda _i, tr: (tr.params["x0"] - 1.2) ** 2 + (tr.params["x1"] + 0.8) ** 2,
     )
+    assert sampler_c._runtime is not None
+    assert len(sampler_c._runtime.batch_candidates) == 6
     best_c = min(t.values[0] for t in study_c.trials if t.values is not None)
     assert best_c < 0.15
     # Attaching a new GarsSampler to an already-populated study warm-starts up to n_pop rows
@@ -1207,12 +1208,15 @@ def test_optuna_gars_sampler_integration_adapter():
 
     run_study(study_c_moo, sampler_c_moo, cont_space, 25, eval_c_moo)
 
-    # 3. Pure discrete single-objective & multi-objective + Mixed multi-objective
+    # 3. Pure discrete single-objective (default n_pop=None -> 24) & multi-objective + Mixed multi-objective
     disc_space = {"a": IntDist(0, 5), "b": CatDist((10, 20, 30))}
     for dirs in (None, ["MINIMIZE", "MINIMIZE"]):
         st_d = MockStudy(directions=dirs)
         sp_d = GarsSampler(
-            search_space=disc_space, n_pop=8, crossover="uniform", seed=19
+            search_space=disc_space,
+            n_pop=None if dirs is None else 8,
+            crossover="uniform",
+            seed=19,
         )
         run_study(
             st_d,
