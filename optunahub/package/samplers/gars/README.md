@@ -23,15 +23,15 @@ license: MIT License
 
 ## APIs
 
-- `GarsSampler(*, search_space=None, n_pop=24, n_breed=None, n_mutate=None, algorithm="cmaes", moo_algorithm="nsga2", n_partitions=12, crossover=None, mutation="gaussian", mutation_sigma=0.2, pso_topology="gbest", seed=None, constraints_func=None, eliminate_duplicates=False)`
+- `GarsSampler(*, search_space=None, n_pop=None, n_breed=None, n_mutate=None, algorithm="cmaes", moo_algorithm="nsga2", n_partitions=12, crossover=None, mutation="gaussian", mutation_sigma=None, pso_topology="gbest", seed=None, constraints_func=None, eliminate_duplicates=False)`
   - `search_space`: Optional dictionary mapping parameter names to Optuna distributions. When omitted, the fixed intersection search space is inferred incrementally in `O(1)` per trial.
-  - `n_pop`: Population / batch size per generation (`>= 2`, default `24`). For 10D CMA-ES with modest trial budgets (`200-500` trials), `n_pop=10` to `16` allows more covariance adaptation steps.
+  - `n_pop`: Optional population / batch size per generation (`>= 2`). When `None` (default), single-objective continuous `"cmaes"` / `"sep-cmaes"` auto-scales to Hansen's `4 + floor(3 * ln(d))` and all other engines default to `24`.
   - `algorithm`: Single-objective continuous engine: `"cmaes"`, `"sep-cmaes"`, `"pso"`, or `"ga"`.
   - `moo_algorithm`: Multi-objective engine when optimizing 2+ directions: `"nsga2"`, `"nsga3"`, or `"moead"`.
   - `n_partitions`: Das-Dennis reference-direction partitions for `"nsga3"`.
   - `crossover`: Crossover operator (`"sbx"`, `"blx_alpha"`, `"uniform"`, `"one_point"`, `"two_point"`).
   - `mutation`: Continuous mutation operator (`"gaussian"` or `"polynomial"`).
-  - `mutation_sigma`: Normalized step-size / initial CMA-ES sigma on `[0, 1]^d` (default `0.2`).
+  - `mutation_sigma`: Normalized step-size / initial CMA-ES sigma on `[0, 1]^d`. Defaults to `0.15` for `"cmaes"` / `"sep-cmaes"` and `0.2` otherwise.
   - `pso_topology`: Particle Swarm neighborhood topology (`"gbest"` or `"lbest"`).
   - `seed`: Optional integer RNG seed for deterministic reproducibility.
   - `constraints_func`: Optional callable `trial -> Sequence[float]` where values `<= 0.0` indicate feasibility.
@@ -40,7 +40,7 @@ license: MIT License
 ## Installation
 
 ```bash
-pip install "gars>=0.12.0" optuna optunahub
+pip install "gars>=0.12.1" optuna optunahub
 ```
 
 Once published on OptunaHub, dependencies can also be installed from the registry URL:
@@ -64,7 +64,7 @@ def objective(trial: optuna.Trial) -> float:
 
 
 mod = optunahub.load_module(package="samplers/gars")
-sampler = mod.GarsSampler(algorithm="cmaes", n_pop=10, mutation_sigma=0.2, seed=42)
+sampler = mod.GarsSampler(seed=42)
 study = optuna.create_study(direction="minimize", sampler=sampler)
 study.optimize(objective, n_trials=200)
 print(study.best_value, study.best_params)

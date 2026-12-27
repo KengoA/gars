@@ -3150,7 +3150,7 @@ def run_optuna_suite(n_trials: int, runs: int) -> None:
 
     def _opt_gars_cma():
         def _mk(s: int):
-            return GarsSampler(algorithm="cmaes", n_pop=10, mutation_sigma=0.2, seed=s)
+            return GarsSampler(seed=s)
 
         return _bench_loop(
             lambda: _run_optuna_soo(_mk, _rosen_trial, 30, 0),
