@@ -1,4 +1,4 @@
-"""SciPy ``scipy.optimize.minimize`` custom method adapter backed by ``gars``."""
+"""SciPy ``scipy.optimize.minimize`` integration backed by ``gars``."""
 
 import math
 from collections.abc import Callable, Iterable, Sequence

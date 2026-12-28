@@ -1,5 +1,8 @@
 """gars: Generic genetic algorithm solver with a PyO3/Rayon Rust backend."""
 
+import importlib
+from typing import Any
+
 from gars._core import (
     ContinuousAskTell,
     ContinuousMultiAskTell,
@@ -46,12 +49,6 @@ from gars.expr import (
     pair,
     when,
 )
-from gars.integrations import (
-    GarsOptimizeResult,
-    GarsSampler,
-    gars_minimize,
-    scipy_minimize_method,
-)
 from gars.solver import (
     GA,
     ContinuousConfig,
@@ -90,8 +87,6 @@ __all__ = [
     "GAConfig",
     "GAResult",
     "GASession",
-    "GarsOptimizeResult",
-    "GarsSampler",
     "MixedAskTell",
     "MixedConfig",
     "MixedGA",
@@ -103,9 +98,7 @@ __all__ = [
     "compute_hypervolume",
     "crowding_distance",
     "eval_expr_batch",
-    "gars_minimize",
     "non_dominated_sort",
-    "scipy_minimize_method",
     "uniform_bounds",
     "uniform_slots",
     "Expr",
@@ -140,3 +133,21 @@ __all__ = [
     "pair",
     "when",
 ]
+
+_LAZY_INTEGRATIONS = frozenset(
+    {
+        "GarsOptimizeResult",
+        "GarsSampler",
+        "gars_minimize",
+        "scipy_minimize_method",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_INTEGRATIONS:
+        integrations = importlib.import_module("gars.integrations")
+        val = getattr(integrations, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

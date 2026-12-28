@@ -1,4 +1,4 @@
-"""Showcase using gars as an optimization runtime: standalone kernels, ask-tell + pickle, and SciPy adapter."""
+"""Showcase using gars as an optimization runtime: standalone kernels, ask-tell + pickle, and SciPy integration."""
 
 import pickle
 
@@ -9,12 +9,12 @@ from gars import (
     DiscreteGA,
     crowding_distance,
     eval_expr_batch,
-    gars_minimize,
     genes,
     non_dominated_sort,
     uniform_bounds,
     uniform_slots,
 )
+from gars.integrations import gars_minimize
 
 
 def main() -> None:
@@ -86,7 +86,7 @@ def main() -> None:
         seed=42,
     )
     print(
-        f"4. SciPy adapter x={[round(v, 4) for v in sci_res.x]} "
+        f"4. SciPy integration x={[round(v, 4) for v in sci_res.x]} "
         f"fun={sci_res.fun:.6f} nfev={sci_res.nfev}"
     )
 

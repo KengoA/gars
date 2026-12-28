@@ -114,20 +114,19 @@ res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
 
 ### Using `gars` as an Optimization Runtime
 
-Callback-free `.ask_tell()` / `.ask_tell_multi()` (with `pickle` checkpointing), standalone Rust kernels, and drop-in SciPy / Optuna adapters let external libraries drive `gars` directly:
+Callback-free `.ask_tell()` / `.ask_tell_multi()` (with `pickle` checkpointing), standalone Rust kernels, and optional SciPy / Optuna integrations let external libraries drive `gars` directly:
 
 ```python
 import pickle
 from gars import (
     ContinuousConfig,
     ContinuousGA,
-    GarsSampler,
     crowding_distance,
     genes,
     non_dominated_sort,
-    scipy_minimize_method,
     uniform_bounds,
 )
+from gars.integrations import GarsSampler, scipy_minimize_method
 
 # 1. Picklable ask-and-tell loop (GA, PSO, CMA-ES, NSGA-II/III, MOEA/D)
 opt = ContinuousGA(
@@ -144,7 +143,7 @@ scores = (genes[0] ** 2 + genes[1] ** 2).eval_batch([[1.0, 2.0], [3.0, 4.0]])
 fronts, ranks = non_dominated_sort([[1.0, 3.0], [3.0, 1.0], [0.5, 0.5]])
 crowd = crowding_distance([[1.0, 3.0], [3.0, 1.0]], front=fronts[0])
 
-# 3. SciPy minimize(method=...) and Optuna GarsSampler
+# 3. Optional SciPy minimize(method=...) and Optuna GarsSampler integrations
 method = scipy_minimize_method(algorithm="cmaes", n_pop=48, seed=42)
 sampler = GarsSampler(n_pop=24, algorithm="cmaes", seed=42)
 ```
@@ -154,5 +153,5 @@ sampler = GarsSampler(n_pop=24, algorithm="cmaes", seed=42)
 - **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](https://github.com/KengoA/gars/blob/main/docs/README.md)
 - **Full Reference** (configs, constraints, Expression DSL, `.session()`, `.ask_tell()`, `PyCapsule`, SciPy/Optuna): [python/gars/README.md](https://github.com/KengoA/gars/blob/main/python/gars/README.md)
 - **Runnable Examples**: [examples/README.md](https://github.com/KengoA/gars/blob/main/examples/README.md)
-- **OptunaHub Package** (`samplers/gars` registry layout): [optunahub/package/samplers/gars](https://github.com/KengoA/gars/tree/main/optunahub/package/samplers/gars)
+- **Ecosystem Integrations** (`gars.integrations` for SciPy and Optuna): [python/gars/integrations](https://github.com/KengoA/gars/tree/main/python/gars/integrations)
 - **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`, `scipy`, `optuna`): [BENCHMARKS.md](https://github.com/KengoA/gars/blob/main/BENCHMARKS.md)

@@ -831,7 +831,11 @@ def test_scipy_minimize_integration_adapter():
     from dataclasses import dataclass
     from typing import Any
 
-    from gars import GarsOptimizeResult, gars_minimize, scipy_minimize_method
+    from gars.integrations import (
+        GarsOptimizeResult,
+        gars_minimize,
+        scipy_minimize_method,
+    )
     from gars.integrations.scipy import _eval_linear_matrix
 
     # GarsOptimizeResult dict/attribute protocol
@@ -1011,7 +1015,7 @@ def test_optuna_gars_sampler_integration_adapter():
     from dataclasses import dataclass, field
     from typing import Any
 
-    from gars import GarsSampler
+    from gars.integrations import GarsSampler
     from gars.integrations.optuna import _resolve_base_sampler
 
     # Verify _resolve_base_sampler dynamic import paths (both missing & present)
@@ -1054,6 +1058,7 @@ def test_optuna_gars_sampler_integration_adapter():
         distributions: dict[str, Any] = field(default_factory=dict)
         values: list[float] | None = None
         system_attrs: dict[str, Any] = field(default_factory=dict)
+        constraints: dict[str, float] = field(default_factory=dict)
         _trial_id: int = 0
 
         def __post_init__(self) -> None:
@@ -1201,9 +1206,15 @@ def test_optuna_gars_sampler_integration_adapter():
     )
 
     def eval_c_moo(i: int, tr: MockTrial) -> list[float] | None:
-        tr.system_attrs["constraints"] = [tr.params["x0"] - 2.0]
         if i == 2:
             return None
+        cval = float(tr.params["x0"] - 2.0)
+        if i % 4 == 0:
+            tr.system_attrs["constraints"] = [cval]
+        elif i % 4 == 1:
+            tr.constraints["c0"] = cval
+        elif i % 4 == 2:
+            tr.system_attrs["constraints:c0"] = cval
         return [tr.params["x0"] ** 2, -(tr.params["x1"] ** 2)]
 
     run_study(study_c_moo, sampler_c_moo, cont_space, 25, eval_c_moo)
@@ -1251,3 +1262,46 @@ def test_optuna_gars_sampler_integration_adapter():
         bad_s.sample_independent(study_c, MockTrial(0), "u", object())
     with pytest.raises(TypeError, match="Unsupported Optuna distribution"):
         bad_s.sample_relative(study_c, MockTrial(0), {"u": object()})
+
+
+def test_integration_layer_isolation_and_lazy_loading():
+    import subprocess
+    import sys
+
+    import gars
+    import gars.integrations as integrations
+
+    # 1. Fresh interpreter check: importing core gars loads no integration or third-party modules,
+    #    and importing the SciPy adapter never loads the Optuna adapter.
+    code = (
+        "import sys, gars; "
+        "assert 'gars.integrations' not in sys.modules; "
+        "assert 'optuna' not in sys.modules; "
+        "from gars.integrations import scipy_minimize_method; "
+        "assert 'gars.integrations.scipy' in sys.modules; "
+        "assert 'gars.integrations.optuna' not in sys.modules; "
+        "assert 'optuna' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 2. Core __all__ excludes third-party adapter names, while gars.integrations.__all__ exports them.
+    assert "GarsSampler" not in gars.__all__
+    assert "scipy_minimize_method" not in gars.__all__
+    assert set(integrations.__all__) <= set(dir(integrations))
+
+    # 3. Exercise lazy __getattr__ resolution and AttributeError paths on both modules.
+    integrations.__dict__.pop("GarsSampler", None)
+    gars.__dict__.pop("GarsSampler", None)
+    cls_from_top = gars.GarsSampler
+    assert cls_from_top is integrations.GarsSampler
+
+    with pytest.raises(AttributeError, match="has no attribute"):
+        _ = gars._nonexistent_symbol  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError, match="has no attribute"):
+        _ = integrations._nonexistent_symbol  # type: ignore[attr-defined]
