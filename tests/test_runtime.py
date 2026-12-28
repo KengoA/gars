@@ -1305,3 +1305,56 @@ def test_integration_layer_isolation_and_lazy_loading():
         _ = gars._nonexistent_symbol  # type: ignore[attr-defined]
     with pytest.raises(AttributeError, match="has no attribute"):
         _ = integrations._nonexistent_symbol  # type: ignore[attr-defined]
+
+
+def test_base_solver_abc_and_engine_protocols():
+    from typing import Any
+
+    from gars import (
+        AskTell,
+        BaseConfig,
+        BaseResult,
+        BaseSolver,
+        ContinuousConfig,
+        ContinuousGA,
+        DiscreteConfig,
+        DiscreteGA,
+        MixedConfig,
+        MixedGA,
+        MultiAskTell,
+        Session,
+        uniform_bounds,
+        uniform_slots,
+    )
+
+    # 1. BaseSolver is an ABC and rejects direct or incomplete instantiation.
+    with pytest.raises(TypeError):
+        BaseSolver()  # type: ignore[abstract]
+
+    class IncompleteSolver(BaseSolver[int]):
+        pass
+
+    with pytest.raises(TypeError):
+        IncompleteSolver()  # type: ignore[abstract]
+
+    # 2. Polymorphic helper typed over BaseSolver[Any] -> BaseResult[Any] + engine Protocols.
+    def verify_solver(solver: BaseSolver[Any]) -> None:
+        assert isinstance(solver, BaseSolver)
+        sess = solver.session(fitness_expr=genes.sum())
+        assert isinstance(sess, Session)
+        res = solver.fit(fitness_expr=genes.sum())
+        assert isinstance(res, BaseResult)
+        at = solver.ask_tell()
+        assert isinstance(at, AskTell)
+        mat = solver.ask_tell_multi()
+        assert isinstance(mat, MultiAskTell)
+
+    d_cfg = DiscreteConfig(n_pop=12, n_gen=3, n_breed=4, n_mutate=4, seed=1)
+    c_cfg = ContinuousConfig(n_pop=12, n_gen=3, n_breed=4, n_mutate=4, seed=1)
+    m_cfg = MixedConfig(n_pop=12, n_gen=3, n_breed=4, n_mutate=4, seed=1)
+    for cfg in (d_cfg, c_cfg, m_cfg):
+        assert isinstance(cfg, BaseConfig)
+
+    verify_solver(DiscreteGA(uniform_slots(3, 0, 5), d_cfg))
+    verify_solver(ContinuousGA(uniform_bounds(3, -2.0, 2.0), c_cfg))
+    verify_solver(MixedGA([[0, 1, 2], (-1.0, 1.0), range(4)], m_cfg))

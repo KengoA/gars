@@ -51,6 +51,10 @@ from gars.expr import (
 )
 from gars.solver import (
     GA,
+    AskTell,
+    BaseConfig,
+    BaseResult,
+    BaseSolver,
     ContinuousConfig,
     ContinuousGA,
     ContinuousResult,
@@ -62,7 +66,9 @@ from gars.solver import (
     MixedConfig,
     MixedGA,
     MixedResult,
+    MultiAskTell,
     ParetoResult,
+    Session,
     crowding_distance,
     non_dominated_sort,
     uniform_bounds,
@@ -72,6 +78,10 @@ from gars.solver import (
 __version__ = "0.12.1"
 
 __all__ = [
+    "AskTell",
+    "BaseConfig",
+    "BaseResult",
+    "BaseSolver",
     "ContinuousAskTell",
     "ContinuousConfig",
     "ContinuousGA",
@@ -93,7 +103,9 @@ __all__ = [
     "MixedMultiAskTell",
     "MixedResult",
     "MixedSession",
+    "MultiAskTell",
     "ParetoResult",
+    "Session",
     "__version__",
     "compute_hypervolume",
     "crowding_distance",

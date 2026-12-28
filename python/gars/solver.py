@@ -1,9 +1,10 @@
 """High-level Python interface for the gars Rust genetic algorithm solver."""
 
 import math
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Protocol, TypeVar, runtime_checkable
 
 from gars._core import (
     ContinuousAskTell,
@@ -372,7 +373,7 @@ def uniform_slots(n_genes: int, low: int, high: int) -> list[list[int]]:
 
 
 @dataclass
-class _BaseConfig:
+class BaseConfig:
     """Shared solver configuration inherited by all GA config classes.
 
     Attributes:
@@ -450,8 +451,11 @@ class _BaseConfig:
             raise ValueError("max_evals must be >= 1")
 
 
+_BaseConfig = BaseConfig
+
+
 @dataclass
-class DiscreteConfig(_BaseConfig):
+class DiscreteConfig(BaseConfig):
     """Configuration for discrete integer GA runs (:class:`DiscreteGA`).
 
     Attributes:
@@ -478,7 +482,7 @@ class DiscreteConfig(_BaseConfig):
 
 
 @dataclass
-class _BaseResult(Generic[T]):
+class BaseResult(Generic[T]):
     """Shared result container returned by single-objective GA solvers.
 
     Attributes:
@@ -524,8 +528,202 @@ class _BaseResult(Generic[T]):
         )
 
 
+_BaseResult = BaseResult
+
+
+@runtime_checkable
+class Session(Protocol[T]):  # pragma: no cover
+    """Structural protocol implemented by Rust ``GASession``, ``ContinuousSession``, and ``MixedSession``."""
+
+    def create_random_pop(self) -> None: ...
+    def evaluate(self) -> None: ...
+    def breed(self) -> None: ...
+    def mutate(self) -> None: ...
+    def step(self) -> None: ...
+    def add_random_pop(self) -> None: ...
+    def tell(
+        self,
+        scores: Any,
+        constraint_violations: Any | None = None,
+    ) -> None: ...
+    @property
+    def population(self) -> list[list[T]]: ...
+    @population.setter
+    def population(self, value: Sequence[Sequence[T]]) -> None: ...
+    @property
+    def scores(self) -> list[float]: ...
+    @scores.setter
+    def scores(self, value: Any) -> None: ...
+    @property
+    def constraint_violations(self) -> list[float] | None: ...
+    @constraint_violations.setter
+    def constraint_violations(self, value: Any | None) -> None: ...
+    @property
+    def best_score(self) -> float | None: ...
+    @property
+    def best_individual(self) -> list[T] | None: ...
+
+
+@runtime_checkable
+class AskTell(Protocol[T]):  # pragma: no cover
+    """Structural protocol implemented by Rust ``DiscreteAskTell``, ``ContinuousAskTell``, and ``MixedAskTell``."""
+
+    def ask(self) -> list[list[T]]: ...
+    def tell(
+        self,
+        scores: Any,
+        constraint_violations: Any | None = None,
+        *,
+        candidates: Sequence[Sequence[T]] | None = None,
+    ) -> None: ...
+    @property
+    def generation(self) -> int: ...
+    @property
+    def eval_count(self) -> int: ...
+    @property
+    def population(self) -> list[list[T]]: ...
+    @property
+    def scores(self) -> list[float]: ...
+    @property
+    def constraint_violations(self) -> list[float] | None: ...
+    @property
+    def best_score(self) -> float | None: ...
+    @property
+    def best_individual(self) -> list[T] | None: ...
+    @property
+    def is_feasible(self) -> bool: ...
+    @property
+    def history(self) -> list[float]: ...
+    def result(self) -> BaseResult[T]: ...
+    def to_bytes(self) -> bytes: ...
+
+
+@runtime_checkable
+class MultiAskTell(Protocol[T]):  # pragma: no cover
+    """Structural protocol implemented by Rust ``DiscreteMultiAskTell``, ``ContinuousMultiAskTell``, and ``MixedMultiAskTell``."""
+
+    def ask(self) -> list[list[T]]: ...
+    def tell(
+        self,
+        objectives: Any,
+        constraint_violations: Any | None = None,
+        *,
+        candidates: Sequence[Sequence[T]] | None = None,
+    ) -> None: ...
+    @property
+    def generation(self) -> int: ...
+    @property
+    def eval_count(self) -> int: ...
+    @property
+    def population(self) -> list[list[T]]: ...
+    @property
+    def objectives(self) -> list[list[float]]: ...
+    @property
+    def ranks(self) -> list[int]: ...
+    @property
+    def constraint_violations(self) -> list[float] | None: ...
+    @property
+    def pareto_front(self) -> tuple[list[list[T]], list[list[float]]]: ...
+    def result(self) -> ParetoResult[T]: ...
+    def to_bytes(self) -> bytes: ...
+
+
+class BaseSolver(ABC, Generic[T]):  # pragma: no cover
+    """Abstract base class shared by :class:`DiscreteGA`, :class:`ContinuousGA`, and :class:`MixedGA`."""
+
+    @abstractmethod
+    def session(
+        self,
+        *,
+        fitness: Callable[[list[T]], float] | None = None,
+        fitness_batch: Callable[[list[list[T]]], Iterable[float]] | None = None,
+        fitness_expr: ExprLike | None = None,
+        init_pop: bool = True,
+        constraints: Callable[[list[T]], Sequence[float]] | None = None,
+        constraints_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
+        initial_population: Sequence[Sequence[T]] | None = None,
+        eq_constraints: Callable[[list[T]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
+        repair: Callable[[list[T]], Sequence[T]] | None = None,
+        evaluate: Callable[[list[T]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[T]]], Any] | None = None,
+    ) -> Session[T]:
+        """Create a stateful generation-by-generation optimization session."""
+
+    @abstractmethod
+    def fit(
+        self,
+        *,
+        fitness: Callable[[list[T]], float] | None = None,
+        fitness_batch: Callable[[list[list[T]]], Iterable[float]] | None = None,
+        fitness_expr: ExprLike | None = None,
+        on_generation: Callable[[int, float], bool | None] | None = None,
+        constraints: Callable[[list[T]], Sequence[float]] | None = None,
+        constraints_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
+        initial_population: Sequence[Sequence[T]] | None = None,
+        eq_constraints: Callable[[list[T]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
+        repair: Callable[[list[T]], Sequence[T]] | None = None,
+        evaluate: Callable[[list[T]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[T]]], Any] | None = None,
+    ) -> BaseResult[T]:
+        """Run single-objective optimization and return the final result."""
+
+    @abstractmethod
+    def fit_multi(
+        self,
+        *,
+        objectives: Callable[[list[T]], Sequence[float]] | None = None,
+        objectives_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        objectives_expr: Sequence[ExprLike] | None = None,
+        on_generation: Callable[[int, int], bool | None] | None = None,
+        constraints: Callable[[list[T]], Sequence[float]] | None = None,
+        constraints_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        constraints_expr: Sequence[ExprLike] | None = None,
+        initial_population: Sequence[Sequence[T]] | None = None,
+        eq_constraints: Callable[[list[T]], Sequence[float]] | None = None,
+        eq_constraints_batch: Callable[[list[list[T]]], Iterable[Iterable[float]]]
+        | None = None,
+        eq_constraints_expr: Sequence[ExprLike] | None = None,
+        repair: Callable[[list[T]], Sequence[T]] | None = None,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
+        evaluate: Callable[[list[T]], Any] | None = None,
+        evaluate_batch: Callable[[list[list[T]]], Any] | None = None,
+    ) -> ParetoResult[T]:
+        """Run multi-objective optimization and return a :class:`ParetoResult`."""
+
+    @abstractmethod
+    def ask_tell(
+        self,
+        *,
+        initial_population: Sequence[Sequence[T]] | None = None,
+    ) -> AskTell[T]:
+        """Create a callback-free, picklable single-objective ask-tell engine."""
+
+    @abstractmethod
+    def ask_tell_multi(
+        self,
+        *,
+        algorithm: str = "nsga2",
+        n_partitions: int = 12,
+        initial_population: Sequence[Sequence[T]] | None = None,
+    ) -> MultiAskTell[T]:
+        """Create a callback-free, picklable multi-objective ask-tell engine."""
+
+
 @dataclass
-class DiscreteResult(_BaseResult[int]):
+class DiscreteResult(BaseResult[int]):
     """Result returned by :meth:`DiscreteGA.fit`."""
 
     @property
@@ -587,7 +785,7 @@ class DiscreteResult(_BaseResult[int]):
         )
 
 
-class DiscreteGA:
+class DiscreteGA(BaseSolver[int]):
     """Discrete integer genetic algorithm solver backed by PyO3 + Rayon Rust."""
 
     def __init__(
@@ -1026,7 +1224,7 @@ GAResult = DiscreteResult
 
 
 @dataclass
-class ContinuousConfig(_BaseConfig):
+class ContinuousConfig(BaseConfig):
     """Configuration for continuous optimization runs (:class:`ContinuousGA`).
 
     Attributes:
@@ -1058,11 +1256,11 @@ class ContinuousConfig(_BaseConfig):
 
 
 @dataclass
-class ContinuousResult(_BaseResult[float]):
+class ContinuousResult(BaseResult[float]):
     """Result returned by :meth:`ContinuousGA.fit`."""
 
 
-class ContinuousGA:
+class ContinuousGA(BaseSolver[float]):
     """Continuous (floating-point) genetic algorithm solver backed by Rust."""
 
     def __init__(
@@ -1477,7 +1675,7 @@ class MixedConfig(ContinuousConfig):
 
 
 @dataclass
-class MixedResult(_BaseResult[int | float]):
+class MixedResult(BaseResult[int | float]):
     """Result returned by :meth:`MixedGA.fit`."""
 
 
@@ -1497,7 +1695,7 @@ def _normalize_mixed_variables(
     return normalized
 
 
-class MixedGA:
+class MixedGA(BaseSolver[int | float]):
     """Mixed-variable (discrete + continuous) genetic algorithm solver backed by Rust.
 
     Each entry in ``variables`` may be:
