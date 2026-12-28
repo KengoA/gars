@@ -28,7 +28,7 @@ pip install gars
 
 ### Discrete optimization (`DiscreteGA`)
 
-```python
+```python3
 from gars import DiscreteConfig, DiscreteGA, genes, uniform_slots, when
 
 weights = [2.0, 3.0, 4.0, 5.0]
@@ -48,7 +48,7 @@ print(res.best_individual, res.best_score)
 
 ### Continuous & constrained optimization (`ContinuousGA`)
 
-```python
+```python3
 from gars import ContinuousConfig, ContinuousGA, genes, uniform_bounds
 
 # Maximize x + y subject to x^2 + y^2 <= 1
@@ -66,7 +66,7 @@ print(res.best_individual, res.best_score, res.is_feasible)
 
 Use `(low, high)` tuples for continuous genes and `list[int]` / `range(...)` for discrete genes:
 
-```python
+```python3
 from gars import MixedConfig, MixedGA, genes
 
 variables = [
@@ -84,7 +84,7 @@ print(res.best_individual, res.best_score)
 
 ### Multi-objective NSGA-II (`fit_multi`)
 
-```python
+```python3
 from gars import ContinuousConfig, ContinuousGA, genes, uniform_bounds
 
 pareto = ContinuousGA(
@@ -102,7 +102,7 @@ front_inds, front_objs = pareto.pareto_front
 
 ### Batched Python (NumPy / PyTorch / JAX)
 
-```python
+```python3
 import numpy as np
 from gars import DiscreteConfig, DiscreteGA, uniform_slots
 
@@ -116,7 +116,7 @@ res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
 
 Callback-free `.ask_tell()` / `.ask_tell_multi()` (with `pickle` checkpointing), standalone Rust kernels, and `gars.integrations` let external libraries drive `gars` directly:
 
-```python
+```python3
 import pickle
 from gars import (
     ContinuousConfig,
