@@ -6,7 +6,7 @@ All solvers maximize by default. Set `minimize=True` on the config (or negate yo
 
 Use `DiscreteGA` for integer choices or permutations (`unique=True`).
 
-```python
+```python3
 from gars import DiscreteConfig, DiscreteGA, genes, uniform_slots
 
 # Permutation TSP / assignment with unique=True (order crossover)
@@ -29,7 +29,7 @@ Pick the solver via `ContinuousConfig(algorithm=...)`:
 | `"cmaes"` | Non-separable valleys (e.g. Rosenbrock), $D \lesssim 50$ | `mutation_sigma` (initial step), `n_compound > 1` (IPOP restarts) |
 | `"sep-cmaes"` | High-dimensional problems ($D \ge 50$) | Diagonal covariance ($O(D)$ per generation) |
 
-```python
+```python3
 from gars import ContinuousConfig, ContinuousGA, genes, uniform_bounds
 
 res = ContinuousGA(
@@ -55,7 +55,7 @@ res = ContinuousGA(
 
 Mix `(low, high)` continuous intervals with `list[int]` / `range(...)` discrete domains:
 
-```python
+```python3
 from gars import MixedConfig, MixedGA, genes
 
 res = MixedGA(
@@ -72,7 +72,7 @@ res = MixedGA(
 | `"nsga3"` | Many-objective ($M \ge 4$); uses two-layer Das-Dennis automatically for $M > 5$ |
 | `"moead"` | Fast decomposition (Tchebycheff) on 2+ objectives |
 
-```python
+```python3
 from gars import ContinuousConfig, ContinuousGA, genes, uniform_bounds
 
 pareto = ContinuousGA(
@@ -95,7 +95,7 @@ best_ind, best_obj = pareto.pseudo_weights([0.5, 0.5])
 
 Use `evaluate` / `evaluate_batch` when computing fitness and constraints in one simulation pass. On `DiscreteGA` and `ContinuousGA`, `pop` exposes a zero-copy 2D PEP 3118 buffer for `np.asarray(pop)` and accepts 1D/2D NumPy `ndarray` returns directly:
 
-```python
+```python3
 import numpy as np
 
 
@@ -109,7 +109,7 @@ def eval_batch(pop):
 
 For custom Python operators, use `.session(...)` where `sess.population`, `sess.scores`, and `sess.constraint_violations` are readable and writable (or call `sess.tell(scores, constraint_violations)` before `sess.breed()` without re-running `sess.evaluate()`):
 
-```python
+```python3
 sess = ContinuousGA(uniform_bounds(2, -1.0, 1.0)).session(fitness_expr=genes.sum())
 pop = sess.population
 # ... modify pop and score externally ...
