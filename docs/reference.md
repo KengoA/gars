@@ -102,7 +102,7 @@ Use `.session(...)` for step-by-step control inside custom loops. In addition to
 
 For callback-free ask-and-tell loops (async workers, Ray/Dask, external simulators), use `.ask_tell()` or `.ask_tell_multi()`:
 
-```python
+```python3
 import pickle
 from gars import ContinuousConfig, ContinuousGA, uniform_bounds
 
