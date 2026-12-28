@@ -21,6 +21,10 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+optuna = ["optuna>=4.0"]
+scipy = ["scipy>=1.10"]
+
 [project.urls]
 Homepage = "https://github.com/KengoA/gars"
 Repository = "https://github.com/KengoA/gars"

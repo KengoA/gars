@@ -595,9 +595,21 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
                 storage.set_trial_system_attr(trial_id, _CONSTRAINTS_KEY, c_vals)
             cv = sum(max(0.0, v) for v in c_vals)
         elif is_complete:
-            sys_attrs = getattr(trial, "system_attrs", None) or {}
-            if _CONSTRAINTS_KEY in sys_attrs:
-                cv = sum(max(0.0, float(v)) for v in sys_attrs[_CONSTRAINTS_KEY])
+            c_map = getattr(trial, "constraints", None)
+            if isinstance(c_map, dict) and c_map:
+                cv = sum(max(0.0, float(v)) for v in c_map.values())
+            else:
+                sys_attrs = getattr(trial, "system_attrs", None) or {}
+                if _CONSTRAINTS_KEY in sys_attrs:
+                    cv = sum(max(0.0, float(v)) for v in sys_attrs[_CONSTRAINTS_KEY])
+                else:
+                    prefixed = [
+                        float(v)
+                        for k, v in sys_attrs.items()
+                        if isinstance(k, str) and k.startswith("constraints:")
+                    ]
+                    if prefixed:
+                        cv = sum(max(0.0, v) for v in prefixed)
 
         if self._runtime is None:
             return

@@ -9,12 +9,12 @@ from gars import (
     DiscreteGA,
     crowding_distance,
     eval_expr_batch,
-    gars_minimize,
     genes,
     non_dominated_sort,
     uniform_bounds,
     uniform_slots,
 )
+from gars.integrations import gars_minimize
 
 
 def main() -> None:

@@ -124,4 +124,4 @@ When embedding `gars` as an execution backend inside another library, distribute
 
 - **Callback-free ask-and-tell**: Every solver exposes `.ask_tell()` and `.ask_tell_multi(algorithm="nsga2" | "nsga3" | "moead")` supporting `pickle.dumps` / `pickle.loads` and `to_bytes()` / `from_bytes()` checkpointing across GA, PSO, CMA-ES, NSGA-II/III, and MOEA/D.
 - **Standalone Rust kernels**: Call `expr.eval_batch(pop)`, `eval_expr_batch([e1, e2], pop)`, `non_dominated_sort(objs, cvs, minimize=...)`, `crowding_distance(objs, front=...)`, and `compute_hypervolume(objs, ref_point)` directly on lists or 2D NumPy arrays.
-- **SciPy & Optuna integrations**: Import `scipy_minimize_method`, `gars_minimize`, and `GarsSampler` from `gars.integrations` (or top-level `gars`) with zero mandatory third-party dependencies.
+- **SciPy & Optuna integrations**: Import `scipy_minimize_method`, `gars_minimize`, and `GarsSampler` from `gars.integrations` (lazily loaded on demand; core `gars` has zero mandatory dependencies).
