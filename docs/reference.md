@@ -130,9 +130,9 @@ For custom Rust/C scoring logic with zero FFI overhead per generation, `crates/g
 - `gars.multi_batch_scorer` (`MultiCapsuleScorer`, `multi_stateless`, `multi_stateful`, `multi_stateless_batch`, `multi_stateful_batch`) -> `DiscreteGA.fit_multi(objectives_capsule=...)`
 - `gars.real_multi_batch_scorer` (`RealMultiCapsuleScorer`, `real_multi_stateless`, `real_multi_stateful`, `real_multi_stateless_batch`, `real_multi_stateful_batch`) -> `ContinuousGA.fit_multi(objectives_capsule=...)`
 
-## 8. Ecosystem Integrations (`gars.integrations`)
+## 8. Ecosystem Integrations (`gars.integrations` & OptunaHub)
 
-The core `gars` package has zero runtime dependencies (`pip install gars`) and does not load third-party frameworks on `import gars`. Optional integrations live under `gars.integrations` (with optional `pip install "gars[scipy]"` and `pip install "gars[optuna]"` extras) and load lazily on demand:
+The core `gars` package has zero runtime dependencies (`pip install gars`) and does not load third-party frameworks on `import gars`:
 
-- **SciPy (`gars.integrations.scipy`)**: `scipy_minimize_method(...)` returns a callable `method` for `scipy.optimize.minimize(fun, x0, method=..., bounds=..., constraints=..., callback=...)` supporting `Bounds`, dict `"ineq"`/`"eq"` constraints, `NonlinearConstraint`, and `LinearConstraint` (or call `gars_minimize(...)` directly without SciPy).
-- **Optuna (`gars.integrations.optuna`)**: `GarsSampler(...)` subclasses `optuna.samplers.BaseSampler` when `optuna` is installed, dispatching float, int, log, step, and categorical spaces across `DiscreteAskTell`, `ContinuousAskTell` (`"cmaes"`, `"sep-cmaes"`, `"pso"`, `"ga"`), `MixedAskTell`, and multi-objective `"nsga2"` / `"nsga3"` / `"moead"` with `constraints_func` and Optuna 5.0 `trial.set_constraint` support.
+- **SciPy (`gars.integrations.scipy`)**: `scipy_minimize_method(...)` (optional `pip install "gars[scipy]"`) returns a callable `method` for `scipy.optimize.minimize(fun, x0, method=..., bounds=..., constraints=..., callback=...)` supporting `Bounds`, dict `"ineq"`/`"eq"` constraints, `NonlinearConstraint`, and `LinearConstraint` (or call `gars_minimize(...)` directly without SciPy).
+- **Optuna (`samplers/gars` on OptunaHub)**: Load `GarsSampler` via `optunahub.load_module("samplers/gars").GarsSampler(...)`, built on `gars`'s `.ask_tell()` and `.ask_tell_multi()` engines.

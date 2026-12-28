@@ -8,7 +8,7 @@ Genetic algorithm and evolutionary optimization solver for Python backed by Rust
 | `ContinuousGA` | `float` bounds | `ga` (`sbx`, `blend`, `uniform`, `de`), `pso` (`gbest`, `lbest`), `cmaes`, `sep-cmaes` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr`, `fitness_capsule`, `objectives_capsule` |
 | `MixedGA` | `int` + `float` variables | `ga` | `nsga2`, `nsga3`, `moead` | `fitness`, `fitness_batch`, `evaluate`, `evaluate_batch`, `fitness_expr` |
 
-Supports inequality (`g(x) <= 0`) and equality (`h(x) = 0`) constraints, `minimize=True`, `max_time` / `max_evals` / `patience` stopping, `eliminate_duplicates`, `initial_population`, stateful `.session()` loops, callback-free `.ask_tell()` / `.ask_tell_multi()` engines with `pickle` checkpointing, standalone `Expr.eval_batch()` / MOO kernels, and zero-dependency SciPy & Optuna integrations.
+Supports inequality (`g(x) <= 0`) and equality (`h(x) = 0`) constraints, `minimize=True`, `max_time` / `max_evals` / `patience` stopping, `eliminate_duplicates`, `initial_population`, stateful `.session()` loops, callback-free `.ask_tell()` / `.ask_tell_multi()` engines with `pickle` checkpointing, standalone `Expr.eval_batch()` / MOO kernels, and optional SciPy / OptunaHub integrations.
 
 > By default, solvers maximize `fitness` and `objectives`. Set `minimize=True` on the config (or pass `-f(x)`) to minimize.
 
@@ -114,7 +114,7 @@ res = DiscreteGA(uniform_slots(5, 0, 10), DiscreteConfig()).fit(
 
 ### Using `gars` as an Optimization Runtime
 
-Callback-free `.ask_tell()` / `.ask_tell_multi()` (with `pickle` checkpointing), standalone Rust kernels, and optional SciPy / Optuna integrations let external libraries drive `gars` directly:
+Callback-free `.ask_tell()` / `.ask_tell_multi()` (with `pickle` checkpointing), standalone Rust kernels, and `gars.integrations` let external libraries drive `gars` directly:
 
 ```python
 import pickle
@@ -126,7 +126,7 @@ from gars import (
     non_dominated_sort,
     uniform_bounds,
 )
-from gars.integrations import GarsSampler, scipy_minimize_method
+from gars.integrations import scipy_minimize_method
 
 # 1. Picklable ask-and-tell loop (GA, PSO, CMA-ES, NSGA-II/III, MOEA/D)
 opt = ContinuousGA(
@@ -143,15 +143,14 @@ scores = (genes[0] ** 2 + genes[1] ** 2).eval_batch([[1.0, 2.0], [3.0, 4.0]])
 fronts, ranks = non_dominated_sort([[1.0, 3.0], [3.0, 1.0], [0.5, 0.5]])
 crowd = crowding_distance([[1.0, 3.0], [3.0, 1.0]], front=fronts[0])
 
-# 3. Optional SciPy minimize(method=...) and Optuna GarsSampler integrations
+# 3. Optional SciPy minimize(method=...) integration
 method = scipy_minimize_method(algorithm="cmaes", n_pop=48, seed=42)
-sampler = GarsSampler(n_pop=24, algorithm="cmaes", seed=42)
 ```
 
 ## Documentation & Examples
 
 - **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](https://github.com/KengoA/gars/blob/main/docs/README.md)
-- **API Reference** (configs, constraints, Expression DSL, `.session()`, `.ask_tell()`, `PyCapsule`, SciPy/Optuna): [docs/reference.md](https://github.com/KengoA/gars/blob/main/docs/reference.md)
+- **API Reference** (configs, constraints, Expression DSL, `.session()`, `.ask_tell()`, `PyCapsule`, SciPy/OptunaHub): [docs/reference.md](https://github.com/KengoA/gars/blob/main/docs/reference.md)
 - **Runnable Examples**: [examples/README.md](https://github.com/KengoA/gars/blob/main/examples/README.md)
-- **Ecosystem Integrations** (`gars.integrations` for SciPy and Optuna): [python/gars/integrations](https://github.com/KengoA/gars/tree/main/python/gars/integrations)
+- **Ecosystem Integrations** (`gars.integrations` for SciPy; `samplers/gars` on OptunaHub): [python/gars/integrations](https://github.com/KengoA/gars/tree/main/python/gars/integrations)
 - **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`, `scipy`, `optuna`): [BENCHMARKS.md](https://github.com/KengoA/gars/blob/main/BENCHMARKS.md)

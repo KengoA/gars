@@ -22,7 +22,6 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-optuna = ["optuna>=4.0"]
 scipy = ["scipy>=1.10"]
 
 [project.urls]

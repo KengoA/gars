@@ -1,10 +1,9 @@
-"""Optional SciPy and Optuna integrations for ``gars``."""
+"""Optional SciPy integration for ``gars``."""
 
 import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover
-    from gars.integrations.optuna import GarsSampler
     from gars.integrations.scipy import (
         GarsOptimizeResult,
         gars_minimize,
@@ -13,13 +12,11 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "GarsOptimizeResult",
-    "GarsSampler",
     "gars_minimize",
     "scipy_minimize_method",
 ]
 
 _INTEGRATION_MODULES = {
-    "GarsSampler": "gars.integrations.optuna",
     "GarsOptimizeResult": "gars.integrations.scipy",
     "gars_minimize": "gars.integrations.scipy",
     "scipy_minimize_method": "gars.integrations.scipy",

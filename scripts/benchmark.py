@@ -3126,8 +3126,10 @@ def run_optuna_suite(n_trials: int, runs: int) -> None:
     import warnings
 
     import optuna
+    import optunahub
     from gars import compute_hypervolume
-    from gars.integrations import GarsSampler
+
+    GarsSampler = optunahub.load_module("samplers/gars").GarsSampler
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)

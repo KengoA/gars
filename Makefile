@@ -18,4 +18,4 @@ test:
 
 bench: build
 	uv run maturin develop --release -m scripts/bench_capsules/Cargo.toml
-	uv run --no-sync --with deap --with pymoo --with radiate --with pygad --with scipy --with optuna --with cmaes python scripts/benchmark.py --problem all --n-pop 500 --n-gen 32 --runs 5
+	uv run --no-sync --with deap --with pymoo --with radiate --with pygad --with scipy --with optuna --with optunahub --with cmaes python scripts/benchmark.py --problem all --n-pop 500 --n-gen 32 --runs 5
