@@ -151,7 +151,7 @@ sampler = GarsSampler(n_pop=24, algorithm="cmaes", seed=42)
 ## Documentation & Examples
 
 - **Guides & Tutorials** (why `gars`, solver tutorials, algorithms): [docs/README.md](https://github.com/KengoA/gars/blob/main/docs/README.md)
-- **Full Reference** (configs, constraints, Expression DSL, `.session()`, `.ask_tell()`, `PyCapsule`, SciPy/Optuna): [python/gars/README.md](https://github.com/KengoA/gars/blob/main/python/gars/README.md)
+- **API Reference** (configs, constraints, Expression DSL, `.session()`, `.ask_tell()`, `PyCapsule`, SciPy/Optuna): [docs/reference.md](https://github.com/KengoA/gars/blob/main/docs/reference.md)
 - **Runnable Examples**: [examples/README.md](https://github.com/KengoA/gars/blob/main/examples/README.md)
 - **Ecosystem Integrations** (`gars.integrations` for SciPy and Optuna): [python/gars/integrations](https://github.com/KengoA/gars/tree/main/python/gars/integrations)
 - **Benchmarks** (vs. `radiate`, `deap`, `pygad`, `pymoo`, `scipy`, `optuna`): [BENCHMARKS.md](https://github.com/KengoA/gars/blob/main/BENCHMARKS.md)
