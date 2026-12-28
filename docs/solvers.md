@@ -118,7 +118,7 @@ sess.tell([sum(ind) for ind in pop])
 sess.breed()
 ```
 
-## 6. Ask-and-Tell, Standalone Kernels & Ecosystem Adapters
+## 6. Ask-and-Tell, Standalone Kernels & Ecosystem Integrations
 
 When embedding `gars` as an execution backend inside another library, distributed worker pool, or hyperparameter tuner:
 

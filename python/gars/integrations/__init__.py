@@ -1,4 +1,4 @@
-"""Optional ecosystem adapters for SciPy and Optuna."""
+"""Optional SciPy and Optuna integrations for ``gars``."""
 
 import importlib
 from typing import TYPE_CHECKING, Any
@@ -18,7 +18,7 @@ __all__ = [
     "scipy_minimize_method",
 ]
 
-_ADAPTER_MODULES = {
+_INTEGRATION_MODULES = {
     "GarsSampler": "gars.integrations.optuna",
     "GarsOptimizeResult": "gars.integrations.scipy",
     "gars_minimize": "gars.integrations.scipy",
@@ -27,7 +27,7 @@ _ADAPTER_MODULES = {
 
 
 def __getattr__(name: str) -> Any:
-    mod_name = _ADAPTER_MODULES.get(name)
+    mod_name = _INTEGRATION_MODULES.get(name)
     if mod_name is not None:
         mod = importlib.import_module(mod_name)
         val = getattr(mod, name)

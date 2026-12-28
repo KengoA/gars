@@ -132,7 +132,7 @@ For custom Rust/C scoring logic with zero FFI overhead per generation, `crates/g
 
 ## 8. Ecosystem Integrations (`gars.integrations`)
 
-The core `gars` package has zero runtime dependencies (`pip install gars`) and does not load third-party frameworks on `import gars`. Optional adapters live under `gars.integrations` (with optional `pip install "gars[scipy]"` and `pip install "gars[optuna]"` extras) and load lazily on demand:
+The core `gars` package has zero runtime dependencies (`pip install gars`) and does not load third-party frameworks on `import gars`. Optional integrations live under `gars.integrations` (with optional `pip install "gars[scipy]"` and `pip install "gars[optuna]"` extras) and load lazily on demand:
 
 - **SciPy (`gars.integrations.scipy`)**: `scipy_minimize_method(...)` returns a callable `method` for `scipy.optimize.minimize(fun, x0, method=..., bounds=..., constraints=..., callback=...)` supporting `Bounds`, dict `"ineq"`/`"eq"` constraints, `NonlinearConstraint`, and `LinearConstraint` (or call `gars_minimize(...)` directly without SciPy).
 - **Optuna (`gars.integrations.optuna`)**: `GarsSampler(...)` subclasses `optuna.samplers.BaseSampler` when `optuna` is installed, dispatching float, int, log, step, and categorical spaces across `DiscreteAskTell`, `ContinuousAskTell` (`"cmaes"`, `"sep-cmaes"`, `"pso"`, `"ga"`), `MixedAskTell`, and multi-objective `"nsga2"` / `"nsga3"` / `"moead"` with `constraints_func` and Optuna 5.0 `trial.set_constraint` support.

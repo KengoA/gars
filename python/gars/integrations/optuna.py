@@ -1,4 +1,4 @@
-"""Optuna / OptunaHub ``BaseSampler`` adapter backed by ``gars`` ask-tell engines."""
+"""Optuna ``BaseSampler`` integration backed by ``gars`` ask-tell solvers."""
 
 import importlib
 import math
