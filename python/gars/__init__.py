@@ -149,7 +149,6 @@ __all__ = [
 _LAZY_INTEGRATIONS = frozenset(
     {
         "GarsOptimizeResult",
-        "GarsSampler",
         "gars_minimize",
         "scipy_minimize_method",
     }
