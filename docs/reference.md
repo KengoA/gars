@@ -12,12 +12,12 @@ Detailed reference for solvers, configuration, constraints, expression IR, state
 | `ContinuousGA(bounds, config=None)` | `list[tuple[float, float]]` or `uniform_bounds(n, low, high)` | `list[float]` |
 | `MixedGA(variables, config=None)` | Mix of `(low, high)` tuples (continuous) and `Sequence[int]` (discrete) | `list[int \| float]` |
 
-All three solvers expose the same five entrypoints:
-- `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult` (with `history`)
-- `.fit_multi(..., algorithm="nsga2" | "nsga3" | "moead", n_partitions=12)` -> `ParetoResult` (NSGA-II, NSGA-III, or MOEA/D)
-- `.session(...)` -> `GASession`, `ContinuousSession`, or `MixedSession`
-- `.ask_tell(initial_population=None)` -> `DiscreteAskTell`, `ContinuousAskTell`, or `MixedAskTell`
-- `.ask_tell_multi(algorithm="nsga2" | "nsga3" | "moead", n_partitions=12, initial_population=None)` -> `DiscreteMultiAskTell`, `ContinuousMultiAskTell`, or `MixedMultiAskTell`
+All three solvers subclass `BaseSolver[T]` (with configs subclassing `BaseConfig`) and expose the same five entrypoints:
+- `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult` (subclasses of `BaseResult[T]`, with `history`)
+- `.fit_multi(..., algorithm="nsga2" | "nsga3" | "moead", n_partitions=12)` -> `ParetoResult[T]` (NSGA-II, NSGA-III, or MOEA/D)
+- `.session(...)` -> `GASession`, `ContinuousSession`, or `MixedSession` (matching the `@runtime_checkable` `Session[T]` protocol)
+- `.ask_tell(initial_population=None)` -> `DiscreteAskTell`, `ContinuousAskTell`, or `MixedAskTell` (matching the `@runtime_checkable` `AskTell[T]` protocol)
+- `.ask_tell_multi(algorithm="nsga2" | "nsga3" | "moead", n_partitions=12, initial_population=None)` -> `DiscreteMultiAskTell`, `ContinuousMultiAskTell`, or `MixedMultiAskTell` (matching the `@runtime_checkable` `MultiAskTell[T]` protocol)
 
 ## 2. Configuration
 

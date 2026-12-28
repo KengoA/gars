@@ -8,14 +8,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from gars.solver import (
+    AskTell,
     ContinuousConfig,
     ContinuousGA,
     DiscreteConfig,
     DiscreteGA,
     MixedConfig,
     MixedGA,
+    MultiAskTell,
 )
 
+_AskTellEngine = AskTell[Any] | MultiAskTell[Any]
 _CONSTRAINTS_KEY = "constraints"
 _MAX_DISCRETE_INT_SPAN = 10_000
 
@@ -211,7 +214,7 @@ class _BatchRuntime:
         self,
         signature_key: tuple[Any, ...],
         specs: list[_ParamSpec],
-        engine: Any,
+        engine: _AskTellEngine,
         maximize_flags: list[bool],
     ) -> None:
         self.signature_key = signature_key
@@ -413,7 +416,7 @@ class GarsSampler(_BaseSampler):  # type: ignore[misc]
         eff_pop: int,
         eff_breed: int,
         eff_mutate: int,
-    ) -> Any:
+    ) -> _AskTellEngine:
         kinds = {s.kind for s in specs}
         next_seed = self._rng.randrange(1 << 63)
         if kinds == {"discrete"}:
