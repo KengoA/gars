@@ -1303,7 +1303,7 @@ fn run_pso(
     let n_particles = session.pop.len() / n_genes;
     let mut vel = vec![0.0f64; n_particles * n_genes];
     for (j, &(lo, hi)) in session.bounds.iter().enumerate() {
-        let span = 0.2 * (hi - lo);
+        let span = 0.1 * (hi - lo);
         for p in 0..n_particles {
             vel[p * n_genes + j] = (2.0 * session.rng.f64() - 1.0) * span;
         }
@@ -1324,9 +1324,9 @@ fn run_pso(
     let mut gbest_score = pbest_scores[gbest_idx];
     let mut gbest_cv = if has_c { pbest_cvs[gbest_idx] } else { 0.0 };
 
-    let w = 0.729;
-    let c1 = 1.49445;
-    let c2 = 1.49445;
+    let w = 0.5;
+    let c1 = 1.5;
+    let c2 = 1.5;
     let internal_target = target_score.map(|t| if session.minimize { -t } else { t });
     let mut stopper = crate::EarlyStopper::new(patience, tol, internal_target, max_time, max_evals);
     let mut history = Vec::with_capacity(n_compound * n_gen);

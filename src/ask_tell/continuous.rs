@@ -730,7 +730,7 @@ impl ContinuousAskTell {
                 let n_particles = pend.len() / n_genes;
                 let mut vel = vec![0.0f64; n_particles * n_genes];
                 for (j, &(lo, hi)) in bounds.iter().enumerate() {
-                    let span = 0.2 * (hi - lo);
+                    let span = 0.1 * (hi - lo);
                     for p in 0..n_particles {
                         vel[p * n_genes + j] = (2.0 * rng.f64() - 1.0) * span;
                     }
@@ -886,9 +886,9 @@ impl ContinuousAskTell {
                             }
                         }
                     } else {
-                        let w = 0.729;
-                        let c1 = 1.49445;
-                        let c2 = 1.49445;
+                        let w = 0.5;
+                        let c1 = 1.5;
+                        let c2 = 1.5;
                         for p in 0..n_particles {
                             let base = p * n_genes;
                             let best_neighbor = if st.use_lbest {
@@ -932,10 +932,10 @@ impl ContinuousAskTell {
                                 let mut x_new = next_pos[idx] + v_new;
                                 let mut v_final = v_new;
                                 if x_new < lo {
-                                    x_new = (2.0 * lo - x_new).clamp(lo, hi);
+                                    x_new = lo;
                                     v_final = -0.5 * v_new;
                                 } else if x_new > hi {
-                                    x_new = (2.0 * hi - x_new).clamp(lo, hi);
+                                    x_new = hi;
                                     v_final = -0.5 * v_new;
                                 }
                                 st.vel[idx] = v_final;
@@ -1093,9 +1093,9 @@ impl ContinuousAskTell {
                         st.stag_count += 1;
                     }
                 }
-                self.pop = st.pbest_pos.clone();
-                self.scores = st.pbest_scores.clone();
-                self.cvs = st.pbest_cvs.clone();
+                self.pop = self.pending.clone();
+                self.scores = sc;
+                self.cvs = cur_cvs;
             }
             ContEngine::Cma(cma) => {
                 let cur_cvs = if self.has_c {
