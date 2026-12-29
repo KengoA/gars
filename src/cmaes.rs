@@ -4,6 +4,22 @@ use crate::constraints::{self, ConstraintScorer};
 use crate::real::{create_random_real_pop, normal_sample, seed_real_pop, RealScorer};
 use crate::{repair_real_pop, EarlyStopper, StopReason};
 
+/// Rank-μ covariance learning rate `c_mu`.
+///
+/// For separable (diagonal) CMA-ES, Ros & Hansen (2008) scale the full-matrix
+/// learning rate by `(n + 2) / 3` because only `n` diagonal variances are adapted.
+pub(crate) fn compute_c_mu(nf: f64, mu_eff: f64, c_1: f64, diagonal: bool) -> f64 {
+    let c_mu = if diagonal {
+        let c_mu_full = 2.0 / mu_eff / (nf + std::f64::consts::SQRT_2).powi(2)
+            + (1.0 - 1.0 / mu_eff)
+                * ((2.0 * mu_eff - 1.0) / ((nf + 2.0).powi(2) + mu_eff)).min(1.0);
+        ((nf + 2.0) / 3.0) * c_mu_full
+    } else {
+        2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0).powi(2) + mu_eff)
+    };
+    c_mu.min(1.0 - c_1)
+}
+
 /// Symmetric Jacobi eigendecomposition of a flat `n x n` matrix `work` in-place.
 /// Writes eigenvalues to `evals` and eigenvectors (column `col` of row `row` at `v[row * n + col]`)
 /// into `v`, with zero heap allocations.
@@ -189,8 +205,7 @@ pub(crate) fn run_cmaes(
         let d_sigma = 1.0 + 2.0 * (((mu_eff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + c_sigma;
         let c_c = (4.0 + mu_eff / nf) / (nf + 4.0 + 2.0 * mu_eff / nf);
         let c_1 = 2.0 / ((nf + 1.3).powi(2) + mu_eff);
-        let c_mu =
-            (2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0).powi(2) + mu_eff)).min(1.0 - c_1);
+        let c_mu = compute_c_mu(nf, mu_eff, c_1, diagonal);
 
         if round > 0 {
             for m in &mut mean {
@@ -507,4 +522,32 @@ pub(crate) fn run_cmaes(
         constraint_scorer.map(|_| last_cvs),
         history,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_c_mu;
+
+    #[test]
+    fn diagonal_c_mu_scales_with_dimension() {
+        let nf: f64 = 50.0;
+        let mu_eff: f64 = 4.541;
+        let c_1 = 2.0 / ((nf + 1.3).powi(2) + mu_eff);
+        let full = compute_c_mu(nf, mu_eff, c_1, false);
+        let diag = compute_c_mu(nf, mu_eff, c_1, true);
+        assert!(
+            diag > 15.0 * full,
+            "expected diagonal c_mu >> full: {diag} vs {full}"
+        );
+        assert!(diag <= 1.0 - c_1);
+        // Matches Ros & Hansen (2008) / cmaes.SepCMA at n=50, mu_eff=4.541 (~0.0432).
+        assert!((diag - 0.043218).abs() < 1e-4, "diag={diag}");
+    }
+
+    #[test]
+    fn c_mu_is_clamped_to_one_minus_c1() {
+        let c_1 = 0.25;
+        let diag = compute_c_mu(2.0, 50.0, c_1, true);
+        assert_eq!(diag, 1.0 - c_1);
+    }
 }
