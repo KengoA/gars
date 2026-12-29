@@ -4,7 +4,7 @@ use pyo3::types::PyBytes;
 
 use super::codec::{BinReader, BinWriter, KIND_CONTINUOUS};
 use super::{dedup_tail_f64, extract_tell_cvs};
-use crate::cmaes::jacobi_eigen_flat;
+use crate::cmaes::{compute_c_mu, jacobi_eigen_flat};
 use crate::constraints;
 use crate::real::{
     breed_real_pop, create_random_real_pop, mutate_real_pop, normal_sample, seed_real_pop,
@@ -86,8 +86,7 @@ impl CmaState {
         let d_sigma = 1.0 + 2.0 * (((mu_eff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + c_sigma;
         let c_c = (4.0 + mu_eff / nf) / (nf + 4.0 + 2.0 * mu_eff / nf);
         let c_1 = 2.0 / ((nf + 1.3).powi(2) + mu_eff);
-        let c_mu =
-            (2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nf + 2.0).powi(2) + mu_eff)).min(1.0 - c_1);
+        let c_mu = compute_c_mu(nf, mu_eff, c_1, diagonal);
         let mat_len = if diagonal { 0 } else { n * n };
         let mut c_mat = vec![0.0f64; mat_len];
         if !diagonal {
