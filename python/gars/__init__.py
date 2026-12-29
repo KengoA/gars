@@ -75,7 +75,7 @@ from gars.solver import (
     uniform_slots,
 )
 
-__version__ = "0.12.2"
+__version__ = "0.12.3"
 
 __all__ = [
     "AskTell",
