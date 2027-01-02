@@ -1,0 +1,83 @@
+[project]
+site_name = "gars"
+site_description = "Fast generic evolutionary optimization library in Python with a zero-dependency Rust (PyO3/Rayon) backend"
+site_author = "Kengo Arao"
+
+repo_url = "https://github.com/KengoA/gars"
+repo_name = "KengoA/gars"
+site_url = "https://kengoa.github.io/gars/"
+
+copyright = """
+Copyright &copy; 2026 Kengo Arao.
+"""
+
+nav = [
+    {"Home" = "index.md"},
+    {"Guide" = [
+        "why-gars.md",
+        "solvers.md",
+        "benchmarks.md",
+    ]},
+    {"Reference" = "reference.md"},
+    {"API Reference" = [
+        "api-reference/index.md",
+        "api-reference/solvers.md",
+        "api-reference/expr.md",
+        "api-reference/integrations.md",
+    ]},
+]
+
+[project.theme]
+features = [
+    "content.code.copy",
+    "content.code.select",
+    "content.footnote.tooltips",
+    "content.tabs.link",
+    "navigation.footer",
+    "navigation.sections",
+    "navigation.indexes",
+    "navigation.instant",
+    "navigation.instant.prefetch",
+    "navigation.instant.progress",
+    "navigation.path",
+    "navigation.tabs",
+    "navigation.top",
+    "navigation.tracking",
+    "search.highlight",
+]
+
+[[project.theme.palette]]
+primary = "deep orange"
+accent = "deep orange"
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+primary = "deep orange"
+accent = "deep orange"
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to light mode"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/github"
+link = "https://github.com/KengoA/gars"
+title = "GitHub"
+
+[project.markdown_extensions.pymdownx.superfences]
+[project.markdown_extensions.pymdownx.tabbed]
+alternate_style = true
+[project.markdown_extensions.admonition]
+[project.markdown_extensions.pymdownx.details]
+
+[project.plugins.mkdocstrings.handlers.python]
+inventories = ["https://docs.python.org/3/objects.inv"]
+paths = ["python"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+inherited_members = true
+show_source = false

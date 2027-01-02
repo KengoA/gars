@@ -1,6 +1,6 @@
 # Benchmarks
 
-Full benchmark tables are maintained in [BENCHMARKS.md](../BENCHMARKS.md).
+Full benchmark tables are maintained in [BENCHMARKS.md](https://github.com/KengoA/gars/blob/main/BENCHMARKS.md).
 
 ## What Is Measured
 

@@ -1,0 +1,3 @@
+# Solvers & Configs
+
+::: gars.solver
