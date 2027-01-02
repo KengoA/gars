@@ -31,7 +31,7 @@ docs = [
 [project.urls]
 Homepage = "https://github.com/KengoA/gars"
 Repository = "https://github.com/KengoA/gars"
-Documentation = "https://kengoa.github.io/gars/"
+Documentation = "https://garsproj.github.io/"
 Issues = "https://github.com/KengoA/gars/issues"
 
 [dependency-groups]

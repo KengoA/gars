@@ -10,9 +10,10 @@ Detailed reference for solvers, configuration, constraints, expression IR, state
 | --- | --- | --- |
 | `DiscreteGA(slots, config=None)` | `list[list[int]]` or `uniform_slots(n, low, high)` | `list[int]` |
 | `ContinuousGA(bounds, config=None)` | `list[tuple[float, float]]` or `uniform_bounds(n, low, high)` | `list[float]` |
-| `MixedGA(variables, config=None)` | Mix of `(low, high)` tuples (continuous) and `Sequence[int]` (discrete) | `list[int \| float]` |
+| `MixedGA(variables, config=None)` | Mix of `(low, high)` tuples (continuous) and `Sequence[int]` (discrete) | <code>list[int &#124; float]</code> |
 
 All three solvers subclass `BaseSolver[T]` (with configs subclassing `BaseConfig`) and expose the same five entrypoints:
+
 - `.fit(...)` -> `DiscreteResult`, `ContinuousResult`, or `MixedResult` (subclasses of `BaseResult[T]`, with `history`)
 - `.fit_multi(..., algorithm="nsga2" | "nsga3" | "moead", n_partitions=12)` -> `ParetoResult[T]` (NSGA-II, NSGA-III, or MOEA/D)
 - `.session(...)` -> `GASession`, `ContinuousSession`, or `MixedSession` (matching the `@runtime_checkable` `Session[T]` protocol)
@@ -71,6 +72,7 @@ Constraints use Deb's feasibility rules:
 Results expose `constraint_violations` and `is_feasible`. `ParetoResult` also provides `pareto_front`, `hypervolume(ref_point)`, `igd(reference_front)`, and `pseudo_weights(weights)`.
 
 Standalone multi-objective Rust kernels can also be called directly on Python lists or 2D NumPy buffers:
+
 - `non_dominated_sort(objectives, constraint_violations=None, *, minimize=False) -> (fronts, ranks)`
 - `crowding_distance(objectives, front=None) -> list[float]`
 - `compute_hypervolume(objectives, ref_point, minimize=False) -> float`
@@ -125,6 +127,7 @@ res = restored.result()
 ## 7. Rust `PyCapsule` Callbacks (`gars-capsule`)
 
 For custom Rust/C scoring logic with zero FFI overhead per generation, `crates/gars-capsule` provides four `PyCapsule` ABIs:
+
 - `gars.batch_scorer` (`CapsuleScorer`, `stateless`, `stateful`, `stateless_batch`, `stateful_batch`) -> `DiscreteGA.fit` / `.session(fitness_capsule=...)`
 - `gars.real_batch_scorer` (`RealCapsuleScorer`, `real_stateless`, `real_stateful`, `real_stateless_batch`, `real_stateful_batch`) -> `ContinuousGA.fit` / `.session(fitness_capsule=...)`
 - `gars.multi_batch_scorer` (`MultiCapsuleScorer`, `multi_stateless`, `multi_stateful`, `multi_stateless_batch`, `multi_stateful_batch`) -> `DiscreteGA.fit_multi(objectives_capsule=...)`

@@ -1,0 +1,48 @@
+name: Sync Documentation to GitHub Pages Repo
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+      - "python/**"
+      - "zensical.toml"
+      - ".github/workflows/sync-docs.yml"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    environment: docs
+    steps:
+      - name: Checkout source repo
+        uses: actions/checkout@v5
+        with:
+          path: source
+
+      - name: Checkout target repo
+        uses: actions/checkout@v5
+        with:
+          repository: garsproj/garsproj.github.io
+          token: ${{ secrets.GH_TOKEN }}
+          path: target
+
+      - name: Copy documentation files and source code
+        run: |
+          rsync -av --delete source/docs/ target/docs/
+          rsync -av --delete source/python/ target/python/
+          cp source/zensical.toml target/zensical.toml
+
+      - name: Commit and push changes
+        working-directory: target
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/ python/ zensical.toml
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Sync documentation from gars repository"
+            git push
+          fi

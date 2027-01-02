@@ -5,7 +5,11 @@ site_author = "Kengo Arao"
 
 repo_url = "https://github.com/KengoA/gars"
 repo_name = "KengoA/gars"
-site_url = "https://kengoa.github.io/gars/"
+site_url = "https://garsproj.github.io/"
+extra_javascript = [
+    "javascripts/mathjax.js",
+    "https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js",
+]
 
 copyright = """
 Copyright &copy; 2026 Kengo Arao.
@@ -67,6 +71,8 @@ icon = "fontawesome/brands/github"
 link = "https://github.com/KengoA/gars"
 title = "GitHub"
 
+[project.markdown_extensions.pymdownx.arithmatex]
+generic = true
 [project.markdown_extensions.pymdownx.superfences]
 [project.markdown_extensions.pymdownx.tabbed]
 alternate_style = true

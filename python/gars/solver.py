@@ -456,7 +456,7 @@ _BaseConfig = BaseConfig
 
 @dataclass
 class DiscreteConfig(BaseConfig):
-    """Configuration for discrete integer GA runs (:class:`DiscreteGA`).
+    """Configuration for discrete integer GA runs (`DiscreteGA`).
 
     Attributes:
         unique: If True, enforce unique gene values within each individual.
@@ -629,7 +629,7 @@ class MultiAskTell(Protocol[T]):  # pragma: no cover
 
 
 class BaseSolver(ABC, Generic[T]):  # pragma: no cover
-    """Abstract base class shared by :class:`DiscreteGA`, :class:`ContinuousGA`, and :class:`MixedGA`."""
+    """Abstract base class shared by `DiscreteGA`, `ContinuousGA`, and `MixedGA`."""
 
     @abstractmethod
     def session(
@@ -701,7 +701,7 @@ class BaseSolver(ABC, Generic[T]):  # pragma: no cover
         evaluate: Callable[[list[T]], Any] | None = None,
         evaluate_batch: Callable[[list[list[T]]], Any] | None = None,
     ) -> ParetoResult[T]:
-        """Run multi-objective optimization and return a :class:`ParetoResult`."""
+        """Run multi-objective optimization and return a `ParetoResult`."""
 
     @abstractmethod
     def ask_tell(
@@ -724,7 +724,7 @@ class BaseSolver(ABC, Generic[T]):  # pragma: no cover
 
 @dataclass
 class DiscreteResult(BaseResult[int]):
-    """Result returned by :meth:`DiscreteGA.fit`."""
+    """Result returned by `DiscreteGA.fit`."""
 
     @property
     def best_individual(self) -> list[int]:
@@ -798,7 +798,7 @@ class DiscreteGA(BaseSolver[int]):
         Args:
             slots: Candidate integer values for each gene position. Each inner
                 sequence defines the allowed values at that index.
-            config: Optional :class:`DiscreteConfig` controlling population, operators,
+            config: Optional `DiscreteConfig` controlling population, operators,
                 restarts, and parallelism. Uses ``DiscreteConfig()`` defaults if omitted.
         """
         self.slots: list[list[int]] = [list(s) for s in slots]
@@ -843,7 +843,7 @@ class DiscreteGA(BaseSolver[int]):
         evaluate: Callable[[list[int]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
     ) -> GASession:
-        """Create a stateful Rust :class:`GASession` for step-by-step control.
+        """Create a stateful Rust `GASession` for step-by-step control.
 
         Exposes ``create_random_pop()``, ``breed()``, ``mutate()``,
         ``evaluate()``, ``step()``, ``add_random_pop()``, ``population``,
@@ -947,7 +947,7 @@ class DiscreteGA(BaseSolver[int]):
                 ``population`` exposes a zero-copy 2D PEP 3118 buffer for
                 ``np.asarray(population)`` and accepts 1D ``ndarray`` or sequence
                 returns directly.
-            fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
+            fitness_expr: Declarative `Expr` compiled and
                 evaluated natively in Rust.
             fitness_capsule: ``PyCapsule`` named ``"gars.batch_scorer"`` wrapping
                 a native C/Rust ``CapsuleScorer`` (e.g. via ``gars-capsule``).
@@ -955,12 +955,12 @@ class DiscreteGA(BaseSolver[int]):
             constraints: Per-individual inequality constraint ``(ind) -> [g1, ...]``
                 where ``g(x) <= 0`` is feasible.
             constraints_batch: Batched inequality constraint callback.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` inequality constraints.
+            constraints_expr: Sequence of `Expr` inequality constraints.
             initial_population: Optional seed individuals to warm-start the run.
             eq_constraints: Per-individual equality constraint ``(ind) -> [h1, ...]``
                 where ``|h(x)| <= eq_tol`` is feasible.
             eq_constraints_batch: Batched equality constraint callback.
-            eq_constraints_expr: Sequence of :class:`~gars.expr.Expr` equality constraints.
+            eq_constraints_expr: Sequence of `Expr` equality constraints.
             repair: Optional callback ``(ind) -> repaired_ind`` applied after
                 initialization and mutation.
             evaluate: Combined per-individual callback returning ``(score, g)``
@@ -969,7 +969,7 @@ class DiscreteGA(BaseSolver[int]):
                 or ``(scores, g, h)`` in a single pass.
 
         Returns:
-            A :class:`DiscreteResult` containing ``population``, ``scores``,
+            A `DiscreteResult` containing ``population``, ``scores``,
             ``history``, ``is_feasible``, and ``constraint_violations``.
         """
         if evaluate is not None or evaluate_batch is not None:
@@ -1078,7 +1078,7 @@ class DiscreteGA(BaseSolver[int]):
         evaluate: Callable[[list[int]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int]]], Any] | None = None,
     ) -> ParetoResult[int]:
-        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a :class:`ParetoResult`."""
+        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a `ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
         if evaluate is not None or evaluate_batch is not None:
             (
@@ -1163,7 +1163,7 @@ class DiscreteGA(BaseSolver[int]):
         *,
         initial_population: Sequence[Sequence[int]] | None = None,
     ) -> DiscreteAskTell:
-        """Create a callback-free, picklable :class:`DiscreteAskTell` optimizer."""
+        """Create a callback-free, picklable `DiscreteAskTell` optimizer."""
         init_pop_list = (
             [list(r) for r in initial_population]
             if initial_population is not None
@@ -1193,7 +1193,7 @@ class DiscreteGA(BaseSolver[int]):
         n_partitions: int = 12,
         initial_population: Sequence[Sequence[int]] | None = None,
     ) -> DiscreteMultiAskTell:
-        """Create a callback-free, picklable :class:`DiscreteMultiAskTell` optimizer."""
+        """Create a callback-free, picklable `DiscreteMultiAskTell` optimizer."""
         _validate_multi_args(algorithm, n_partitions)
         init_pop_list = (
             [list(r) for r in initial_population]
@@ -1225,7 +1225,7 @@ GAResult = DiscreteResult
 
 @dataclass
 class ContinuousConfig(BaseConfig):
-    """Configuration for continuous optimization runs (:class:`ContinuousGA`).
+    """Configuration for continuous optimization runs (`ContinuousGA`).
 
     Attributes:
         algorithm: Continuous solver (``"ga"``, ``"pso"``, ``"cmaes"``, or ``"sep-cmaes"``).
@@ -1257,7 +1257,7 @@ class ContinuousConfig(BaseConfig):
 
 @dataclass
 class ContinuousResult(BaseResult[float]):
-    """Result returned by :meth:`ContinuousGA.fit`."""
+    """Result returned by `ContinuousGA.fit`."""
 
 
 class ContinuousGA(BaseSolver[float]):
@@ -1294,7 +1294,7 @@ class ContinuousGA(BaseSolver[float]):
         evaluate: Callable[[list[float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ContinuousSession:
-        """Create a stateful Rust :class:`ContinuousSession` for step-by-step control.
+        """Create a stateful Rust `ContinuousSession` for step-by-step control.
 
         Exposes ``create_random_pop()``, ``breed()``, ``mutate()``,
         ``evaluate()``, ``step()``, ``add_random_pop()``, ``population``,
@@ -1394,7 +1394,7 @@ class ContinuousGA(BaseSolver[float]):
                 ``population`` exposes a zero-copy 2D PEP 3118 buffer for
                 ``np.asarray(population)`` and accepts 1D ``ndarray`` or sequence
                 returns directly.
-            fitness_expr: Declarative :class:`~gars.expr.Expr` compiled and
+            fitness_expr: Declarative `Expr` compiled and
                 evaluated natively in Rust.
             fitness_capsule: ``PyCapsule`` named ``"gars.real_batch_scorer"``
                 wrapping a native C/Rust ``RealCapsuleScorer``.
@@ -1402,12 +1402,12 @@ class ContinuousGA(BaseSolver[float]):
             constraints: Per-individual inequality constraint ``(ind) -> [g1, ...]``
                 where ``g(x) <= 0`` is feasible.
             constraints_batch: Batched inequality constraint callback.
-            constraints_expr: Sequence of :class:`~gars.expr.Expr` inequality constraints.
+            constraints_expr: Sequence of `Expr` inequality constraints.
             initial_population: Optional seed individuals to warm-start the run.
             eq_constraints: Per-individual equality constraint ``(ind) -> [h1, ...]``
                 where ``|h(x)| <= eq_tol`` is feasible.
             eq_constraints_batch: Batched equality constraint callback.
-            eq_constraints_expr: Sequence of :class:`~gars.expr.Expr` equality constraints.
+            eq_constraints_expr: Sequence of `Expr` equality constraints.
             repair: Optional callback ``(ind) -> repaired_ind``.
             evaluate: Combined per-individual callback returning ``(score, g)``
                 or ``(score, g, h)`` in a single pass.
@@ -1415,7 +1415,7 @@ class ContinuousGA(BaseSolver[float]):
                 or ``(scores, g, h)`` in a single pass.
 
         Returns:
-            A :class:`ContinuousResult` with ``best_individual``, ``best_score``,
+            A `ContinuousResult` with ``best_individual``, ``best_score``,
             ``history``, ``is_feasible``, and ``constraint_violations``.
         """
         if evaluate is not None or evaluate_batch is not None:
@@ -1522,7 +1522,7 @@ class ContinuousGA(BaseSolver[float]):
         evaluate: Callable[[list[float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[float]]], Any] | None = None,
     ) -> ParetoResult[float]:
-        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a :class:`ParetoResult`."""
+        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a `ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
         if evaluate is not None or evaluate_batch is not None:
             (
@@ -1603,7 +1603,7 @@ class ContinuousGA(BaseSolver[float]):
         *,
         initial_population: Sequence[Sequence[float]] | None = None,
     ) -> ContinuousAskTell:
-        """Create a callback-free, picklable :class:`ContinuousAskTell` optimizer.
+        """Create a callback-free, picklable `ContinuousAskTell` optimizer.
 
         Supports ``algorithm`` in ``("ga", "pso", "cmaes", "sep-cmaes")``.
         """
@@ -1636,7 +1636,7 @@ class ContinuousGA(BaseSolver[float]):
         n_partitions: int = 12,
         initial_population: Sequence[Sequence[float]] | None = None,
     ) -> ContinuousMultiAskTell:
-        """Create a callback-free, picklable :class:`ContinuousMultiAskTell` optimizer."""
+        """Create a callback-free, picklable `ContinuousMultiAskTell` optimizer."""
         _validate_multi_args(algorithm, n_partitions)
         init_pop_list = _coerce_float_population(initial_population)
         return ContinuousMultiAskTell(
@@ -1659,7 +1659,7 @@ class ContinuousGA(BaseSolver[float]):
 
 @dataclass
 class MixedConfig(ContinuousConfig):
-    """Configuration for mixed-variable GA runs (:class:`MixedGA`).
+    """Configuration for mixed-variable GA runs (`MixedGA`).
 
     Continuous genes use ``crossover`` (``"sbx"``, ``"blend"``, ``"uniform"``, ``"de"``),
     ``mutation`` (``"gaussian"``, ``"polynomial"``), and ``mutation_sigma``.
@@ -1676,7 +1676,7 @@ class MixedConfig(ContinuousConfig):
 
 @dataclass
 class MixedResult(BaseResult[int | float]):
-    """Result returned by :meth:`MixedGA.fit`."""
+    """Result returned by `MixedGA.fit`."""
 
 
 def _normalize_mixed_variables(
@@ -1739,7 +1739,7 @@ class MixedGA(BaseSolver[int | float]):
         evaluate: Callable[[list[int | float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
     ) -> MixedSession:
-        """Create a stateful Rust :class:`MixedSession` for step-by-step control.
+        """Create a stateful Rust `MixedSession` for step-by-step control.
 
         Exposes ``create_random_pop()``, ``breed()``, ``mutate()``,
         ``evaluate()``, ``step()``, ``add_random_pop()``, ``population``,
@@ -1933,7 +1933,7 @@ class MixedGA(BaseSolver[int | float]):
         evaluate: Callable[[list[int | float]], Any] | None = None,
         evaluate_batch: Callable[[list[list[int | float]]], Any] | None = None,
     ) -> ParetoResult[int | float]:
-        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a :class:`ParetoResult`."""
+        """Run multi-objective NSGA-II, NSGA-III, or MOEA/D and return a `ParetoResult`."""
         _validate_multi_args(algorithm, n_partitions)
         if evaluate is not None or evaluate_batch is not None:
             (
@@ -2012,7 +2012,7 @@ class MixedGA(BaseSolver[int | float]):
         *,
         initial_population: Sequence[Sequence[int | float]] | None = None,
     ) -> MixedAskTell:
-        """Create a callback-free, picklable :class:`MixedAskTell` optimizer."""
+        """Create a callback-free, picklable `MixedAskTell` optimizer."""
         init_pop_list = _coerce_float_population(initial_population)
         return MixedAskTell(
             self.variables,
@@ -2038,7 +2038,7 @@ class MixedGA(BaseSolver[int | float]):
         n_partitions: int = 12,
         initial_population: Sequence[Sequence[int | float]] | None = None,
     ) -> MixedMultiAskTell:
-        """Create a callback-free, picklable :class:`MixedMultiAskTell` optimizer."""
+        """Create a callback-free, picklable `MixedMultiAskTell` optimizer."""
         _validate_multi_args(algorithm, n_partitions)
         init_pop_list = _coerce_float_population(initial_population)
         return MixedMultiAskTell(
